@@ -480,14 +480,14 @@ def format_email_html(internships_df, jobs_df, stats, lower_ranked_df=None,
 # signal, and an HTML-only message even more so. So every digest ships as a
 # well-formed document AND as a plain-text alternative (see format_email_text).
 
-def _wrap_email_document(body_html, shown_approved=0):
+def _wrap_email_document(body_html, shown_approved=0, preview=None):
     """Wrap the digest body in a valid, mobile-friendly HTML document.
 
     Includes a hidden preheader — the grey preview line mail clients show next
     to the subject. Without one they scrape the first visible text, which here
     was the pipeline-stats line (noise).
     """
-    preheader = (
+    preheader = preview or (
         f"{shown_approved} match{'' if shown_approved == 1 else 'es'} scored against your CV today."
         if shown_approved
         else "Today's scan found no strong matches."
@@ -614,6 +614,72 @@ def format_email_text(internships_df, jobs_df, stats, lower_ranked_df=None,
     text += "--\nYou receive this because you signed up for Job Alerts.\n"
     text += "Manage delivery or pause these emails in your preferences.\n"
     return text
+
+def format_match_digest(matches, leads, feedback_url=None, today=None):
+    """Render the same evidence and URLs in mobile-friendly HTML and plain text."""
+    from html import escape
+    from pipeline.core_match import is_internship, posting_key, text
+
+    sections = (
+        ("Internships", [r for r in matches if is_internship(r)]),
+        ("Jobs", [r for r in matches if not is_internship(r)]),
+        ("Worth checking", leads),
+    )
+    count = len(matches)
+    stamp = (today or datetime.now().date()).strftime("%b %d")
+    subject = (
+        f"{count} job match{'es' if count != 1 else ''} · {stamp}" if count
+        else f"{len(leads)} job lead{'s' if len(leads) != 1 else ''} to check · {stamp}"
+    )
+    introduction = (
+        f"{count} role{'s' if count != 1 else ''} with location evidence and CV overlap."
+        if count else "Today's scan found leads that need a closer look."
+    )
+    plain = ["JOB ALERTS", introduction]
+    body = [f'<h1 style="font-size:25px;margin:0 0 6px;color:#142438">Job Alerts</h1>'
+            f'<p style="margin:0 0 20px;color:#435569">{escape(introduction)}</p>']
+    for heading, jobs in sections:
+        if not jobs:
+            continue
+        body.append(f'<h2 style="margin:23px 0 10px;font-size:19px;color:#142438">{heading}</h2>')
+        plain.append(f"\n{heading.upper()}")
+        for row in jobs:
+            title = text(row.get("title")) or "Job opening"
+            line = " · ".join(filter(None, (text(row.get("company")), text(row.get("location")))))
+            score = int(row.get("match_percentage") or 0)
+            details = [
+                text(row.get("eligibility_note")),
+                text(row.get("match_note")),
+                text(row.get("gap_note")),
+                text(row.get("compensation")) if row.get("compensation") != "Not stated" else "",
+            ]
+            details = list(filter(None, details))
+            url = text(row.get("verified_posting_url")) or text(row.get("job_url"))
+            actionable = bool(posting_key(url))
+            badge = f"CV fit {score}%" if score and row.get("has_cv_evidence") else "CV fit needs review"
+            action = "Employer careers page" if row.get("source") == "careers_page" else "View posting"
+            plain.extend((f"\n{title} · {badge}", line, *details))
+            if actionable:
+                plain.append(url)
+            body.append(
+                '<div style="background:#ffffff;border:1px solid #dbe4ee;border-radius:12px;'
+                'padding:16px;margin:0 0 10px;color:#142438;">'
+                f'<p style="font-size:12px;font-weight:bold;color:#116051;margin:0 0 4px">{badge}</p>'
+                f'<h3 style="font-size:17px;margin:0 0 4px">{escape(title)}</h3>'
+                f'<p style="font-size:13px;color:#435569;margin:0 0 9px">{escape(line)}</p>'
+                + "".join(f'<p style="font-size:14px;margin:4px 0">{escape(item)}</p>' for item in details)
+                + (f'<p style="margin:10px 0 0"><a style="color:#15447c;font-weight:bold" '
+                   f'href="{escape(url, quote=True)}">{action}</a></p>' if actionable else "")
+                + "</div>"
+            )
+    if feedback_url and posting_key(feedback_url):
+        body.append(f'<p><a href="{escape(feedback_url, quote=True)}">Rate your matches</a></p>')
+        plain.extend(("\nRate your matches", feedback_url))
+    footer = "You can pause these emails in your preferences."
+    body.append(f'<p style="font-size:12px;color:#435569;margin-top:20px">{footer}</p>')
+    plain.extend(("\n" + footer, ""))
+    return _wrap_email_document("".join(body), count, preview=introduction), "\n".join(plain), subject
+
 
 def send_email(subject, html_content, email_settings):
     """Dispatches the HTML email via Gmail SMTP."""

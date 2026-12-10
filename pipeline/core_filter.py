@@ -1,4 +1,5 @@
 import pandas as pd
+from pipeline.region_weighting import matches_career_path
 import re
 import json
 import os
@@ -183,25 +184,23 @@ def filter_api_jobs(df, hours_old):
     # Very loose filter here, just making sure it's in the realm of tech.
     role_keywords = ['software', 'developer', 'engineer', 'ai', 'data', 'machine learning', 'backend', 'frontend', 'fullstack', 'python', 'java']
     
-    title_lower = df['title'].str.lower()
-    has_role = title_lower.str.contains('|'.join(role_keywords), na=False)
+    title_lower = df["title"].fillna("").astype(str).str.lower()
+    has_role = title_lower.str.contains('|'.join(role_keywords), na=False) | title_lower.fillna("").map(matches_career_path)
     df = df[has_role].copy()
     
-    # Filter by recency (hours_old). Arbeitnow returns Unix timestamps; others return ISO strings.
-    try:
-        # First try numeric (Unix seconds); whatever fails will be NaT and re-tried as ISO below.
-        numeric = pd.to_numeric(df['date_posted'], errors='coerce')
-        dt_from_unix = pd.to_datetime(numeric, unit='s', utc=True, errors='coerce')
-        dt_from_iso = pd.to_datetime(df['date_posted'], utc=True, errors='coerce')
-        df['date_posted_dt'] = dt_from_unix.fillna(dt_from_iso)
-        now = pd.Timestamp.utcnow()
-        cutoff = now - pd.Timedelta(hours=hours_old)
-        df = df[df['date_posted_dt'].isna() | (df['date_posted_dt'] >= cutoff)]
-        df = df.drop(columns=['date_posted_dt'])
-    except Exception as e:
-        logger.warning("Date filtering error: %s", e)
-        
-    return df
+    if "date_posted" not in df.columns:
+        return df
+
+    # Feed timestamps may be epoch seconds, epoch milliseconds, or date strings.
+    raw_dates = df["date_posted"].astype(str)
+    numeric = pd.to_numeric(raw_dates, errors="coerce")
+    milliseconds = numeric.abs() >= 100_000_000_000
+    seconds = pd.to_datetime(numeric.where(~milliseconds), unit="s", utc=True, errors="coerce")
+    millis = pd.to_datetime(numeric.where(milliseconds), unit="ms", utc=True, errors="coerce")
+    strings = pd.to_datetime(raw_dates.where(numeric.isna()), format="mixed", utc=True, errors="coerce")
+    posted_at = seconds.fillna(millis).fillna(strings)
+    cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=hours_old)
+    return df[posted_at.isna() | posted_at.ge(cutoff)]
 
 def _wants_senior_roles(experience_level):
     """True when the user targets mid/senior roles, so the entry-level seniority
@@ -211,7 +210,7 @@ def _wants_senior_roles(experience_level):
     return str(experience_level or "").strip().lower() in ("mid", "senior")
 
 
-def apply_pipeline_filters(combined_jobs, tracker=None, local=False, experience_level="entry"):
+def apply_pipeline_filters(combined_jobs, tracker=None, local=False, experience_level="entry", *, preserve_postings=False):
     """
     The main gauntlet. Runs all the Tier 2 and Tier 3 deterministic filters
     to protect the AI from evaluating garbage data.
@@ -247,11 +246,11 @@ def apply_pipeline_filters(combined_jobs, tracker=None, local=False, experience_
     combined_jobs = _pre_flag_reputation(combined_jobs)
 
     # 1. URL Deduplication
-    if "job_url" in combined_jobs.columns:
+    if not preserve_postings and "job_url" in combined_jobs.columns:
         combined_jobs = combined_jobs.drop_duplicates(subset=["job_url"])
         
     # 2. Smarter deduplication: Drop duplicates by normalized Title + Company
-    if "title" in combined_jobs.columns and "company" in combined_jobs.columns:
+    if not preserve_postings and "title" in combined_jobs.columns and "company" in combined_jobs.columns:
         combined_jobs['norm_title'] = combined_jobs['title'].astype(str).str.replace(r'\s*\(.*?\)', '', regex=True).str.strip().str.lower()
         combined_jobs['norm_company'] = combined_jobs['company'].astype(str).str.strip().str.lower()
         combined_jobs = combined_jobs.drop_duplicates(subset=["norm_title", "norm_company"])
@@ -277,7 +276,7 @@ def apply_pipeline_filters(combined_jobs, tracker=None, local=False, experience_
     # partial information and can score it spuriously high. We catch this only
     # for descriptions long enough to be confident in the language detection.
     # Also skipped for local jobs (Arabic descriptions are expected and wanted).
-    if "description" in combined_jobs.columns and _HAS_LANGDETECT and not local:
+    if "description" in combined_jobs.columns and _HAS_LANGDETECT and not local and not preserve_postings:
         before = len(combined_jobs)
         combined_jobs = combined_jobs[combined_jobs['description'].apply(_is_english_description)]
         dropped = before - len(combined_jobs)
@@ -291,7 +290,7 @@ def apply_pipeline_filters(combined_jobs, tracker=None, local=False, experience_
         return combined_jobs
 
     # 4. Location Pre-filter: Drop clearly location-locked jobs that don't say remote
-    if "location" in combined_jobs.columns:
+    if not preserve_postings and "location" in combined_jobs.columns:
         explicit_non_remote = ['shanghai', 'beijing', 'mumbai', 'bangalore', 'moscow', 'tx', 'ca', 'ny', 'california', 'texas', 'new york', 'india', 'china', 'russia']
         pattern = '|'.join([rf'\b{loc}\b' for loc in explicit_non_remote])
         remote_in_loc = combined_jobs['location'].astype(str).str.lower().str.contains('remote')
@@ -353,11 +352,13 @@ def apply_pipeline_filters(combined_jobs, tracker=None, local=False, experience_
         # Distinguished IC titles
         'member of technical staff',
         # Entry-level catch-all
-        'intern',
+        r'\bintern(?:ship)?s?\b',
     ]
     if "title" in combined_jobs.columns:
         pattern = '|'.join([rf'{w}' for w in role_keywords])
-        combined_jobs = combined_jobs[combined_jobs['title'].str.lower().str.contains(pattern, na=False)]
+        titles = combined_jobs['title'].fillna("").astype(str)
+        is_tech = titles.str.lower().str.contains(pattern, na=False) | titles.map(matches_career_path)
+        combined_jobs = combined_jobs[is_tech]
 
     # 7. Non-tech intern blockers. The "intern" catch-all in step 6 is broad —
     # too broad on its own. Real failures observed on 2026-05-17:

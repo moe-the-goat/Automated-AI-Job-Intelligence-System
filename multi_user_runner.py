@@ -41,6 +41,7 @@ import os
 import sys
 import time
 import traceback
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -56,6 +57,7 @@ from pipeline.core_search import (
     fetch_himalayas_jobs,
     fetch_themuse_jobs,
     fetch_wwr_jobs,
+    fetch_international_employer_jobs,
     fetch_yc_workatastartup_jobs,
 )
 from pipeline.core_filter import filter_api_jobs, apply_pipeline_filters
@@ -73,12 +75,10 @@ from pipeline.core_embedding import (
     load_job_embedding_cache,
     save_job_embedding_cache,
 )
-from pipeline.core_notify import (
-    build_email_subject,
-    count_displayed_matches,
-    format_email_html,
-    format_email_text,
-)
+from pipeline.core_notify import MATCH_DISPLAY_THRESHOLD, format_match_digest
+from pipeline.core_match import is_internship, posting_eligibility, posting_key, text as posting_text
+from pipeline.core_posting import clean_description, source_description
+from pipeline.region_weighting import matches_career_path
 # Transport: Gmail SMTP (sends to any recipient, no domain needed). Replaced
 # Resend, which required a verified custom domain to reach arbitrary addresses.
 from pipeline.core_email_smtp import send_email as send_email_transport
@@ -95,6 +95,7 @@ from pipeline.core_feedback_supabase import (
     count_feedback_entries,
     create_feedback_token,
     ensure_feedback_embeddings,
+    load_blocked_companies,
     load_candidate_preferences,
     load_feedback_embeddings,
 )
@@ -225,8 +226,10 @@ def _dump_local_jobs(path: str, jobs: list) -> None:
         d = os.path.dirname(path)
         if d:
             os.makedirs(d, exist_ok=True)
+        # JobSpy records may contain date, Timestamp, and missing pandas values.
+        payload = pd.DataFrame(jobs or []).to_json(orient="records", date_format="iso", force_ascii=False)
         with open(path, "w", encoding="utf-8") as f:
-            json.dump(jobs or [], f)
+            f.write(payload)
     except Exception as e:
         logger.warning("Could not write local jobs to %s: %s", path, e)
         try:
@@ -374,10 +377,10 @@ def _shard_slice(csv: str, shard_index: int, shard_count: int) -> str:
     return ",".join(sliced)
 
 
-def _run_ai_loop(df, cv_text, tracker, *,
+def _run_ai_loop(df, cv_text, *,
                  provider, cerebras_key=None, groq_key=None,
                  gemini_key=None, preferences_for=None, experience_level="entry",
-                 target_paths=""):
+                 target_paths="", description_cache=None):
     """Same shape as scraper._run_ai_loop, copied (not imported) so we don't
     introduce an entry-point-to-entry-point dependency. See scraper.py for
     the full design notes — the contract is identical.
@@ -393,26 +396,30 @@ def _run_ai_loop(df, cv_text, tracker, *,
     tech_fits, exp_fits, log_fits = [], [], []
     comps, efforts, suspiciouses, scams = [], [], [], []
     blacklisteds = []
+    leads, descriptions, eligibility_notes, match_notes, gap_notes, evidence = [], [], [], [], [], []
+    description_qualities, locations, posting_urls = [], [], []
+    failed_calls, verdicts_received = [], []
     prescreen_skipped = 0
 
     for _, row in df.iterrows():
-        is_viable, reason = quick_viability_check(row, experience_level=experience_level)
+        is_viable, reason = quick_viability_check(row, experience_level=experience_level, legacy_geo=False)
         if not is_viable:
             prescreen_skipped += 1
             logger.info("[SKIP] %-55s -> %s", str(row.get('title', ''))[:55], reason)
             result = skipped_result(reason)
             evaluated = True
         else:
-            prefs = preferences_for(row) if preferences_for else ""
             if provider == "gemini":
                 result, evaluated = evaluate_job_with_gemini(
-                    row, cv_text, gemini_key, learned_preferences=prefs,
+                    row, cv_text, gemini_key, preferences_for=preferences_for,
                     experience_level=experience_level, target_paths=target_paths,
+                    description_cache=description_cache,
                 )
             else:
                 result, evaluated = evaluate_job_with_ai(
-                    row, cv_text, cerebras_key, groq_key, learned_preferences=prefs,
+                    row, cv_text, cerebras_key, groq_key, preferences_for=preferences_for,
                     experience_level=experience_level, target_paths=target_paths,
+                    description_cache=description_cache,
                 )
 
         verdicts.append(result["verdict"])
@@ -426,11 +433,21 @@ def _run_ai_loop(df, cv_text, tracker, *,
         suspiciouses.append(result["suspicious"])
         scams.append(result.get("scam", False))
         blacklisteds.append(bool(row.get("pre_flagged_low_quality", False)))
-        if evaluated:
-            tracker.mark_seen(str(row.get("job_url", "")))
+        leads.append(bool(evaluated and result.get("review_lead")))
+        descriptions.append(result.get("description", row.get("description", "")))
+        description_qualities.append(result.get("description_quality", "unchecked"))
+        locations.append(result.get("location", row.get("location", "")))
+        posting_urls.append(result.get("verified_posting_url", ""))
+        eligibility_notes.append(result.get("eligibility_note", ""))
+        match_notes.append(result.get("match_note", ""))
+        gap_notes.append(result.get("gap_note", ""))
+        evidence.append(bool(result.get("has_cv_evidence")))
+        failed_calls.append(not evaluated)
+        verdicts_received.append(bool(result.get("verdict_received")))
 
     logger.info("Pre-screen summary (%s): skipped %d / %d.",
                 provider, prescreen_skipped, len(df))
+    logger.info("Posting descriptions (%s): %s", provider, dict(Counter(description_qualities)))
     out = df.copy()
     out['ai_verdict'] = verdicts
     out['match_percentage'] = match_pcts
@@ -443,6 +460,17 @@ def _run_ai_loop(df, cv_text, tracker, *,
     out['scam'] = scams
     out['pre_flagged_low_quality'] = blacklisteds
     out['is_valid'] = valid_mask
+    out["review_lead"] = leads
+    out["description"] = descriptions
+    out["description_quality"] = description_qualities
+    out["location"] = locations
+    out["verified_posting_url"] = posting_urls
+    out["eligibility_note"] = eligibility_notes
+    out["match_note"] = match_notes
+    out["gap_note"] = gap_notes
+    out["has_cv_evidence"] = evidence
+    out["evaluation_failed"] = failed_calls
+    out["verdict_received"] = verdicts_received
     return out
 
 
@@ -461,18 +489,33 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
     for search in user_row.get("search_queries", []):
         term = search.get("search_term", "")
         location = search.get("location", "Worldwide")
+        sites = search.get("sites") or ["linkedin", "indeed"]
+        options = dict(
+            site_name=sites,
+            search_term=term,
+            location=location,
+            distance=search.get("distance", 50),
+            job_type=search.get("job_type"),
+            is_remote=bool(search.get("is_remote", True)),
+            results_wanted=int(search.get("results_wanted", 30)),
+            hours_old=int(search.get("hours_old", 24)),
+            country_indeed=search.get("country_indeed", "USA"),
+        )
         try:
-            jobs = scrape_jobs(
-                site_name=search.get("sites") or ["linkedin", "indeed"],
-                search_term=term,
-                location=location,
-                distance=search.get("distance", 50),
-                job_type=search.get("job_type"),
-                is_remote=bool(search.get("is_remote", True)),
-                results_wanted=int(search.get("results_wanted", 30)),
-                hours_old=int(search.get("hours_old", 24)),
-                country_indeed=search.get("country_indeed", "USA"),
-            )
+            try:
+                jobs = scrape_jobs(**options)
+            except ValueError as error:
+                if "indeed" not in sites or "invalid country string" not in str(error).lower():
+                    raise
+                remaining = [site for site in sites if site != "indeed"]
+                logger.warning("Indeed country unsupported for '%s'. Other boards: %s", term, remaining)
+                if not remaining:
+                    continue
+                jobs = scrape_jobs(**{**options, "site_name": remaining})
+            if not jobs.empty and "site" in jobs.columns:
+                jobs = jobs.copy()
+                # Indeed returns the inline description attached to each job key.
+                jobs.loc[jobs["site"].eq("indeed"), "description_completeness"] = "full"
             logger.info("JobSpy '%s' in '%s': %d jobs.", term, location, len(jobs))
             all_dfs.append(jobs)
         except Exception as e:
@@ -488,6 +531,7 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
         ("Himalayas", fetch_himalayas_jobs),
         ("TheMuse", fetch_themuse_jobs),
         ("WWR", fetch_wwr_jobs),
+        ("Employer ATS", fetch_international_employer_jobs),
     ]:
         raw = api_cache.get(name, fetch_fn)
         if raw.empty:
@@ -508,9 +552,61 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
     return pd.concat(all_dfs, ignore_index=True)
 
 
+def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
+    """Give deterministic rejects no embedding or LLM budget."""
+
+    records = []
+    paths = user.get("paths") or []
+    requested_types = {posting_text(search.get("job_type")) for search in user.get("search_queries", [])}
+    if "" in requested_types:
+        requested_types.clear()
+    for row in combined.to_dict("records"):
+        url = posting_key(row.get("job_url"))
+        if not url:
+            continue
+        row["posting_key"] = url
+        row["home_country"] = posting_text(user.get("home_country")) or "Palestine"
+        row["title"] = posting_text(row.get("title"))
+        row["company"] = posting_text(row.get("company"))
+        if " ".join(row["company"].casefold().split()) in blocked_companies:
+            continue
+        job_type = "internship" if is_internship(row) else posting_text(row.get("job_type"))
+        if job_type == "fulltime" and row.get("job_type_is_inferred") is True:
+            job_type = ""
+        if requested_types and job_type and job_type not in requested_types:
+            continue
+        row["type_fit"] = not requested_types or job_type in requested_types
+        row["description"] = clean_description(row.get("description"))
+        row["location"] = posting_text(row.get("location"))
+        if row.get("location_is_inferred") is True or row["location"].lower() in {
+            "local/remote", "palestine/remote", "remote/unspecified",
+        }:
+            row["location"] = ""
+        row["path_fit"] = not paths or matches_career_path(row["title"], paths)
+        source = source_description(row)
+        row["_complete_source"] = source.quality == "source"
+        state, _ = posting_eligibility(row, source.body if row["_complete_source"] else "", row["home_country"])
+        viable, _ = quick_viability_check(row, experience_level=experience_level, legacy_geo=False)
+        if viable:
+            row["has_location_evidence"] = state in {"eligible", "international"}
+            records.append(row)
+    if not records:
+        return combined.iloc[0:0].copy()
+    candidates = pd.DataFrame(records)
+    candidates["_description_length"] = candidates["description"].str.len()
+    return (
+        candidates.sort_values(
+            ["_complete_source", "has_location_evidence", "_description_length"], ascending=False, kind="stable"
+        )
+        .drop_duplicates("posting_key")
+        .drop(columns=["_description_length"])
+        .reset_index(drop=True)
+    )
+
+
 def _build_preferences_provider(user_id: str, feedback_embed_key: str):
     """Decide RAG vs digest for one user, return (preferences_for_callable, mode_label)."""
-    entry_count = ensure_feedback_embeddings(user_id, feedback_embed_key)
+    entry_count = ensure_feedback_embeddings(user_id, feedback_embed_key, min_entries=RAG_FEEDBACK_THRESHOLD)
 
     if entry_count >= RAG_FEEDBACK_THRESHOLD:
         embeddings = load_feedback_embeddings(user_id)
@@ -863,7 +959,7 @@ def _jobs_to_rows(df: pd.DataFrame, run_id: int, user_id: str, *, ai_evaluated: 
             "title": _safe_str(row.get("title")),
             "company": _safe_str(row.get("company")),
             "location": _safe_str(row.get("location")),
-            "job_url": _safe_str(row.get("job_url")),
+            "job_url": posting_text(row.get("verified_posting_url")) or _safe_str(row.get("job_url")),
             "description_excerpt": description[:DESCRIPTION_EXCERPT_CHARS] or None,
             "ai_evaluated": ai_evaluated,
             "ai_verdict": _safe_str(row.get("ai_verdict")) if ai_evaluated else None,
@@ -1116,7 +1212,7 @@ def _wrap_preferences_with_starter(base_provider, paths):
         header = (
             "STARTER PROFILE — a generic default for the candidate's chosen "
             "career track(s). Use it only as a baseline expectation of what a "
-            "strong match looks like; anything stated below about the candidate's "
+            "strong match looks like; anything about the candidate's "
             "own preferences or past reactions overrides it:\n"
             f"{starter}"
         )
@@ -1143,7 +1239,10 @@ def _apply_similarity_floor(df, job_embeddings, floor):
     with textually-unrelated jobs that then clear the 55% display floor. This
     gate removes those cheaply — the `similarity` column is already computed.
 
-    Three safety rails so it never silently empties a run:
+    Keep a role within the requested paths when its description is incomplete
+    so a preview cannot reject it before the posting reader runs.
+
+    Other safeguards:
       * `floor` <= 0, an empty frame, or NO successful embeddings → no-op.
       * A job whose embedding FAILED (its URL absent from `job_embeddings`) is
         KEPT — we never drop on uncertainty (mirrors drop_semantic_duplicates).
@@ -1160,6 +1259,8 @@ def _apply_similarity_floor(df, job_embeddings, floor):
     drop_mask = embedded & (sim < floor)
     if "origin" in df.columns:
         drop_mask &= df["origin"].astype(str).str.lower() != "local"
+    if "_complete_source" in df.columns and "path_fit" in df.columns:
+        drop_mask &= df["_complete_source"] | ~df["path_fit"]
     if not drop_mask.any():
         return df
     return df[~drop_mask].reset_index(drop=True)
@@ -1270,13 +1371,18 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         base_preferences_for, _mode = _build_preferences_provider(user_id, feedback_embed_key)
         # Fold the user's own steering note (feedback-loop UI) into the learned
         # context for EVERY job verdict, on top of the auto-derived digest/RAG.
-        preferences_for = _wrap_preferences_with_note(
-            base_preferences_for, user.get("preference_note"),
-        )
+        preferences_for = _wrap_preferences_with_starter(base_preferences_for, paths)
         # Outermost layer: a generic per-path starter profile as a subordinate
         # default, so cold-start users (no feedback, no note) still get guidance.
         # Reads general → specific: starter default → steering note → learned.
-        preferences_for = _wrap_preferences_with_starter(preferences_for, paths)
+        preference_provider = _wrap_preferences_with_note(preferences_for, user.get("preference_note"))
+        preference_cache = {}
+
+        def preferences_for(row):
+            key = row["posting_key"]
+            if key not in preference_cache:
+                preference_cache[key] = preference_provider(row) if preference_provider else ""
+            return preference_cache[key]
 
         # 2. Scrape — global (per-user searches + public APIs) and shared local.
         # Tag provenance HERE, before the merge, so the origin survives the
@@ -1305,13 +1411,13 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         # filter (pre-vetted companies, Arabic-safe). Then merge for ranking.
         filtered_parts = []
         if not global_jobs.empty:
-            g = apply_pipeline_filters(global_jobs, tracker=tracker, experience_level=experience_level)
+            g = apply_pipeline_filters(global_jobs, tracker=tracker, experience_level=experience_level, preserve_postings=True)
             logger.info("User %s: global jobs %d scraped → %d survived filtering.",
                         user_id, len(global_jobs), len(g))
             if not g.empty:
                 filtered_parts.append(g)
         if not local_jobs.empty:
-            l = apply_pipeline_filters(local_jobs, tracker=tracker, local=True)
+            l = apply_pipeline_filters(local_jobs, tracker=tracker, local=True, preserve_postings=True)
             # Local is the differentiator — log scraped→survived so a big gap here
             # (jobs lost AFTER scraping) is visible vs a collection shortfall.
             logger.info("User %s: local jobs %d scraped → %d survived filtering.",
@@ -1324,12 +1430,14 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             _finalize_run(client, run_id, status="success", **stats)
             tracker.save()
             return
-        combined = pd.concat(filtered_parts, ignore_index=True)
-        # URL-dedup across the merged set (a job could appear in both global and
-        # local pulls). Keep first occurrence.
-        if "job_url" in combined.columns:
-            combined = combined.drop_duplicates(subset=["job_url"]).reset_index(drop=True)
+        combined = _prepare_candidates(
+            pd.concat(filtered_parts, ignore_index=True), user, experience_level,
+            blocked_companies=load_blocked_companies(user_id, client),
+        )
         stats["filtered"] = int(len(combined))
+        if combined.empty:
+            _finalize_run(client, run_id, status="success", **stats)
+            return
 
         # 4. CV embedding pre-rank
         # All providers AUTO-DISCOVER their accounts (base → MULTI_ legacy →
@@ -1355,14 +1463,16 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             combined, user["cv_text"], gemini_embed_key,
             job_embed_cache=job_embed_cache, paths=paths,
         )
+        complete_urls = set(combined.loc[combined["_complete_source"], "job_url"])
+        trusted_embeddings = {url: vector for url, vector in job_embeddings.items() if url in complete_urls}
 
         # 4b. Semantic dedup — drop "same job reposted at a new URL" against this
         # user's rolling 14-day embedding history (the multi-user analog of the
         # legacy local cache; SupabaseJobTracker already handled exact-URL repeats).
         history = load_job_embedding_history(user_id, client=client)
-        if history:
+        if history and trusted_embeddings:
             before = len(combined)
-            combined = drop_semantic_duplicates(combined, job_embeddings, history=history)
+            combined = drop_semantic_duplicates(combined, trusted_embeddings, history=history)
             dropped = before - len(combined)
             if dropped:
                 logger.info("User %s: semantic dedup dropped %d reposted job(s).", user_id, dropped)
@@ -1384,6 +1494,12 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 )
 
         # 5. Split into AI-eval set + lower-ranked
+        if combined.empty:
+            _finalize_run(client, run_id, status="success", **stats)
+            return
+        combined = combined.sort_values(
+            ["has_location_evidence", "path_fit"], ascending=False, kind="stable"
+        ).reset_index(drop=True)
         top_n = int(user.get("ai_eval_top_n") or AI_EVAL_TOP_N)
         if len(combined) > top_n:
             top_slice = combined.head(top_n)
@@ -1396,33 +1512,49 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             ai_set = combined.reset_index(drop=True)
             lower_ranked = pd.DataFrame()
 
-        stats["ai_evaluated"] = int(len(ai_set))
-
         # 6. Top section — Cerebras+Groq
+        description_cache = {}
         ai_set = _run_ai_loop(
-            ai_set, user["cv_text"], tracker,
+            ai_set, user["cv_text"],
             provider="cerebras_groq",
             cerebras_key=cerebras_key, groq_key=groq_key,
             preferences_for=preferences_for,
             experience_level=experience_level, target_paths=target_paths,
+            description_cache=description_cache,
         )
-        valid_top = ai_set[ai_set["is_valid"]].reset_index(drop=True)
-        stats["approved"] = int(len(valid_top))
-
         # 7. Lower-ranked — Gemini Flash Lite
-        if not lower_ranked.empty and gemini_key:
-            eval_slice = lower_ranked.head(LOWER_RANKED_EVAL_LIMIT).reset_index(drop=True)
+        retry_limit = 5 if ai_set["verdict_received"].any() else LOWER_RANKED_EVAL_LIMIT
+        retries = ai_set[ai_set["evaluation_failed"]].head(retry_limit)
+        eval_slice = pd.concat([retries, lower_ranked], ignore_index=True).head(LOWER_RANKED_EVAL_LIMIT)
+        if gemini_key and not eval_slice.empty:
             eval_slice = _run_ai_loop(
-                eval_slice, user["cv_text"], tracker,
+                eval_slice, user["cv_text"],
                 provider="gemini",
                 gemini_key=gemini_key,
                 preferences_for=preferences_for,
                 experience_level=experience_level, target_paths=target_paths,
+                description_cache=description_cache,
             )
-            lower_ranked = eval_slice[eval_slice["is_valid"]].reset_index(drop=True)
+            scored = pd.concat([
+                ai_set[~ai_set["posting_key"].isin(eval_slice["posting_key"])], eval_slice,
+            ], ignore_index=True)
         else:
-            lower_ranked = pd.DataFrame()
-        stats["lower_ranked"] = int(len(lower_ranked))
+            scored = ai_set
+        stats["ai_evaluated"] = int(scored["verdict_received"].sum())
+        if not stats["ai_evaluated"] and scored["evaluation_failed"].any():
+            raise RuntimeError("No AI provider returned a verdict for the shortlisted jobs.")
+        scored["display_key"] = scored["verified_posting_url"].map(posting_key).replace("", pd.NA).fillna(scored["posting_key"])
+        valid_top = (
+            scored[scored["is_valid"]].sort_values("match_percentage", ascending=False, kind="stable")
+            .drop_duplicates("display_key")
+        )
+        lower_ranked = scored[
+            scored["review_lead"] & ~scored["display_key"].isin(valid_top["display_key"])
+        ].sort_values(
+            ["path_fit", "match_percentage"], ascending=False, kind="stable"
+        ).drop_duplicates("display_key")
+        stats["approved"] = len(valid_top)
+        stats["lower_ranked"] = len(lower_ranked)
 
         # 8. Persist to Supabase
         persisted = _persist_job_results(client, run_id, user_id, valid_top, lower_ranked)
@@ -1431,60 +1563,35 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         # 9. Send email (skipped on --dry-run). Honor the user's min-match floor
         # for the EMAIL ONLY — every result is still persisted above, so the
         # dashboard shows the full set for review/feedback; the digest is curated.
-        min_match = int(user.get("min_match_percentage") or 0)
+        configured_floor = user.get("min_match_percentage")
+        min_match = MATCH_DISPLAY_THRESHOLD if configured_floor is None else int(configured_floor)
         email_top = _filter_by_min_match(valid_top, min_match)
-        email_lower = _filter_by_min_match(lower_ranked, min_match)
+        email_lower = _filter_by_min_match(lower_ranked, min_match).head(5)
         if min_match > 0:
             logger.info(
                 "User %s: min_match=%d%% → emailing %d/%d top + %d/%d lower-ranked.",
                 user_id, min_match, len(email_top), len(valid_top),
                 len(email_lower), len(lower_ranked),
             )
-        if not dry_run and not email_top.empty:
-            intern_mask = (
-                email_top["title"].str.lower().str.contains("intern", na=False)
-                | email_top.get("job_type", pd.Series(dtype=str)).astype(str).str.lower().str.contains("internship", na=False)
-            )
-            internships_df = email_top[intern_mask]
-            jobs_df = email_top[~intern_mask]
-
+        if not dry_run and (not email_top.empty or not email_lower.empty):
             # W2: mint the tokenized feedback-page link for this (user, run).
             # APP_BASE_URL unset or token insert failing (e.g. migration 0012
             # not applied) degrades to the same email without a link — the
             # send itself must never be blocked by the feedback feature.
             feedback_url = None
             app_base = os.environ.get("APP_BASE_URL", "").strip().rstrip("/")
-            if app_base:
+            if app_base and persisted and not email_top.empty:
                 fb_token = create_feedback_token(user_id, run_id, client=client)
                 if fb_token:
                     feedback_url = f"{app_base}/f/{fb_token}"
-            else:
+            elif not app_base:
                 logger.info(
                     "User %s: APP_BASE_URL not set — email goes out without a feedback link.",
                     user_id,
                 )
 
-            html = format_email_html(
-                internships_df, jobs_df,
-                {"scraped": stats["scraped"], "filtered": stats["filtered"], "approved": stats["approved"]},
-                lower_ranked_df=email_lower,
-                feedback_url=feedback_url,
-                # Honor the user's own min-match floor for the main tables too, so a
-                # sub-55 preference (e.g. 50) isn't silently clamped by the 55 default.
-                min_match=min_match,
-            )
-            # Ship a text/plain twin alongside the HTML: HTML-only mail is a
-            # standard spam signal, and the subject now varies by day + match
-            # count instead of being the same string on every single send.
-            text = format_email_text(
-                internships_df, jobs_df,
-                {"scraped": stats["scraped"], "filtered": stats["filtered"], "approved": stats["approved"]},
-                lower_ranked_df=email_lower,
-                feedback_url=feedback_url,
-                min_match=min_match,
-            )
-            subject = build_email_subject(
-                count_displayed_matches(internships_df, jobs_df, min_match)
+            html, text, subject = format_match_digest(
+                email_top.to_dict("records"), email_lower.to_dict("records"), feedback_url=feedback_url,
             )
             ok, _info = send_email_transport(
                 user["notification_email"],
@@ -1505,13 +1612,19 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             email_status = "skipped"
             logger.info("User %s: --dry-run, email not sent.", user_id)
 
-        # Remember the embeddings of jobs that survived to delivery so the next
-        # run's semantic dedup has fresh history. Mirror scraper.py: only keep
-        # URLs that actually made it into the email (top + lower-ranked).
-        kept_urls = set(valid_top.get("job_url", pd.Series(dtype=str)).tolist())
-        if not lower_ranked.empty:
-            kept_urls |= set(lower_ranked.get("job_url", pd.Series(dtype=str)).tolist())
-        survivors = {u: v for u, v in job_embeddings.items() if u in kept_urls and v is not None}
+        kept_urls = set()
+        if email_status == "sent":
+            kept_urls.update(email_top["job_url"])
+            kept_urls.update(email_lower["job_url"])
+        if persisted == len(valid_top) + len(lower_ranked):
+            kept_urls.update(valid_top.loc[~valid_top["posting_key"].isin(email_top["posting_key"]), "job_url"])
+        kept_keys = scored.loc[scored["job_url"].isin(kept_urls), "display_key"]
+        related = scored[scored["display_key"].isin(kept_keys)]
+        kept_urls.update(related["job_url"])
+        kept_urls.update(filter(None, related["verified_posting_url"]))
+        for url in kept_urls:
+            tracker.mark_seen(url)
+        survivors = {u: v for u, v in trusted_embeddings.items() if u in kept_urls and v is not None}
         if survivors:
             save_job_embedding_history(user_id, survivors, client=client)
 

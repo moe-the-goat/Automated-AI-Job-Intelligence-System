@@ -32,7 +32,7 @@ def _swap(**attrs):
 
 def test_rag_mode_with_loaded_embeddings():
     restore = _swap(
-        ensure_feedback_embeddings=lambda uid, key: mur.RAG_FEEDBACK_THRESHOLD + 25,
+        ensure_feedback_embeddings=lambda uid, key, **options: mur.RAG_FEEDBACK_THRESHOLD + 25,
         load_feedback_embeddings=lambda uid: {"entries": [
             {"text": "applied: Backend dev", "embedding": [0.1, 0.2]},
         ]},
@@ -52,7 +52,7 @@ def test_rag_mode_prepends_standing_profile_above_retrieval():
     # Tier 8: in RAG mode the standing structured profile is prepended to the
     # per-job retrieved reactions (overall preferences, then most-relevant ones).
     restore = _swap(
-        ensure_feedback_embeddings=lambda uid, key: mur.RAG_FEEDBACK_THRESHOLD + 25,
+        ensure_feedback_embeddings=lambda uid, key, **options: mur.RAG_FEEDBACK_THRESHOLD + 25,
         load_feedback_embeddings=lambda uid: {"entries": [
             {"text": "applied: Backend dev", "embedding": [0.1, 0.2]},
         ]},
@@ -75,7 +75,7 @@ def test_rag_mode_profile_only_when_retrieval_empty():
     # A stable profile still reaches the scorer even when this job matches no
     # past reaction (empty retrieval).
     restore = _swap(
-        ensure_feedback_embeddings=lambda uid, key: mur.RAG_FEEDBACK_THRESHOLD + 25,
+        ensure_feedback_embeddings=lambda uid, key, **options: mur.RAG_FEEDBACK_THRESHOLD + 25,
         load_feedback_embeddings=lambda uid: {"entries": [
             {"text": "x", "embedding": [0.1, 0.2]},
         ]},
@@ -93,7 +93,7 @@ def test_rag_mode_profile_only_when_retrieval_empty():
 def test_rag_mode_empty_corpus_logs_error(caplog=None):
     """Past threshold but the embedding corpus loaded empty => ERROR, still rag mode."""
     restore = _swap(
-        ensure_feedback_embeddings=lambda uid, key: mur.RAG_FEEDBACK_THRESHOLD + 25,
+        ensure_feedback_embeddings=lambda uid, key, **options: mur.RAG_FEEDBACK_THRESHOLD + 25,
         load_feedback_embeddings=lambda uid: {"entries": []},   # load failure / FK missing
         retrieve_relevant_feedback=lambda row, emb, key, top_k=0: "",
         load_candidate_preferences=lambda uid: "",
@@ -125,7 +125,7 @@ def test_rag_mode_empty_corpus_logs_error(caplog=None):
 
 def test_digest_mode_below_threshold():
     restore = _swap(
-        ensure_feedback_embeddings=lambda uid, key: mur.RAG_FEEDBACK_THRESHOLD - 1,
+        ensure_feedback_embeddings=lambda uid, key, **options: mur.RAG_FEEDBACK_THRESHOLD - 1,
         load_candidate_preferences=lambda uid: "DIGEST PROFILE",
     )
     try:

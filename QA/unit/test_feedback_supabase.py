@@ -7,6 +7,8 @@ core_embedding.retrieve_relevant_feedback expects, so the RAG path stays
 backward-compatible with the GitHub-Contents version.
 """
 
+from unittest.mock import Mock, patch
+
 import pipeline.core_feedback_supabase as cfs
 from pipeline.core_feedback_supabase import (
     format_entry_text,
@@ -229,3 +231,30 @@ def test_load_feedback_embeddings_empty_user():
     client = _Client({"feedback": []})
     assert load_feedback_embeddings("u1", client=client) == {"entries": []}
     assert load_feedback_embeddings("", client=client) == {"entries": []}
+
+
+def test_recently_edited_feedback_does_not_reuse_its_stale_vector():
+    changed = {
+        "id": 7, "user_id": "u1", "feedback_type": "not_relevant",
+        "title": "Backend Engineer", "company": "Sample",
+        "submitted_at": "2026-12-10T09:00:00Z",
+        "feedback_embeddings": {"embedding": "[0.1,0.2]", "embedded_at": "2026-12-10T08:00:00Z"},
+    }
+    client = _Client({"feedback": [changed], "feedback_embeddings": [
+        {"feedback_id": 7, "user_id": "u1", "embedded_at": "2026-12-10T08:00:00Z"},
+    ]})
+    assert load_feedback_embeddings("u1", client) == {"entries": []}
+
+    writer = Mock(return_value=Mock())
+    with patch.object(_Query, "upsert", writer, create=True):
+        with patch("pipeline.core_embedding.embed_feedback_text", return_value=[0.3, 0.4]) as embed:
+            assert cfs.ensure_feedback_embeddings("u1", "fake", client, min_entries=2) == 1
+            embed.assert_not_called()
+            assert cfs.ensure_feedback_embeddings("u1", "fake", client) == 1
+    embed.assert_called_once_with("[not_relevant] Backend Engineer @ Sample", "fake")
+    saved = writer.call_args.args[0][0]
+    assert saved["embedded_at"] == changed["submitted_at"]
+    changed["feedback_embeddings"] = saved
+    assert load_feedback_embeddings("u1", client)["entries"] == [
+        {"text": "[not_relevant] Backend Engineer @ Sample", "embedding": [0.3, 0.4]}
+    ]

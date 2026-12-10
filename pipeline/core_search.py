@@ -40,6 +40,9 @@ def fetch_remotive_jobs():
                 "title": j.get("title", ""),
                 "company": j.get("company_name", ""),
                 "location": j.get("candidate_required_location", "Remote"),
+                "hiring_scope": j.get("candidate_required_location", ""),
+                "description": j.get("description", ""),
+                "description_completeness": "full",
                 "job_url": j.get("url", ""),
                 "date_posted": j.get("publication_date", "")
             })
@@ -62,7 +65,10 @@ def fetch_arbeitnow_jobs():
                 parsed_jobs.append({
                     "title": j.get("title", ""),
                     "company": j.get("company_name", ""),
-                    "location": "Remote",
+                    "location": j.get("location", "") or "Remote",
+                    "is_remote": True,
+                    "description": j.get("description", ""),
+                    "description_completeness": "full",
                     "job_url": j.get("url", ""),
                     "date_posted": str(j.get("created_at", ""))
                 })
@@ -93,8 +99,10 @@ def fetch_jobicy_jobs():
                 "title": j.get("jobTitle", ""),
                 "company": j.get("companyName", ""),
                 "location": j.get("jobGeo", "Remote"),
+                "hiring_scope": j.get("jobGeo", ""),
                 "job_url": j.get("url", ""),
                 "description": j.get("jobDescription", ""),
+                "description_completeness": "full",
                 "date_posted": j.get("pubDate", "")
             })
         return pd.DataFrame(parsed_jobs)
@@ -119,8 +127,10 @@ def fetch_remoteok_jobs():
                 "title": j.get("position", ""),
                 "company": j.get("company", ""),
                 "location": j.get("location", "Remote"),
+                "hiring_scope": j.get("location", ""),
                 "job_url": j.get("url", ""),
                 "description": j.get("description", ""),
+                "description_completeness": "full",
                 "date_posted": j.get("date", "")
             })
         return pd.DataFrame(parsed_jobs)
@@ -166,11 +176,29 @@ def parse_himalayas_payload(payload):
             "title": j.get("title", ""),
             "company": j.get("companyName", ""),
             "location": location,
+            "hiring_scope": location if locations else "",
             "job_url": j.get("applicationLink", "") or j.get("guid", ""),
             "description": j.get("description", "") or j.get("excerpt", ""),
+            "description_completeness": "full" if j.get("description") else "partial",
             "date_posted": j.get("pubDate", ""),
         })
     return pd.DataFrame(parsed)
+
+
+def fetch_international_employer_jobs():
+    """Direct employer boards add coverage independently of scraped aggregators."""
+    from pipeline.core_ats import fetch_greenhouse_jobs
+
+    jobs = []
+    for token, company in (
+        ("gitlab", "GitLab"),
+        ("wikimedia", "Wikimedia Foundation"),
+        ("mozilla", "Mozilla"),
+    ):
+        board = fetch_greenhouse_jobs(token, company)
+        logger.info("Employer ATS %s: %d postings.", company, len(board))
+        jobs.extend(board)
+    return pd.DataFrame(jobs)
 
 
 def fetch_themuse_jobs(page=0, category=None):
@@ -212,6 +240,7 @@ def parse_themuse_payload(payload):
             "location": location or "Remote/Unspecified",
             "job_url": refs.get("landing_page", "") if isinstance(refs, dict) else "",
             "description": j.get("contents", "") or "",
+            "description_completeness": "full",
             "date_posted": j.get("publication_date", ""),
         })
     return pd.DataFrame(parsed)

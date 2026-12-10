@@ -103,7 +103,7 @@ def test_greenhouse_handles_empty_content_field():
 
 
 def test_greenhouse_content_with_nested_html_lists():
-    """Verify whitespace collapsing for multi-line HTML content."""
+    """Keep headings and bullets separate when removing HTML tags."""
     payload = {
         "jobs": [
             {
@@ -114,10 +114,8 @@ def test_greenhouse_content_with_nested_html_lists():
     }
     out = parse_greenhouse_payload(payload, "Co")
     desc = out[0]["description"]
-    # No double-spaces or newlines after collapsing.
     assert "  " not in desc
-    assert "\n" not in desc
-    assert "Python" in desc and "Docker" in desc
+    assert desc.splitlines() == ["Role", "Description here.", "Python", "Docker"]
 
 
 # --- Lever ---

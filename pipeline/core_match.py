@@ -1,0 +1,317 @@
+"""Posting evidence and per-user match policy shared by both verdict passes."""
+import html
+import re
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+
+_MISSING = {"", "nan", "none", "null", "<na>", "n/a", "nat"}
+_INTERN = re.compile(r"\bintern(?:ship)?s?\b", re.I)
+_CLOSED = re.compile(
+    r"\b(?:no longer accepting applications|this (?:job|position) (?:is closed|has expired|has been filled)|"
+    r"applications (?:are now closed|have closed))\b", re.I
+)
+_WORLDWIDE = re.compile(
+    r"\b(?:remote\s*(?:[,(:/-]\s*)?(?:worldwide|globally|anywhere(?: in the world)?)|"
+    r"(?:worldwide|global)\s+remote|work (?:remotely )?from anywhere in the world|"
+    r"(?:work|hire|hiring)\s+(?:remotely\s+)?from (?:any country|anywhere worldwide)|"
+    r"remote work (?:from|in) any country|no geographic(?:al)? restrictions)"
+    r"\b(?!\s+(?:teams?|company|workforce|community|operations|organisation|organization)\b)", re.I
+)
+_NO_GLOBAL_REMOTE = re.compile(
+    r"\b(?:not (?:a )?(?:fully )?remote(?: worldwide| globally| role| position)|"
+    r"(?:worldwide|global) remote (?:work|hiring) (?:is )?not (?:available|supported|offered))\b", re.I
+)
+_ROLE_WORKPLACE = re.compile(
+    r"\b(?:this|the) (?:role|job|position) (?:is|will be) (?:based|located) in\s+([^\n.;:]{2,85})",
+    re.I,
+)
+_RELOCATION = re.compile(
+    r"\b(?:(?:work |employment )?visa sponsorship (?:is |may be )?(?:available|offered|provided)|"
+    r"we (?:can|will) sponsor (?:a |your )?(?:work |employment )?visa|"
+    r"international applicants (?:are welcome|are encouraged to apply|may apply))\b", re.I
+)
+_NO_SPONSOR = re.compile(
+    r"\b(?:no (?:visa )?sponsorship|(?:visa )?sponsorship (?:is )?not (?:available|offered|provided)|"
+    r"unable to sponsor|(?:cannot|can't|do not|won't) sponsor|do not offer visa sponsorship)\b", re.I
+)
+_OFFICE = re.compile(
+    r"\b(?:hybrid|on[- ]site|in[- ]office|office[- ]based|(?:days? (?:a|per) week (?:in|at) (?:the|our) office))\b",
+    re.I,
+)
+_OFFICE_REQUIREMENT = re.compile(
+    r"\b(?:(?:this|the) (?:role|position|job) (?:is|will be) (?:a |an )?(?:hybrid|on[- ]site|in[- ]office)|"
+    r"(?:workplace|location)\s*:\s*(?:hybrid|on[- ]site|in[- ]office)|"
+    r"(?:hybrid|on[- ]site|in[- ]office) (?:role|position|schedule|workplace)|"
+    r"(?:\d+|one|two|three|four|five) days? (?:a|per|each) week (?:in|at) (?:the|our) office|"
+    r"required (?:to work|to be) (?:on[- ]site|in[- ]office))\b", re.I,
+)
+_REMOTE_REQUIREMENT = re.compile(
+    r"(?:^|[\n;:]|\b(?:position is|role is|work is|work remotely)\s+)\s*"
+    r"(?:fully\s+)?remote\s*(?:\s+(?:in|from|within)\s+|\s*[-(,:]\s*)"
+    r"([^\n.;:]{2,75})", re.I,
+)
+_AUTHORIZATION = re.compile(
+    r"\b(?:must (?:already )?be (?:legally )?(?:authori[sz]ed|eligible) to work in|"
+    r"(?:must|required to) (?:reside|be based|be located) in|"
+    r"only (?:accept(?:ing)?|consider(?:ing)?) (?:candidates|applicants) (?:in|from))"
+    r"\s+(?:the\s+)?([^\n.;:]{2,70})", re.I,
+)
+_REMOTE = re.compile(r"\b(?:remote|telecommut\w*|work from home)\b|عن ب[ُ]?عد", re.I)
+_CONDITIONAL_SCOPE = re.compile(
+    r"\b(?:select(?:ed)? countries|eligible countries|approved countries|countries where we|"
+    r"within (?:our|the) hiring regions|only (?:in|from) (?:these|the following)|"
+    r"except(?: for)?|excluding|must (?:be (?:based|located)|reside) in|"
+    r"(?:only|limited) to candidates (?:in|from))\b", re.I
+)
+_NAMED_SCOPES = {
+    "united states", "united kingdom", "canada", "australia", "new zealand", "germany",
+    "netherlands", "ireland", "france", "spain", "portugal", "italy", "poland", "ukraine",
+    "romania", "sweden", "switzerland", "india", "pakistan", "brazil", "argentina",
+    "mexico", "colombia", "singapore", "japan", "south korea", "philippines",
+    "israel", "united arab emirates", "saudi arabia", "egypt", "jordan", "turkey", "türkiye",
+    "eu", "europe", "north america", "latin america", "latam", "apac", "asia pacific",
+    "united states and canada", "usa and canada",
+}
+_ALIASES = {
+    "usa": "united states", "us": "united states", "u.s.": "united states",
+    "u.s.a.": "united states", "uk": "united kingdom", "gb": "united kingdom",
+    "uae": "united arab emirates", "eu only": "eu", "tr": "turkey",
+    "state of palestine": "palestine", "palestinian territories": "palestine",
+    "west bank": "palestine", "gaza": "palestine", "ps": "palestine",
+}
+_PALESTINE = re.compile(
+    r"\b(?:palestine|palestinian territories|west bank|gaza|ramallah|rawabi|nablus|hebron|"
+    r"bethlehem|jenin|tulkarm|qalqilya|salfit|jericho|al[- ]bireh)\b|"
+    r"فلسطين|الضفة الغربية|رام الله|روابي|نابلس|الخليل|بيت لحم|جنين|طولكرم|غزة", re.I
+)
+_MIN_YEARS = re.compile(
+    r"\b(?P<minimum>\d{1,2})\s*(?:(?:[-–—]|to)\s*\d{1,2})?\s*\+?\s*"
+    r"years?\b(?:[’']?\s+(?:of\s+)?(?:relevant\s+|professional\s+|hands-on\s+)?experience"
+    r"|\s+(?:in|building|developing|working))", re.I
+)
+_GRAD_REQUIRED = re.compile(
+    r"\b(?:current(?:ly)? (?:enrolled in|pursuing|a) (?:an? )?(?:master[’']?s|ph\.?d\.?|doctoral)"
+    r"|(?:master[’']?s|ph\.?d\.?|doctoral) (?:degree |enrol[lm]ent )?(?:is )?required)\b", re.I
+)
+
+
+def text(value):
+    """Return a useful string from an optional scalar, including pandas nulls."""
+    if value is None:
+        return ""
+    value = str(value).strip()
+    return "" if value.lower() in _MISSING else value
+
+
+def is_internship(row):
+    return bool(_INTERN.search(text(row.get("title"))) or _INTERN.search(text(row.get("job_type"))))
+
+
+def posting_key(url):
+    """Keep requisition parameters, and remove common tracking and LinkedIn URL variants."""
+    try:
+        parts = urlsplit(text(url))
+        if parts.scheme not in {"https", "http"} or not parts.hostname or parts.username or parts.password:
+            return ""
+    except ValueError:
+        return ""
+    host = parts.hostname.lower()
+    path = parts.path.rstrip("/")
+    if host == "linkedin.com" or host.endswith(".linkedin.com"):
+        match = re.search(r"/jobs/view/(?:[^/]*-)?(\d+)$", path)
+        if match:
+            return f"https://www.linkedin.com/jobs/view/{match[1]}"
+    if host == "indeed.com" or host.endswith(".indeed.com"):
+        keys = {value for key, value in parse_qsl(parts.query) if key in {"jk", "vjk"}}
+        if len(keys) == 1 and re.fullmatch(r"[A-Za-z0-9]+", job_id := keys.pop()):
+            return f"https://www.indeed.com/viewjob?jk={job_id}"
+    if host.endswith(".myworkdayjobs.com"):
+        job_path = re.sub(r"^/[a-z]{2}-[a-z]{2}(?=/)", "", path, flags=re.I)
+        if re.fullmatch(r"/[^/]+/job/.+", job_path):
+            return f"https://{host}{job_path}"
+    query = [
+        (key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if not key.lower().startswith("utm_") and key.lower() not in {"trackingid", "refid", "gh_src", "fbclid", "gclid"}
+    ]
+    return urlunsplit(("https", parts.netloc.lower(), path or "/", urlencode(sorted(query)), ""))
+
+
+def _scope_names(value):
+    value = re.sub(r"\b(?:fully\s+)?remote\b|\bonly\b", "", value.lower())
+    return {_ALIASES.get(part, part) for item in re.split(r"[,;/|()]|\s+(?:or|and)\s+", value)
+            if (part := item.strip(" -–—:"))}
+
+
+def _sponsor_evidence(body):
+    for match in _RELOCATION.finditer(body):
+        if not re.search(r"\b(?:no|not|whether|if|need|require)\b", body[max(0, match.start() - 20):match.start()], re.I):
+            return match[0]
+    return ""
+
+
+def posting_eligibility(row, description=None, home_country="Palestine"):
+    """Return (state, evidence). Approval requires explicit posting evidence."""
+    home = _ALIASES.get(home_country.lower(), home_country.lower())
+    location = text(row.get("location"))
+    if re.fullmatch(r"(?:palestine|local)\s*/\s*remote", location, re.I) and not text(row.get("hiring_scope")):
+        location = ""
+    scope = text(row.get("hiring_scope"))
+    title = text(row.get("title"))
+    body = text(row.get("description") if description is None else description)
+    if text(row.get("source")) in {"careers_summary", "careers_page"} and row.get("description_quality") != "verified":
+        return "unknown", "The employer careers page needs a check for this role's full requirements."
+    if _CLOSED.search(body):
+        return "excluded", "The posting says applications are closed."
+    scopes = _scope_names(scope or location)
+    if body and re.search(rf"\b(?:exclud(?:es|ing)|except(?: for)?)\s+(?:applicants in |candidates in )?{re.escape(home)}\b", body, re.I):
+        return "excluded", f"The posting explicitly excludes {home_country}."
+
+    remote = bool(_REMOTE.search(f"{title} {location}") or scope
+                  or text(row.get("is_remote")).lower() in {"true", "1"})
+    office = _OFFICE.search(f"{location} {title}") or _OFFICE_REQUIREMENT.search(body)
+    local_pattern = _PALESTINE if home == "palestine" else re.compile(rf"\b{re.escape(home)}\b", re.I)
+    local = bool(location and (local_pattern.search(location) or (home in scopes and not scope)))
+    # A company headquarters or general preference isn't a location requirement.
+    # A publisher's finite remote list, or a location label consisting solely of
+    # recognized countries, is stronger evidence than a search query's country.
+    sponsorship = _sponsor_evidence(body) and not _NO_SPONSOR.search(body)
+    restriction = _REMOTE_REQUIREMENT.search(body)
+    body_scopes = _scope_names(restriction[1]) if restriction else set()
+    if body_scopes and body_scopes <= (_NAMED_SCOPES | {home}) and home not in body_scopes:
+        return "excluded", f"The posting limits remote hiring to {restriction[1]}."
+    if remote and scopes and scopes <= (_NAMED_SCOPES | {home}) and home not in scopes:
+        return "excluded", f"Remote hiring is limited to {scope or location}."
+    authorization = _AUTHORIZATION.search(body)
+    authorized_scopes = _scope_names(authorization[1]) if authorization else set()
+    if authorized_scopes and authorized_scopes <= (_NAMED_SCOPES | {home}) and home not in authorized_scopes:
+        if not sponsorship:
+            return "excluded", f"The posting requires local residence or work authorization in {authorization[1]}."
+        return "unknown", "Check how the local work-authorization requirement interacts with sponsorship."
+    if workplace := _ROLE_WORKPLACE.search(body):
+        place = workplace[1].strip()
+        if local_pattern.search(place):
+            local = True
+        elif sponsorship:
+            return "international", "The posting welcomes international applicants or offers visa sponsorship. Check the relocation terms."
+        elif (required := _scope_names(place)) and required <= _NAMED_SCOPES:
+            return "excluded", f"The posting says this role is based in {place}."
+        else:
+            return "unknown", f"The posting says this role is based in {place}. Check the workplace requirement."
+    if local and not office and scope and home not in scopes and not _WORLDWIDE.search(scope):
+        return "unknown", "The location and remote hiring area need confirmation."
+    if local and not scope and not location.lower().endswith("/remote"):
+        return "eligible", f"Listed workplace: {location}."
+    if office and not local:
+        if sponsorship:
+            return "international", "The posting welcomes international applicants or offers visa sponsorship. Check the relocation terms."
+        if location and not _REMOTE.fullmatch(location) and location.lower() not in {"remote/unspecified", "local/remote"}:
+            return "excluded", f"The posting describes office or hybrid work in {location}."
+        return "unknown", "Office attendance is mentioned. The workplace needs confirmation."
+    if authorization or _CONDITIONAL_SCOPE.search(body):
+        return "unknown", "The posting mentions a hiring restriction. Check the eligible locations."
+    if remote and home in scopes:
+        return "eligible", f"Remote hiring area includes {home_country}."
+    global_scope = bool(re.fullmatch(r"(?:worldwide|global|anywhere|anywhere in the world)", scope, re.I))
+    if scope and scopes and not global_scope:
+        return "unknown", f"The advertised hiring area is {scope}. Confirm eligibility from {home_country}."
+    if _NO_GLOBAL_REMOTE.search(body):
+        return "unknown", "The posting limits remote work. Check the eligible locations."
+    if _WORLDWIDE.search(f"{title}\n{body}") or (
+        remote and global_scope
+    ):
+        return "eligible", "The posting advertises worldwide remote work."
+    if sponsorship:
+        return "international", "The posting welcomes international applicants or offers visa sponsorship. Check the relocation terms."
+    return "unknown", "The posting does not establish where this applicant can work."
+
+
+def experience_gap(description, experience_level):
+    if experience_level != "entry":
+        return ""
+    body = text(description)
+    required = _GRAD_REQUIRED.search(body)
+    if required and not re.search(r"\b(?:preferred|a plus|optional)\b", required[0], re.I):
+        return "The posting asks for graduate-level enrollment or a graduate degree."
+    for match in _MIN_YEARS.finditer(body):
+        sentence = body[max(0, match.start() - 40):match.end() + 45]
+        if int(match["minimum"]) >= 2 and not re.search(
+            r"\b(?:preferred|desirable|a plus|equivalent|bonus|nice to have)\b", sentence, re.I
+        ):
+            return f"The posting asks for {match[0]}."
+    return ""
+
+
+def _normalized(value):
+    return " ".join(html.unescape(text(value)).casefold().split())
+
+
+def grounded_excerpt(quote, source):
+    """Accept only a short literal excerpt grounded in the supplied material."""
+    quote = " ".join(html.unescape(text(quote)).split()).strip("\"“”")
+    if 8 <= len(quote) <= 170 and _normalized(quote) in _normalized(source):
+        return quote
+    return ""
+
+
+_GENERIC_TERMS = set(
+    "about ability able all also and any applicant applications are been both build building can "
+    "candidate comfortable company data degree develop development engineer engineering experience for from "
+    "good great had has have help including into looking minimum more must needed our over position "
+    "preferred projects relevant required requires role should skills software strong such team than "
+    "that the their these this those through under using was were which will with within work working "
+    "would years your".split()
+)
+
+
+def _evidence_terms(value):
+    normalized = _normalized(value).replace("postgresql", "postgres")
+    terms = {term.strip(".-") for term in re.findall(r"[\w+#.-]{2,}", normalized)}
+    return {term for term in terms if len(term) >= 2 and term not in _GENERIC_TERMS}
+
+
+def assess_match(row, result, cv_text, description, experience_level, *, posting_excerpt=None, cv_excerpt=None):
+    """Use evidence for the recommendation, with skill fit and geography independent."""
+    complete = row.get("description_quality") in {None, "source", "verified"}
+    body = description if complete else ""
+    state, location_note = posting_eligibility(row, body, text(row.get("home_country")) or "Palestine")
+    gap = experience_gap(body, experience_level)
+    posting_excerpt = (description if posting_excerpt is None else posting_excerpt) if complete else ""
+    cv_excerpt = cv_text if cv_excerpt is None else cv_excerpt
+    role_quote = grounded_excerpt(result.get("role_evidence"), posting_excerpt)
+    cv_quote = grounded_excerpt(result.get("cv_evidence"), cv_excerpt)
+    gap_quote = grounded_excerpt(result.get("gap_evidence"), posting_excerpt)
+    score = (3 * result["tech_fit"] + 2 * result["experience_fit"] + 2) // 5
+    result["match_percentage"] = score
+    result["logistics_fit"] = {"eligible": 100, "international": 75, "unknown": 0, "excluded": 0}[state]
+    result["description"] = description
+    pay = text(result.get("compensation"))
+    if not pay or _normalized(pay) not in _normalized(posting_excerpt):
+        result["compensation"] = "Not stated"
+    result["eligibility_note"] = location_note
+    result["gap_note"] = gap or (f'Check this requirement: “{gap_quote}”' if gap_quote else "")
+    result["match_note"] = (
+        f'CV: “{cv_quote}” · Role: “{role_quote}”' if role_quote and cv_quote else ""
+    )
+    evidence = bool(_evidence_terms(role_quote) & _evidence_terms(cv_quote))
+    if not evidence:
+        result["match_note"] = ""
+    result["has_cv_evidence"] = evidence
+    safe = not (result["suspicious"] or result["scam"] or row.get("pre_flagged_low_quality") is True)
+    has_link = bool(posting_key(row.get("job_url")))
+    plausible = result["is_valid"] and score >= 55 and result["tech_fit"] >= 55
+    result["is_valid"] = bool(
+        safe and has_link and plausible and state in {"eligible", "international"} and evidence
+        and row.get("path_fit", True) and row.get("type_fit", True)
+        and not result["gap_note"] and result["experience_fit"] >= 55
+    )
+    result["review_lead"] = bool(safe and has_link and plausible and state != "excluded" and not result["is_valid"])
+    if not result["match_note"]:
+        result["match_note"] = "The CV fit needs a closer look." if complete else "Full job description unavailable."
+    if not row.get("path_fit", True) and not result["gap_note"]:
+        result["gap_note"] = "The title is outside your selected career paths."
+    if not row.get("type_fit", True) and not result["gap_note"]:
+        result["gap_note"] = "The posting's employment type needs confirmation."
+    result["verdict"] = "\n".join(filter(None, (
+        result["match_note"], location_note, result["gap_note"],
+    )))
+    return result

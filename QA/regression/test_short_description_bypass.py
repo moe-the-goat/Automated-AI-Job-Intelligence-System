@@ -4,7 +4,7 @@ Symptom on 2026-05-16: global workflow skipped 33 of 35 jobs in the pre-screen
 with reason `description too short (4 chars)`. The "4 chars" was the literal
 string "nan" — pandas/API gave None and `str(None) == "None"`, `str(NaN) == "nan"`.
 
-The AI's `get_full_job_description` URL-fetch fallback exists specifically to
+The posting reader's URL-fetch fallback exists specifically to
 handle this case, but the pre-screen never let the job reach the AI.
 
 Fix: bypass the short-description rule when description is one of
