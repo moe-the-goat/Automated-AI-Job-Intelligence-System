@@ -195,10 +195,18 @@ def filter_api_jobs(df, hours_old):
     raw_dates = df["date_posted"].astype(str)
     numeric = pd.to_numeric(raw_dates, errors="coerce")
     milliseconds = numeric.abs() >= 100_000_000_000
-    seconds = pd.to_datetime(numeric.where(~milliseconds), unit="s", utc=True, errors="coerce")
-    millis = pd.to_datetime(numeric.where(milliseconds), unit="ms", utc=True, errors="coerce")
-    strings = pd.to_datetime(raw_dates.where(numeric.isna()), format="mixed", utc=True, errors="coerce")
-    posted_at = seconds.fillna(millis).fillna(strings)
+    posted_at = pd.to_datetime(raw_dates.where(numeric.isna()), format="mixed", utc=True, errors="coerce")
+    # Pass only valid epochs to pandas. Masked nulls in the numeric converter
+    # can overflow, even with errors="coerce".
+    for unit, unit_mask, ns_per_unit in (
+        ("s", ~milliseconds, 1_000_000_000),
+        ("ms", milliseconds, 1_000_000),
+    ):
+        in_range = numeric.between(pd.Timestamp.min.value / ns_per_unit, pd.Timestamp.max.value / ns_per_unit)
+        valid = unit_mask & in_range
+        if valid.any():
+            epochs = pd.to_datetime(numeric.loc[valid], unit=unit, utc=True, errors="coerce")
+            posted_at.loc[valid] = epochs.array
     cutoff = pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=hours_old)
     return df[posted_at.isna() | posted_at.ge(cutoff)]
 
