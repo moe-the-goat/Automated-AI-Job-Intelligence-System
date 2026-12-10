@@ -59,6 +59,32 @@ def test_feed_cutoff_respects_date_only_iso_and_epoch_milliseconds():
     assert surviving["company"].tolist() == ["ISO", "Fresh seconds", "Undated"]
 
 
+def test_feed_cutoff_keeps_nulls_and_overflow_values_out_of_epoch_conversion():
+    now = datetime.now(timezone.utc)
+    rows = [
+        {**ROW, "company": "Employer ATS", "date_posted": now.isoformat()},
+        {**ROW, "company": "Recent milliseconds", "date_posted": int(now.timestamp() * 1000)},
+        {**ROW, "company": "Ancient seconds", "date_posted": "1"},
+        {**ROW, "company": "Overflow", "date_posted": "1e308"},
+        {**ROW, "company": "Infinite", "date_posted": "inf"},
+        {**ROW, "company": "Undated", "date_posted": None},
+    ]
+    convert = pd.to_datetime
+
+    def reject_unsafe_epoch_inputs(values, **kwargs):
+        if "unit" in kwargs:
+            assert values.notna().all()
+            assert values.abs().lt(10**13).all()
+        return convert(values, **kwargs)
+
+    feed = pd.DataFrame(rows, index=[0, 0, 1, 1, 2, 2])
+    with patch.object(pd, "to_datetime", side_effect=reject_unsafe_epoch_inputs):
+        surviving = filter_api_jobs(feed, hours_old=72)
+    assert surviving["company"].tolist() == [
+        "Employer ATS", "Recent milliseconds", "Overflow", "Infinite", "Undated",
+    ]
+
+
 def test_seniority_requires_the_role_itself_and_the_lower_end_of_a_range():
     for body in (
         "2-5 years of experience.",
