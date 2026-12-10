@@ -1580,7 +1580,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             # send itself must never be blocked by the feedback feature.
             feedback_url = None
             app_base = os.environ.get("APP_BASE_URL", "").strip().rstrip("/")
-            if app_base and persisted and not email_top.empty:
+            if app_base and persisted:
                 fb_token = create_feedback_token(user_id, run_id, client=client)
                 if fb_token:
                     feedback_url = f"{app_base}/f/{fb_token}"

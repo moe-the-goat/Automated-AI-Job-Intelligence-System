@@ -154,10 +154,10 @@ def test_feedback_lookup_uses_the_checked_posting_and_skips_unreadable_jobs():
     preferences.assert_not_called()
 
 
-def run_worker_with_model_outage(recovery):
+def run_worker_with_model_outage(recovery, *, dry_run=True, location=ROW["location"]):
     jobs = pd.DataFrame([
         {**ROW, "title": f"Backend Engineer {index}", "job_url": f"https://example.org/jobs/{index}",
-         "description": BODY, "description_completeness": "full"}
+         "location": location, "description": BODY, "description_completeness": "full"}
         for index in range(7)
     ])
     tracker = Mock()
@@ -175,14 +175,18 @@ def run_worker_with_model_outage(recovery):
         "_persist_job_results": Mock(return_value=7),
         "_finalize_run": Mock(),
         "_flush_llm_usage": Mock(),
+        "create_feedback_token": Mock(return_value="test-token"),
+        "send_email_transport": Mock(return_value=(True, None)),
         "SupabaseJobTracker": Mock(return_value=tracker),
     }
     user = {"user_id": "test", "notification_email": "candidate@example.org", "cv_text": CV, "frequency_hours": 24}
     with patch.multiple(worker, **config):
-        with patch.dict("os.environ", {"CEREBRAS_API_KEY": "fake", "GEMINI_API_KEY": "fake"}):
+        with patch.dict("os.environ", {
+            "CEREBRAS_API_KEY": "fake", "GEMINI_API_KEY": "fake", "APP_BASE_URL": "https://app.example.org",
+        }):
             with patch("pipeline.core_llm.call_llm_with_fallback", side_effect=RuntimeError("quota exhausted")):
                 with patch("pipeline.core_llm.call_gemini_verdict", side_effect=recovery) as gemini:
-                    worker._run_for_user(user, Mock(), worker._ApiCache(), dry_run=True)
+                    worker._run_for_user(user, Mock(), worker._ApiCache(), dry_run=dry_run)
     return config, gemini.call_count, preferences.call_count
 
 
@@ -202,3 +206,18 @@ def test_total_provider_outage_is_recorded_as_a_failed_run_for_retry():
     assert "No AI provider returned a verdict" in final["error"]
     assert config["_set_next_run"].call_count == 2
     config["_persist_job_results"].assert_not_called()
+
+
+def test_leads_only_email_links_back_to_feedback_for_that_run():
+    config, _, _ = run_worker_with_model_outage(
+        lambda *_, **__: json.dumps(VERDICT), dry_run=False, location="Singapore",
+    )
+    assert config["_persist_job_results"].call_args.args[3].empty
+    config["create_feedback_token"].assert_called_once()
+    assert config["create_feedback_token"].call_args.args == ("test", 1)
+    config["send_email_transport"].assert_called_once()
+    email = config["send_email_transport"].call_args
+    assert "job leads to check" in email.args[1]
+    for part in (email.args[2], email.kwargs["text"]):
+        assert "Rate these leads" in part
+        assert "https://app.example.org/f/test-token" in part
