@@ -281,20 +281,22 @@ PATH_MATCH_WEIGHT = 1.20
 PATH_ROLE_PATTERNS = {
     "backend": (r"\bback[\s\-]?end\b", r"\bserver[\s\-]?side\b", r"\bapis?\b",
                 r"\bmicroservices?\b", r"\bnode(?:\.js)?\b", r"\bdjango\b",
-                r"\bfastapi\b", r"\bspring\b"),
+                r"\bfastapi\b", r"\bspring\b", r"\bpython\s+developer\b",
+                r"\bsoftware\s+engineers?\b"),
     "frontend": (r"\bfront[\s\-]?end\b", r"\breact\b", r"\bvue\b", r"\bangular\b",
                  r"\bnext\.?js\b", r"\bui\s+(?:developer|engineer)\b",
                  r"\bweb\s+(?:developer|engineer)\b"),
-    "fullstack": (r"\bfull[\s\-]?stack\b",),
+    "fullstack": (r"\bfull[\s\-]?stack\b", r"\bsoftware\s+engineers?\b",
+                  r"\bweb\s+(?:developer|engineer)\b"),
     "mobile": (r"\bmobile\b", r"\bios\b", r"\bandroid\b", r"\bflutter\b",
                r"\breact\s+native\b", r"\bswift\b", r"\bkotlin\b"),
     "ai_ml": _AI_ROLE_PATTERNS,
     "data_science": (r"\bdata\s+scien(?:tist|ce)\b", r"\bmachine\s+learning\b",
-                     r"\bstatistician\b"),
+                     r"\bstatistician\b", r"\bapplied\s+scientist\b"),
     "data_analysis": (r"\bdata\s+analyst\b", r"\banalytics\b",
-                      r"\bbusiness\s+intelligence\b", r"\bbi\s+(?:analyst|developer)\b"),
+                      r"\bbusiness\s+(?:intelligence|analyst)\b", r"\bbi\s+(?:analyst|developer)\b"),
     "data_engineering": (r"\bdata\s+engineer\b", r"\betl\b", r"\bdata\s+pipelines?\b",
-                         r"\b(?:data\s+)?warehouse\b", r"\bspark\b"),
+                         r"\b(?:data\s+)?warehouse\b", r"\bspark\b", r"\banalytics\s+engineer\b"),
     "devops": (r"\bdevops\b", r"\bsre\b", r"\bsite\s+reliability\b",
                r"\bplatform\s+engineer\b", r"\bcloud\s+engineer\b",
                r"\binfrastructure\s+engineer\b", r"\bkubernetes\b"),
@@ -302,7 +304,7 @@ PATH_ROLE_PATTERNS = {
            r"\bsdet\b", r"\bautomation\s+engineer\b"),
     "security": (r"\bsecurity\s+(?:engineer|analyst)\b", r"\bappsec\b", r"\binfosec\b",
                  r"\bpenetration\s+tester\b", r"\bcyber\s*security\b"),
-    "embedded": (r"\bembedded\b", r"\bfirmware\b", r"\brtos\b",
+    "embedded": (r"\bembedded\b", r"\bfirmware\b", r"\brtos\b", r"\biot\b",
                  r"\bhardware\s+engineer\b"),
     "game": (r"\bgame\s+(?:developer|engineer|programmer)\b", r"\bunity\b",
              r"\bunreal\b", r"\bgameplay\b"),
@@ -385,6 +387,11 @@ def _title_matches_paths(title, paths):
         if rx and rx.search(title):
             return True
     return False
+
+
+def matches_career_path(title, paths=None):
+    """Match the same titles for discovery, ranking, and the shortlist."""
+    return _title_matches_paths(str(title or ""), _PATH_ROLE_RES if paths is None else paths)
 
 
 def compute_role_weight(row, paths=None):

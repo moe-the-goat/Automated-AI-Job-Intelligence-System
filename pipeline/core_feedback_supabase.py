@@ -131,6 +131,29 @@ def load_candidate_preferences(user_id: str, client=None) -> str:
         return ""
 
 
+def load_blocked_companies(user_id, client):
+    """Read only the requesting user's current company-block reactions."""
+    if not user_id:
+        return set()
+    companies = set()
+    page_size = 500
+    try:
+        for offset in range(0, 10_000, page_size):
+            rows = (
+                client.table("feedback").select("company").eq("user_id", user_id)
+                .eq("feedback_type", "block_company").order("id")
+                .range(offset, offset + page_size - 1).execute()
+            ).data or []
+            companies.update(
+                " ".join(row["company"].casefold().split()) for row in rows if row.get("company")
+            )
+            if len(rows) < page_size:
+                break
+    except Exception as exc:
+        logger.warning("Could not load company blocks for user %s: %s", user_id, exc)
+    return companies
+
+
 def count_feedback_entries(user_id: str, client=None) -> int:
     """Return profiles.feedback_count for the user.
 
@@ -159,6 +182,17 @@ def count_feedback_entries(user_id: str, client=None) -> int:
         return 0
 
 
+def _feedback_changed_since(submitted_at, embedded_at):
+    if not submitted_at or not embedded_at:
+        return False
+    try:
+        changed = datetime.fromisoformat(submitted_at.replace("Z", "+00:00"))
+        embedded = datetime.fromisoformat(embedded_at.replace("Z", "+00:00"))
+        return changed > embedded
+    except (TypeError, ValueError):
+        return True
+
+
 def load_feedback_embeddings(user_id: str, client=None) -> dict:
     """Return the user's feedback corpus shaped for core_embedding.retrieve_relevant_feedback.
 
@@ -182,11 +216,11 @@ def load_feedback_embeddings(user_id: str, client=None) -> dict:
         resp = (
             client.table("feedback")
             .select(
-                "id, feedback_type, title, company, note, "
-                "feedback_embeddings!inner(embedding)"
+                "id, feedback_type, title, company, note, submitted_at, "
+                "feedback_embeddings!inner(embedding, embedded_at)"
             )
             .eq("user_id", user_id)
-            .order("submitted_at", desc=False)
+            .order("submitted_at", desc=True)
             .execute()
         )
     except Exception as e:
@@ -201,6 +235,8 @@ def load_feedback_embeddings(user_id: str, client=None) -> dict:
         if isinstance(embed_payload, list):
             embed_payload = embed_payload[0] if embed_payload else None
         if not isinstance(embed_payload, dict):
+            continue
+        if _feedback_changed_since(row.get("submitted_at"), embed_payload.get("embedded_at")):
             continue
         vec = _parse_pgvector(embed_payload.get("embedding"))
         if vec is None:
@@ -217,15 +253,12 @@ def ensure_feedback_embeddings(
     user_id: str,
     embed_api_key: str,
     client=None,
+    *,
+    min_entries=0,
 ) -> int:
-    """Embed any feedback rows that don't have an embedding yet. Return total count.
+    """Embed new or edited feedback once the retrieval corpus is large enough.
 
-    Idempotent. Loads only the feedback IDs that already have an embedding,
-    then embeds and inserts everything else. Re-running is a no-op when the
-    corpus is up to date.
-
-    Returns the user's total feedback row count so the caller can use it to
-    flip the RAG_FEEDBACK_THRESHOLD switch.
+    Returns the feedback count so the caller can decide when to use retrieval.
     """
     if not user_id:
         return 0
@@ -234,9 +267,9 @@ def ensure_feedback_embeddings(
     try:
         all_resp = (
             client.table("feedback")
-            .select("id, feedback_type, title, company, note")
+            .select("id, feedback_type, title, company, note, submitted_at")
             .eq("user_id", user_id)
-            .order("submitted_at", desc=False)
+            .order("submitted_at", desc=True)
             .execute()
         )
         feedback_rows = all_resp.data or []
@@ -245,22 +278,26 @@ def ensure_feedback_embeddings(
         return 0
 
     total = len(feedback_rows)
-    if total == 0:
-        return 0
+    if total == 0 or total < min_entries:
+        return total
 
     try:
         emb_resp = (
             client.table("feedback_embeddings")
-            .select("feedback_id")
+            .select("feedback_id, embedded_at")
             .eq("user_id", user_id)
             .execute()
         )
-        already_embedded = {r["feedback_id"] for r in (emb_resp.data or []) if r.get("feedback_id") is not None}
+        already_embedded = {r["feedback_id"]: r.get("embedded_at") for r in (emb_resp.data or [])}
     except Exception as e:
         logger.warning("ensure_feedback_embeddings: existing-embedding fetch failed for %s: %s", user_id, e)
-        already_embedded = set()
+        return total
 
-    missing = [r for r in feedback_rows if r["id"] not in already_embedded]
+    missing = [
+        row for row in feedback_rows
+        if row["id"] not in already_embedded
+        or _feedback_changed_since(row.get("submitted_at"), already_embedded[row["id"]])
+    ]
     if not missing:
         return total
 
@@ -290,6 +327,9 @@ def ensure_feedback_embeddings(
             # JSON array to a Postgres array literal "{1,2,3}", which fails the
             # vector cast. Send the bracket-string form explicitly.
             "embedding": to_pgvector_literal(vec),
+            # Store the timestamp of the version we embedded. If feedback
+            # changes mid-request, the new revision will still be refreshed.
+            "embedded_at": row.get("submitted_at") or datetime.now(timezone.utc).isoformat(),
         })
 
     if not new_rows:

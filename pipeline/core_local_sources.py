@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 import pandas as pd
 
 from pipeline.logging_setup import get_logger
+from pipeline.core_match import text
 from pipeline.core_ats import (
     extract_linkedin_handle,
     get_jobs_for_company as get_ats_jobs,
@@ -287,6 +288,15 @@ def load_local_companies():
     return pd.DataFrame()
 
 
+def _local_company_matches(expected, actual):
+    expected = " ".join(re.findall(r"\w+", text(expected).casefold()))
+    actual = " ".join(re.findall(r"\w+", text(actual).casefold()))
+    if not expected or not actual:
+        return False
+    shorter, longer = sorted((expected, actual), key=len)
+    return shorter == longer or (len(shorter) >= 4 and longer.startswith(shorter + " "))
+
+
 def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS):
     """Gather raw local-market jobs from every local source. Returns a list of dicts.
 
@@ -360,8 +370,7 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
                     hours_old=lookback_days * 24,
                 )
                 for _, j_row in jobspy_res.iterrows():
-                    found_company = str(j_row.get("company", "")).lower()
-                    if company_name.lower() in found_company or found_company in company_name.lower():
+                    if _local_company_matches(company_name, j_row.get("company")):
                         raw_jobs.append(j_row.to_dict())
                         stats["jobspy_jobs"] += 1
             except Exception as e:

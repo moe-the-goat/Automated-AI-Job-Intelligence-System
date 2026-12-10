@@ -24,6 +24,7 @@ class _Query:
         self._gte = {}
         self._upsert = None
         self._on_conflict = None
+        self._range = (0, None)
 
     def select(self, *_a, **_k):
         return self
@@ -34,6 +35,13 @@ class _Query:
 
     def gte(self, col, val):
         self._gte[col] = val
+        return self
+
+    def order(self, *_a, **_k):
+        return self
+
+    def range(self, start, end):
+        self._range = (start, end + 1)
         return self
 
     def upsert(self, rows, on_conflict=None):
@@ -55,7 +63,8 @@ class _Query:
         # gte on embedded_at (ISO strings compare lexicographically)
         for col, val in self._gte.items():
             rows = [r for r in rows if (r.get(col) or "") >= val]
-        return _Resp(rows)
+        start, end = self._range
+        return _Resp(rows[start:end])
 
 
 class _Store(dict):

@@ -22,6 +22,7 @@ import os
 from typing import Optional
 
 from pipeline.logging_setup import get_logger
+from pipeline.core_match import posting_key
 
 logger = get_logger(__name__)
 
@@ -29,6 +30,22 @@ logger = get_logger(__name__)
 # Cache the client at module level so a multi-user run that touches Supabase
 # 50 times reuses the same connection pool instead of reconnecting per call.
 _CACHED_CLIENT = None
+_HISTORY_PAGE_SIZE = 500
+
+
+def _read_history(client, table, columns, user_id, timestamp, since):
+    offset = 0
+    while True:
+        response = (
+            client.table(table).select(columns).eq("user_id", user_id)
+            .gte(timestamp, since).order("job_url")
+            .range(offset, offset + _HISTORY_PAGE_SIZE - 1).execute()
+        )
+        page = response.data or []
+        yield from page
+        if len(page) < _HISTORY_PAGE_SIZE:
+            break
+        offset += len(page)
 
 
 class SupabaseConfigError(RuntimeError):
@@ -113,15 +130,9 @@ class SupabaseJobTracker:
             since = (
                 datetime.now(timezone.utc) - timedelta(days=SEEN_JOBS_LOOKBACK_DAYS)
             ).isoformat()
-            resp = (
-                self._client.table("seen_jobs")
-                .select("job_url")
-                .eq("user_id", self.user_id)
-                .gte("evaluated_at", since)
-                .execute()
-            )
             self.seen_urls = {
-                row["job_url"] for row in (resp.data or []) if row.get("job_url")
+                key for row in _read_history(self._client, "seen_jobs", "job_url", self.user_id, "evaluated_at", since)
+                if (key := posting_key(row.get("job_url")))
             }
             logger.info(
                 "SupabaseJobTracker: loaded %d seen URL(s) for user %s.",
@@ -135,9 +146,10 @@ class SupabaseJobTracker:
             self.seen_urls = set()
 
     def is_seen(self, url: Optional[str]) -> bool:
-        return bool(url) and url in self.seen_urls
+        return posting_key(url) in self.seen_urls
 
     def mark_seen(self, url: Optional[str]) -> None:
+        url = posting_key(url)
         if not url:
             return
         if url not in self.seen_urls:
@@ -195,19 +207,13 @@ def load_job_embedding_history(user_id: str, client=None) -> dict:
         datetime.now(timezone.utc) - timedelta(days=JOB_EMBEDDING_LOOKBACK_DAYS)
     ).isoformat()
     try:
-        resp = (
-            client.table("job_embeddings")
-            .select("job_url, embedding")
-            .eq("user_id", user_id)
-            .gte("embedded_at", since)
-            .execute()
-        )
+        rows = list(_read_history(client, "job_embeddings", "job_url, embedding", user_id, "embedded_at", since))
     except Exception as e:
         logger.warning("load_job_embedding_history failed for %s: %s", user_id, e)
         return {}
 
     out = {}
-    for row in resp.data or []:
+    for row in rows:
         url = row.get("job_url")
         vec = row.get("embedding")
         if url and isinstance(vec, list) and vec:

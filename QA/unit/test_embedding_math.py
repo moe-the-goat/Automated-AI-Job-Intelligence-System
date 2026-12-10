@@ -208,15 +208,16 @@ from pipeline.core_embedding import attach_similarity
 def test_attach_similarity_no_api_key_yields_zero_similarity_but_weighted_column():
     """Without an API key we still need both columns present for downstream code."""
     df = pd.DataFrame([
-        {"title": "Engineer", "location": "Berlin, Germany", "description": "Build great stuff.", "job_url": "u1"},
         {"title": "Engineer", "location": "Bangalore, India", "description": "Build great stuff.", "job_url": "u2"},
+        {"title": "Engineer", "location": "Berlin, Germany", "description": "Build great stuff.", "job_url": "u1"},
     ])
     out, embeddings = attach_similarity(df, cv_text="some cv text", api_key="")
     assert "similarity" in out.columns
     assert "weighted_score" in out.columns
     # No similarity computed -> all zeros, and no embeddings collected.
     assert (out["similarity"] == 0.0).all()
-    assert (out["weighted_score"] == 0.0).all()
+    assert out["job_url"].tolist() == ["u1", "u2"]
+    assert out.iloc[0]["weighted_score"] > out.iloc[1]["weighted_score"]
     assert embeddings == {}
 
 

@@ -174,14 +174,17 @@ def fetch_careers_page(url):
 #      {title, company, location, job_url, description, job_type, date_posted}
 # ---------------------------------------------------------------------------
 
-def _normalize_job(title, company, location, job_url, description, date_posted, job_type="fulltime"):
+def _normalize_job(title, company, location, job_url, description, date_posted, job_type=None,
+                   description_completeness="partial"):
     return {
         "title": title or "",
         "company": company or "",
         "location": location or "Remote/Unspecified",
         "job_url": job_url or "",
         "description": description or "",
-        "job_type": job_type,
+        "description_completeness": description_completeness,
+        "job_type": job_type or "fulltime",
+        "job_type_is_inferred": not job_type,
         "date_posted": date_posted or "",
     }
 
@@ -190,9 +193,7 @@ def fetch_greenhouse_jobs(token, company_name):
     """https://boards-api.greenhouse.io/v1/boards/{token}/jobs?content=true (public, no auth).
 
     The `content=true` query param makes Greenhouse inline each job's full
-    description in the SAME response — no N+1 follow-up calls. Saves us from
-    the anti-bot scraping fallback in core_ai.get_full_job_description when
-    a Greenhouse job reaches the AI evaluator.
+    description in the same response, avoiding one request per job.
     """
     import requests
     url = f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs?content=true"
@@ -224,6 +225,7 @@ def parse_greenhouse_payload(payload, company_name):
             location=loc,
             job_url=j.get("absolute_url", ""),
             description=_clean_greenhouse_content(j.get("content", "")),
+            description_completeness="full",
             date_posted=j.get("updated_at", "") or j.get("first_published", ""),
         ))
     return out
@@ -232,21 +234,14 @@ def parse_greenhouse_payload(payload, company_name):
 def _clean_greenhouse_content(content):
     """Strip HTML tags + unescape entities from Greenhouse's `content` field.
 
-    Greenhouse stores the description as HTML-escaped HTML (e.g.
-    `&lt;p&gt;Build great products&lt;/p&gt;`). We unescape, strip tags, and
-    collapse whitespace. BS4 is imported lazily because most pipelines never
-    hit a Greenhouse job at all.
+    Greenhouse stores the description as HTML-escaped HTML. Preserve paragraphs
+    and headings when converting it to plain text.
     """
     if not content:
         return ""
     import html as _html
-    unescaped = _html.unescape(content)
-    try:
-        from bs4 import BeautifulSoup
-        text = BeautifulSoup(unescaped, "html.parser").get_text(separator=" ")
-    except Exception:
-        text = re.sub(r"<[^>]+>", " ", unescaped)        # fallback if BS4 absent
-    return re.sub(r"\s+", " ", text).strip()
+    from pipeline.core_posting import clean_description
+    return clean_description(_html.unescape(content))
 
 
 def fetch_lever_jobs(token, company_name):
@@ -264,17 +259,26 @@ def fetch_lever_jobs(token, company_name):
 
 
 def parse_lever_payload(payload, company_name):
+    from pipeline.core_posting import clean_description
+
     out = []
     for j in (payload or []):
         if not isinstance(j, dict):
             continue
         cats = j.get("categories", {}) or {}
+        sections = [clean_description(j.get("descriptionPlain") or j.get("description"))]
+        for section in j.get("lists") or ():
+            if isinstance(section, dict):
+                sections.append(clean_description(section.get("text")))
+                sections.append(clean_description(section.get("content")))
+        sections.append(clean_description(j.get("additionalPlain") or j.get("additional")))
         out.append(_normalize_job(
             title=j.get("text", ""),
             company=company_name,
             location=cats.get("location", "") or "",
             job_url=j.get("hostedUrl", ""),
-            description=j.get("descriptionPlain", "") or j.get("description", "") or "",
+            description="\n".join(filter(None, sections)),
+            description_completeness="full",
             date_posted=_lever_ms_to_iso(j.get("createdAt")),
         ))
     return out
@@ -367,6 +371,7 @@ def parse_ashby_payload(payload, company_name):
             location=loc,
             job_url=j.get("jobUrl", "") or j.get("applyUrl", ""),
             description=j.get("descriptionPlain", "") or j.get("descriptionHtml", "") or "",
+            description_completeness="full",
             date_posted=j.get("publishedAt", "") or j.get("updatedAt", ""),
             job_type=job_type,
         ))
@@ -426,7 +431,7 @@ def parse_workday_payload(payload, company_name, tenant="", cluster="", site="")
             company=company_name,
             location=j.get("locationsText", "") or "",
             job_url=job_url,
-            description="",                       # detail endpoint required for body; skip
+            description="",                       # resolved from the requisition detail
             date_posted=j.get("postedOn", "") or "",
         ))
     return out
@@ -513,6 +518,7 @@ def parse_factorialhr_payload(payload, company_name, token=""):
             location=loc,
             job_url=job_url,
             description=description,
+            description_completeness="full",
             date_posted=j.get("published_at", "") or j.get("created_at", "") or "",
             job_type=job_type,
         ))
@@ -795,14 +801,16 @@ def parse_jina_jobs_response(text, company_name):
         title = (j.get("title") or "").strip()
         if not title:
             continue                                # skip placeholders
-        out.append(_normalize_job(
+        job = _normalize_job(
             title=title,
             company=company_name,
             location=(j.get("location") or "").strip(),
             job_url=(j.get("job_url") or "").strip(),
             description=(j.get("description") or "").strip(),
             date_posted=(j.get("date_posted") or "").strip(),
-        ))
+        )
+        job["source"] = "careers_summary"
+        out.append(job)
     return out
 
 
@@ -893,7 +901,7 @@ def extract_jobs_from_careers_page(careers_url, company_name, gemini_api_key,
             "Careers cache hit for %s (%d job(s)) — skipping Gemini extraction.",
             company_name, len(cached),
         )
-        return cached
+        return [{"source": "careers_summary", **job} for job in cached]
 
     if html is None:
         html = fetch_careers_page(careers_url)
@@ -903,6 +911,12 @@ def extract_jobs_from_careers_page(careers_url, company_name, gemini_api_key,
     if len(bs_text) >= BS_MIN_USEFUL_CHARS:
         jobs = _gemini_structure_jobs(bs_text, careers_url, company_name, gemini_api_key,
                                       source_label="BS4", model=model)
+        page_text = " ".join(bs_text.casefold().split())
+        for job in jobs:
+            title = " ".join(job["title"].casefold().split())
+            if not job["job_url"] and len(title) >= 12 and title in page_text:
+                job["job_url"] = careers_url
+                job["source"] = "careers_page"
         if not jobs:
             # BS extraction yielded text but no jobs — could be the model missed
             # them, or the page legitimately has no openings. Fall through to Jina

@@ -158,6 +158,7 @@ def parse_telegram_preview(html: str, channel: str, lookback_days: int,
             "job_url": apply_link or permalink,  # prefer the apply target, else the post
             "description": text[:4000],
             "job_type": "fulltime",
+            "job_type_is_inferred": True,
             "source": "telegram",
             "date_posted": post_dt.isoformat() if post_dt else "",
         })

@@ -24,13 +24,14 @@ Never raises into the pipeline — a dead page or a malformed JSON-LD block is
 logged and skipped so one bad listing can't stop the run.
 """
 
-import json
 import re
 from datetime import datetime, timezone, timedelta
-from html import unescape
 from typing import List, Dict, Optional
 
 import requests
+from bs4 import BeautifulSoup
+from pipeline.core_match import is_internship
+from pipeline.core_posting import clean_description, job_postings, posting_expired, posting_records_for_url
 
 from pipeline.logging_setup import get_logger
 
@@ -43,7 +44,6 @@ USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTM
 HTTP_TIMEOUT = 20
 
 _DETAIL_RE = re.compile(r'href="(https?://www\.jobs\.ps/en/jobs/[a-z0-9\-]+-\d+)"', re.IGNORECASE)
-_LDJSON_RE = re.compile(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', re.S | re.IGNORECASE)
 
 
 def extract_detail_urls(listings_html: str) -> List[str]:
@@ -53,18 +53,6 @@ def extract_detail_urls(listings_html: str) -> List[str]:
         if m not in seen:
             seen.append(m)
     return seen
-
-
-def _clean_text(html_fragment: str) -> str:
-    """Strip tags + unescape entities from a JSON-LD description. Keeps Arabic."""
-    if not html_fragment:
-        return ""
-    text = re.sub(r"<br\s*/?>", "\n", str(html_fragment), flags=re.IGNORECASE)
-    text = re.sub(r"<[^>]+>", " ", text)
-    text = unescape(text)
-    text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"\n\s*\n+", "\n", text)
-    return text.strip()
 
 
 def _location_str(job_location) -> str:
@@ -95,23 +83,12 @@ def parse_jobposting_ld(detail_html: str, url: str, lookback_days: int,
     now = now or datetime.now(timezone.utc)
     cutoff = now - timedelta(days=lookback_days)
 
-    posting = None
-    for raw in _LDJSON_RE.findall(detail_html or ""):
-        try:
-            data = json.loads(raw)
-        except (ValueError, TypeError):
-            continue
-        # Could be a single object or a @graph list.
-        candidates = data if isinstance(data, list) else [data]
-        if isinstance(data, dict) and isinstance(data.get("@graph"), list):
-            candidates = data["@graph"]
-        for c in candidates:
-            if isinstance(c, dict) and c.get("@type") == "JobPosting":
-                posting = c
-                break
-        if posting:
-            break
-    if not posting:
+    records = list(job_postings(BeautifulSoup(detail_html or "", "html.parser")))
+    matches = posting_records_for_url(records, url)
+    if len(matches) != 1:
+        return None
+    posting = matches[0]
+    if posting_expired(posting.get("validThrough"), now):
         return None
 
     # Recency from datePosted (date-only or full ISO).
@@ -135,19 +112,29 @@ def parse_jobposting_ld(detail_html: str, url: str, lookback_days: int,
     if isinstance(org, dict):
         company = str(org.get("name", "")).strip()
 
-    description = _clean_text(posting.get("description", ""))
+    description = clean_description(posting.get("description"))
     emp = posting.get("employmentType")
-    job_type = "internship" if "intern" in title.lower() else "fulltime"
-    if isinstance(emp, str) and "part" in emp.lower():
+    employment = emp if isinstance(emp, list) else [emp]
+    employment = " ".join(str(entry or "") for entry in employment).lower()
+    if is_internship({"title": title, "job_type": employment}):
+        job_type = "internship"
+    elif "part" in employment:
         job_type = "parttime"
+    elif "contract" in employment or "temporary" in employment:
+        job_type = "contract"
+    else:
+        job_type = "fulltime"
 
     return {
         "title": title,
         "company": company,
         "location": _location_str(posting.get("jobLocation")),
+        "location_is_inferred": not posting.get("jobLocation"),
         "job_url": url,
-        "description": description[:6000],
+        "description": description,
+        "description_completeness": "full",
         "job_type": job_type,
+        "job_type_is_inferred": not employment.strip() and job_type == "fulltime",
         "source": "jobs_ps",
         "date_posted": post_dt.isoformat() if post_dt else str(date_posted),
     }

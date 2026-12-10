@@ -203,14 +203,13 @@ def get_cv_embedding(cv_text, api_key):
         return None
 
     from google import genai  # lazy: don't require this at import time
-    # One CV embed per run (and it's cached) — account choice is immaterial; use
-    # the first. The high-volume job embeds below are what rotate across accounts.
-    client = genai.Client(api_key=keys[0])
     logger.info("CV embedding: regenerating (CV changed or first run).")
-    vec = _embed_text(client, cv_text)
-    if vec is not None:
-        _write_cached_embedding(cv_text, vec)
-    return vec
+    for key in keys:
+        vec = _embed_text(genai.Client(api_key=key), cv_text)
+        if vec is not None:
+            _write_cached_embedding(cv_text, vec)
+            return vec
+    return None
 
 
 def embed_jobs(rows, api_key, throttle_seconds=EMBED_THROTTLE_SECONDS, cache=None):
@@ -320,9 +319,9 @@ def attach_similarity(combined_jobs, cv_text, api_key, throttle_seconds=EMBED_TH
     and update_embedding_history. URLs whose embedding call failed (None) are
     omitted from the dict.
 
-    Best-effort: if embedding fails entirely (no API key, no network), every
-    row gets similarity=0.0 and weighted_score=0.0, and the embeddings dict
-    comes back empty — region/trust/role weights still order the result.
+    If the CV cannot be embedded, use region, trust and career-path weights
+    to rank candidates. Report similarity as unavailable through the empty
+    embedding map.
     """
     if combined_jobs.empty:
         return combined_jobs, {}
@@ -333,9 +332,8 @@ def attach_similarity(combined_jobs, cv_text, api_key, throttle_seconds=EMBED_TH
     if cv_vec is None:
         out = combined_jobs.copy()
         out["similarity"] = 0.0
-        weights = [compute_combined_weight(r, paths) for r in out.to_dict("records")]
-        out["weighted_score"] = [0.0 for _ in weights]
-        return out, {}
+        out["weighted_score"] = [compute_combined_weight(row, paths) for row in out.to_dict("records")]
+        return out.sort_values("weighted_score", ascending=False, kind="stable").reset_index(drop=True), {}
 
     rows = combined_jobs.to_dict("records")
     job_vecs = embed_jobs(rows, api_key, throttle_seconds=throttle_seconds, cache=job_embed_cache)
@@ -353,7 +351,7 @@ def attach_similarity(combined_jobs, cv_text, api_key, throttle_seconds=EMBED_TH
     out = combined_jobs.copy()
     out["similarity"] = sims
     out["weighted_score"] = weighted
-    out = out.sort_values("weighted_score", ascending=False).reset_index(drop=True)
+    out = out.sort_values("weighted_score", ascending=False, kind="stable").reset_index(drop=True)
     return out, url_to_emb
 
 
@@ -653,7 +651,8 @@ def retrieve_relevant_feedback(job_row, feedback_embeddings, api_key, top_k=5):
         if not vec or not text:
             continue
         sim = cosine_similarity(job_vec, vec)
-        scored.append((sim, text))
+        if sim > 0:
+            scored.append((sim, text))
 
     if not scored:
         return ""

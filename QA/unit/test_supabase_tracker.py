@@ -37,6 +37,7 @@ class _FakeQuery:
         self._insert_payload = None
         self._on_conflict = None
         self._ignore_duplicates = False
+        self._range = (0, None)
 
     def select(self, *_cols):
         self.ops.append(("select", self.table, _cols))
@@ -58,6 +59,10 @@ class _FakeQuery:
         return self
 
     def limit(self, *a, **k):
+        return self
+
+    def range(self, start, end):
+        self._range = (start, end + 1)
         return self
 
     def upsert(self, rows, on_conflict=None, ignore_duplicates=False):
@@ -91,7 +96,8 @@ class _FakeQuery:
             rows = [r for r in rows if isinstance(r, dict) and r.get("user_id") == user_id]
         if since is not None:
             rows = [r for r in rows if (r.get("evaluated_at") or "9999") >= since]
-        return _FakeResp(rows)
+        start, end = self._range
+        return _FakeResp(sorted(rows, key=lambda row: row["job_url"])[start:end])
 
 
 class _FakeStore(dict):
@@ -177,3 +183,16 @@ def test_construction_requires_user_id():
     except ValueError:
         raised = True
     assert raised, "must reject empty user_id to prevent cross-tenant leaks"
+
+
+def test_seen_history_pages_and_recognizes_tracking_url_variants():
+    client = _FakeClient()
+    client.store["seen_jobs"] = [
+        {"user_id": "user-a", "job_url": f"https://a/{index:04}"}
+        for index in range(1200)
+    ] + [
+        {"user_id": "user-a", "job_url": "https://ca.linkedin.com/jobs/view/role-at-company-12345?trackingId=old"}
+    ]
+    tracker = SupabaseJobTracker("user-a", client=client)
+    assert len(tracker.seen_urls) == 1201
+    assert tracker.is_seen("https://www.linkedin.com/jobs/view/12345")
