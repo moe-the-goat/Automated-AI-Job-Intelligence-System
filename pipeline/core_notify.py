@@ -673,8 +673,9 @@ def format_match_digest(matches, leads, feedback_url=None, today=None):
                 + "</div>"
             )
     if feedback_url and posting_key(feedback_url):
-        body.append(f'<p><a href="{escape(feedback_url, quote=True)}">Rate your matches</a></p>')
-        plain.extend(("\nRate your matches", feedback_url))
+        feedback_label = "Rate your matches" if count else "Rate these leads"
+        body.append(f'<p><a href="{escape(feedback_url, quote=True)}">{feedback_label}</a></p>')
+        plain.extend((f"\n{feedback_label}", feedback_url))
     footer = "You can pause these emails in your preferences."
     body.append(f'<p style="font-size:12px;color:#435569;margin-top:20px">{footer}</p>')
     plain.extend(("\n" + footer, ""))
