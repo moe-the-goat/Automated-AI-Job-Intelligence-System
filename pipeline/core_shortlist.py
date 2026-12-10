@@ -1,0 +1,140 @@
+"""Bounded posting enrichment and shortlist allocation for the worker."""
+import re
+
+import pandas as pd
+
+from pipeline.core_match import classify_posting_location, mandatory_mismatch, text
+from pipeline.core_posting import posting_context, resolve_posting_description
+from pipeline.region_weighting import PATH_LABELS, matches_career_path
+
+
+PREFETCH_LIMIT = 8
+_ROUTES = ("local", "remote", "international")
+_GENERAL_ROLE = re.compile(
+    r"^(?:(?:junior|graduate|entry[- ]level|associate) )?"
+    r"(?:software (?:engineer|developer|engineering)|engineer|developer|software)"
+    r"(?: (?:intern(?:ship)?|i|graduate))?$", re.I,
+)
+_DUTY = re.compile(
+    r"^(?:you(?:'ll| will) (?:help )?(?:to )?)?(?:build|design|develop|implement|train|deploy|"
+    r"maintain|test|work on|research|evaluate|contribute to)\b", re.I,
+)
+
+
+def candidate_path_matches(title, body, paths):
+    """Use named duties to disambiguate generic titles when the body is verified."""
+    title = text(title)
+    duties = []
+    if body and _GENERAL_ROLE.fullmatch(title):
+        duties = [line.strip(" -*•") for line in re.split(r"\n|(?<=[.!?])\s+", body)]
+        duties = [line for line in duties if _DUTY.match(line)]
+    content = "\n".join((title, *duties))
+    return tuple(path for path in paths if matches_career_path(content, (path,)))
+
+
+def shortlist_metadata(row, paths, body):
+    _, _, route = classify_posting_location(row, body, text(row.get("home_country")) or "Palestine")
+    matches = candidate_path_matches(row.get("title"), body, paths)
+    return {
+        "hiring_route": route,
+        "has_location_evidence": bool(route),
+        "path_matches": matches,
+        "path_fit": not paths or bool(matches),
+    }
+
+
+def _choose_coverage(pool, paths, budget):
+    """Reserve one result per route and path from a bounded share of slots."""
+    chosen = []
+    covered_paths = set()
+    for route in _ROUTES:
+        if len(chosen) >= budget:
+            return chosen
+        candidates = [(index, paths) for index, hiring_route, paths in pool if hiring_route == route]
+        if candidates:
+            index, matches = max(candidates, key=lambda item: len(set(item[1]) - covered_paths))
+            chosen.append(index)
+            covered_paths.update(matches)
+    for path in paths:
+        if len(chosen) >= budget:
+            break
+        if path not in covered_paths:
+            for index, _, matches in pool:
+                if path in matches:
+                    chosen.append(index)
+                    covered_paths.update(matches)
+                    break
+    return chosen
+
+
+def enrich_shortlist_candidates(frame, paths, cv_text, cache, *, limit=PREFETCH_LIMIT):
+    """Resolve a few promising roles before an incomplete snippet affects ranking."""
+    rows = frame.to_dict("records")
+    prospects = []
+    for index, row in enumerate(rows):
+        promising = row["path_fit"] or row["hiring_route"] or _GENERAL_ROLE.fullmatch(row["title"])
+        has_linkedin_url = row["posting_key"].startswith("https://www.linkedin.com/jobs/view/")
+        if promising and row.get("source") != "careers_page" and (not row["_complete_source"] or has_linkedin_url):
+            # Unknown routes and generic titles can gain evidence here.
+            prospects.append((index, row["hiring_route"], row["path_matches"]))
+    prospects.sort(key=lambda item: rows[item[0]]["_complete_source"])
+
+    chosen = _choose_coverage(prospects, paths, max(0, limit // 2))
+    # Use the remaining fetches on candidates with a plausible route to
+    # discovery, including generic roles with an employer link.
+    priority = sorted(
+        prospects, key=lambda item: (
+            not rows[item[0]]["_complete_source"],
+            bool(text(rows[item[0]].get("job_url_direct"))),
+            rows[item[0]]["path_fit"],
+            not item[1],
+        ), reverse=True,
+    )
+    for index, _, _ in priority:
+        if len(chosen) >= limit:
+            break
+        if index not in chosen:
+            chosen.append(index)
+
+    for index in chosen:
+        posting = resolve_posting_description(rows[index], cache, find_employer=True)
+        if posting.quality == "closed":
+            rows[index] = None
+        elif posting.quality == "verified":
+            row = posting_context(rows[index], posting)
+            state, _, _ = classify_posting_location(row, posting.body, row["home_country"])
+            if state == "excluded" or mandatory_mismatch(row, posting.body, cv_text):
+                rows[index] = None
+                continue
+            row["description"] = posting.body
+            row["_complete_source"] = True
+            row.update(shortlist_metadata(row, paths, posting.body))
+            rows[index] = row
+    rows = [row for row in rows if row is not None]
+    return pd.DataFrame(rows) if rows else frame.iloc[0:0]
+
+
+def split_shortlist(frame, top_n, wildcard_count, paths):
+    """Fill the primary budget with covered routes/paths, then normal ranked choices."""
+    frame = frame.sort_values(
+        ["has_location_evidence", "path_fit"], ascending=False, kind="stable",
+    ).reset_index(drop=True)
+    if len(frame) <= top_n:
+        return frame, frame.iloc[0:0]
+
+    pool = [
+        (index, row.hiring_route, row.path_matches)
+        for index, row in enumerate(frame.itertuples(index=False))
+        if row.path_fit
+    ]
+    paths = tuple(dict.fromkeys(path for path in paths if path in PATH_LABELS))
+    # Leave the majority of the primary budget to overall ranking. Very small
+    # budgets still have space to cover the routes represented in the pool.
+    reserve_budget = min(top_n, max(min(top_n, len(_ROUTES)), top_n // 3))
+    reserved = _choose_coverage(pool, paths, reserve_budget)
+    reserved_set = set(reserved)
+    primary = reserved + [index for index in frame.index if index not in reserved_set][:top_n - len(reserved)]
+    primary.sort()
+    rest = frame.drop(primary)
+    wildcards = rest.sample(min(wildcard_count, len(rest)), random_state=42)
+    return pd.concat([frame.loc[primary], wildcards], ignore_index=True), rest.drop(wildcards.index)

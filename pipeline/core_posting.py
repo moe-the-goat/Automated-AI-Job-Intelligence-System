@@ -4,7 +4,7 @@ import re
 from time import monotonic
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
@@ -48,6 +48,7 @@ class PostingDescription:
     location: str = ""
     hiring_scope: str = ""
     remote: bool | None = None
+    employer_link: str = ""
 
 
 def clean_description(value):
@@ -194,6 +195,24 @@ def posting_expired(value, now):
     return expiry < now
 
 
+def _linked_employer_application(soup, url):
+    # Only use role-owned apply controls, never a generic link in the description.
+    if not _host_matches(urlsplit(url).hostname or "", ("linkedin.com",)):
+        return ""
+    links = set()
+    for anchor in soup.select("a.apply-button[href], .apply-button a[href], a[data-tracking-control-name$='apply-button'][href]"):
+        link = urljoin(url, anchor["href"])
+        if _public_url(link, ("linkedin.com",)):
+            parts = urlsplit(link)
+            if parts.path.rstrip("/") == "/redir/redirect":
+                targets = {value for key, value in parse_qsl(parts.query) if key == "url"}
+                if len(targets) == 1:
+                    link = targets.pop()
+        if _public_url(link, _ATS_HOSTS):
+            links.add(link)
+    return links.pop() if len(links) == 1 else ""
+
+
 def parse_posting_page(markup, url, row, *, alternate=False, now=None):
     """Accept only the matching requisition and a job-specific content block."""
     soup = BeautifulSoup(markup, "html.parser")
@@ -216,7 +235,10 @@ def parse_posting_page(markup, url, row, *, alternate=False, now=None):
         body = clean_description(record.get("description"))
         if _usable(body):
             remote = True if "TELECOMMUTE" in _items(record.get("jobLocationType")) else None
-            return PostingDescription(body, "verified", url, _location(record), _remote_area(record), remote)
+            return PostingDescription(
+                body, "verified", url, _location(record), _remote_area(record), remote,
+                employer_link=_linked_employer_application(soup, url),
+            )
     # When structured markup exists but never identifies this role, do not
     # quietly fall through to an adjacent job's page content.
     if (records or alternate) and len(matching) != 1:
@@ -233,7 +255,9 @@ def parse_posting_page(markup, url, row, *, alternate=False, now=None):
     if block is None:
         return None
     body = clean_description(str(block))
-    return PostingDescription(body, "verified", url) if _usable(body) else None
+    return PostingDescription(
+        body, "verified", url, employer_link=_linked_employer_application(soup, url),
+    ) if _usable(body) else None
 
 
 def _read_public(url):
@@ -320,7 +344,7 @@ def fetch_posting_description(url, row, *, alternate=False):
         return None
 
 
-def resolve_posting_description(row, cache=None):
+def resolve_posting_description(row, cache=None, *, find_employer=False):
     """Use complete feed text or fetch the exact role. Never promote a snippet."""
     source = source_description(row)
     if text(row.get("source")) == "careers_page":
@@ -328,19 +352,39 @@ def resolve_posting_description(row, cache=None):
     original = text(row.get("job_url"))
     direct = text(row.get("job_url_direct"))
     read_direct = _public_url(direct, _ATS_HOSTS) and posting_key(direct) != posting_key(original)
-    if source.quality == "source" and not read_direct:
-        return source
     key = (posting_key(original), posting_key(direct), _words(row.get("title")), _words(row.get("company")))
     if cache is not None and key in cache:
         return cache[key] or source
+    can_find_employer = find_employer and key[0].startswith("https://www.linkedin.com/jobs/view/")
+    if source.quality == "source" and not read_direct and not can_find_employer:
+        return source
     verified = None
     if read_direct:
         verified = fetch_posting_description(direct, row, alternate=True)
-    if verified is None and original and source.quality != "source":
+    if verified is None and original and (source.quality != "source" or can_find_employer):
         verified = fetch_posting_description(original, row)
+        if can_find_employer and verified and verified.employer_link:
+            verified = fetch_posting_description(verified.employer_link, row, alternate=True) or verified
+        elif source.quality == "source" and verified and verified.quality != "closed":
+            # Retain complete feed text unless an employer posting was verified.
+            verified = None
     if cache is not None:
         cache[key] = verified
     return verified or source
+
+
+def posting_context(row, posting):
+    """Apply trusted metadata consistently in prefetch and verdict evaluation."""
+    row = dict(row)
+    row["description_quality"] = posting.quality
+    row["verified_posting_url"] = posting.url if posting.quality == "verified" else ""
+    if posting.location:
+        row["location"] = posting.location
+    if posting.hiring_scope:
+        row["hiring_scope"] = posting.hiring_scope
+    if posting.remote is not None:
+        row["is_remote"] = posting.remote
+    return row
 
 
 def description_for_prompt(body):

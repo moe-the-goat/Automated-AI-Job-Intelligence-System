@@ -256,3 +256,55 @@ def test_groq_output_budget_fits_8k_tpm():
     verdict prompt, the output budget must stay <= 4096 or single calls start
     bouncing off the per-minute token ceiling."""
     assert core_llm._GROQ_MAX_OUTPUT_TOKENS <= 4096
+
+
+
+def test_terminal_billing_failure_is_skipped_across_jobs_and_resets_for_next_run():
+    calls = []
+
+    def cerebras(prompt, key):
+        calls.append(("Cerebras", key))
+        raise Exception("Error code: 402 - Payment Required")
+
+    def groq(prompt, key):
+        calls.append(("Groq", key))
+        return "fallback verdict"
+
+    with patch.object(core_llm, "_call_cerebras", cerebras), \
+         patch.object(core_llm, "_call_groq", groq), \
+         patch.object(core_llm.time, "sleep") as sleep:
+        with core_llm.verdict_provider_run() as run:
+            for _ in range(3):
+                assert call_llm_with_fallback("p", "cer", "groq") == "fallback verdict"
+        assert calls == [("Cerebras", "cer"), ("Groq", "groq"), ("Groq", "groq"), ("Groq", "groq")]
+        sleep.assert_not_called()
+        assert run.skipped_attempts == 2
+        assert run.skipped_backoff == 3 * core_llm._INTER_ATTEMPT_BACKOFF_SECONDS
+
+        with core_llm.verdict_provider_run():
+            assert call_llm_with_fallback("p", "cer", "groq") == "fallback verdict"
+        assert calls.count(("Cerebras", "cer")) == 2
+
+
+def test_confirmed_daily_quota_is_distinct_from_a_short_rate_limit():
+    assert core_llm._is_hard_quota_error(Exception("429 Requests per day exceeded"))
+    assert core_llm._is_hard_quota_error(Exception("429 insufficient_quota"))
+    assert not core_llm._is_hard_quota_error(Exception("429 Too Many Requests"))
+    assert not core_llm._is_hard_quota_error(Exception("429 Too many tokens per minute"))
+
+
+def test_gemini_hard_quota_keeps_a_healthy_account_available_for_the_run():
+    calls = []
+
+    def gemini(prompt, key):
+        calls.append(key)
+        if key == "dailyQuota":
+            raise Exception("429 RESOURCE_EXHAUSTED: GenerateRequestsPerDay quota exceeded")
+        return "verdict"
+
+    with patch.object(core_llm, "_call_gemini", gemini), patch.dict(core_llm._KEY_CURSOR, GeminiVerdict=0):
+        with core_llm.verdict_provider_run():
+            for _ in range(3):
+                assert core_llm.call_gemini_verdict("p", "dailyQuota,healthy") == "verdict"
+
+    assert calls == ["dailyQuota", "healthy", "healthy", "healthy"]

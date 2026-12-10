@@ -649,8 +649,8 @@ def format_match_digest(matches, leads, feedback_url=None, today=None):
             score = int(row.get("match_percentage") or 0)
             details = [
                 text(row.get("eligibility_note")),
-                text(row.get("match_note")),
                 text(row.get("gap_note")),
+                text(row.get("match_note")),
                 text(row.get("compensation")) if row.get("compensation") != "Not stated" else "",
             ]
             details = list(filter(None, details))

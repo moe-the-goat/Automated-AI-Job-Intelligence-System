@@ -4,8 +4,8 @@ import json
 
 from pipeline.logging_setup import get_logger
 from pipeline.core_filter import _is_english_description
-from pipeline.core_match import assess_match, is_internship, posting_eligibility, text
-from pipeline.core_posting import description_for_prompt, resolve_posting_description, source_description
+from pipeline.core_match import assess_match, is_internship, mandatory_mismatch, posting_eligibility, text
+from pipeline.core_posting import description_for_prompt, posting_context, resolve_posting_description, source_description
 
 logger = get_logger(__name__)
 # Heavy deps (`google.genai`, `ddgs`) are lazy-imported inside the functions that
@@ -809,23 +809,16 @@ def _senior_requirement_skip(description, experience_level, title=""):
     return skipped_result(f"senior experience requirement in full description ({phrase})"), True
 
 
-def _prepare_posting(row, experience_level, description_cache):
+def _prepare_posting(row, experience_level, description_cache, cv_text=""):
     posting = resolve_posting_description(row, description_cache)
-    row = dict(row)
-    row["description_quality"] = posting.quality
-    if posting.quality == "verified":
-        row["verified_posting_url"] = posting.url
-    if posting.location:
-        row["location"] = posting.location
-    if posting.hiring_scope:
-        row["hiring_scope"] = posting.hiring_scope
-    if posting.remote is not None:
-        row["is_remote"] = posting.remote
+    row = posting_context(row, posting)
 
     if posting.quality in {"closed", "missing"}:
         reason = "The posting has expired." if posting.quality == "closed" else "Job description unavailable."
         return row, posting.body, skipped_result(reason)
     body = posting.body if posting.quality in {"verified", "source"} else ""
+    if blocker := mandatory_mismatch(row, body, cv_text):
+        return row, posting.body, skipped_result(blocker)
     if body and row.get("origin") == "global" and not _is_english_description(body):
         return row, posting.body, skipped_result("The job description is non-English.")
     skip = _senior_requirement_skip(body, experience_level, row.get("title", ""))
@@ -883,7 +876,7 @@ def evaluate_job_with_ai(row, cv_text, cerebras_key, groq_key, learned_preferenc
 
     title = str(row.get("title", ""))
     company = str(row.get("company", ""))
-    row, description, skip = _prepare_posting(row, experience_level, description_cache)
+    row, description, skip = _prepare_posting(row, experience_level, description_cache, cv_text)
     if skip is not None:
         return _attach_posting(skip, row, description), True
     if preferences_for is not None:
@@ -949,7 +942,7 @@ def evaluate_job_with_gemini(row, cv_text, gemini_key, learned_preferences="",
     from pipeline.core_llm import call_gemini_verdict  # lazy import
 
     title = str(row.get("title", ""))
-    row, description, skip = _prepare_posting(row, experience_level, description_cache)
+    row, description, skip = _prepare_posting(row, experience_level, description_cache, cv_text)
     if skip is not None:
         return _attach_posting(skip, row, description), True
     if preferences_for is not None:

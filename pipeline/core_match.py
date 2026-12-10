@@ -1,6 +1,7 @@
 """Posting evidence and per-user match policy shared by both verdict passes."""
 import html
 import re
+from datetime import date
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
@@ -40,7 +41,7 @@ _OFFICE = re.compile(
 )
 _OFFICE_REQUIREMENT = re.compile(
     r"\b(?:(?:this|the) (?:role|position|job) (?:is|will be) (?:a |an )?(?:hybrid|on[- ]site|in[- ]office)|"
-    r"(?:workplace|location)\s*:\s*(?:hybrid|on[- ]site|in[- ]office)|"
+    r"(?:workplace|location|work mode|position role type)\s*:\s*(?:hybrid|on[- ]site|in[- ]office)|"
     r"(?:hybrid|on[- ]site|in[- ]office) (?:role|position|schedule|workplace)|"
     r"(?:\d+|one|two|three|four|five) days? (?:a|per|each) week (?:in|at) (?:the|our) office|"
     r"required (?:to work|to be) (?:on[- ]site|in[- ]office))\b", re.I,
@@ -149,8 +150,8 @@ def _sponsor_evidence(body):
     return ""
 
 
-def posting_eligibility(row, description=None, home_country="Palestine"):
-    """Return (state, evidence). Approval requires explicit posting evidence."""
+def classify_posting_location(row, description=None, home_country="Palestine"):
+    """Return the eligibility state, evidence note, and evidenced hiring route."""
     home = _ALIASES.get(home_country.lower(), home_country.lower())
     location = text(row.get("location"))
     if re.fullmatch(r"(?:palestine|local)\s*/\s*remote", location, re.I) and not text(row.get("hiring_scope")):
@@ -159,12 +160,12 @@ def posting_eligibility(row, description=None, home_country="Palestine"):
     title = text(row.get("title"))
     body = text(row.get("description") if description is None else description)
     if text(row.get("source")) in {"careers_summary", "careers_page"} and row.get("description_quality") != "verified":
-        return "unknown", "The employer careers page needs a check for this role's full requirements."
+        return "unknown", "The employer careers page needs a check for this role's full requirements.", ""
     if _CLOSED.search(body):
-        return "excluded", "The posting says applications are closed."
+        return "excluded", "The posting says applications are closed.", ""
     scopes = _scope_names(scope or location)
     if body and re.search(rf"\b(?:exclud(?:es|ing)|except(?: for)?)\s+(?:applicants in |candidates in )?{re.escape(home)}\b", body, re.I):
-        return "excluded", f"The posting explicitly excludes {home_country}."
+        return "excluded", f"The posting explicitly excludes {home_country}.", ""
 
     remote = bool(_REMOTE.search(f"{title} {location}") or scope
                   or text(row.get("is_remote")).lower() in {"true", "1"})
@@ -176,53 +177,111 @@ def posting_eligibility(row, description=None, home_country="Palestine"):
     # recognized countries, is stronger evidence than a search query's country.
     sponsorship = _sponsor_evidence(body) and not _NO_SPONSOR.search(body)
     restriction = _REMOTE_REQUIREMENT.search(body)
+    if restriction is None:
+        restriction = re.search(r"\b(?:work|hire|hiring) remotely from ([^\n.;:]{2,75})", body, re.I)
     body_scopes = _scope_names(restriction[1]) if restriction else set()
     if body_scopes and body_scopes <= (_NAMED_SCOPES | {home}) and home not in body_scopes:
-        return "excluded", f"The posting limits remote hiring to {restriction[1]}."
+        return "excluded", f"The posting limits remote hiring to {restriction[1]}.", ""
     if remote and scopes and scopes <= (_NAMED_SCOPES | {home}) and home not in scopes:
-        return "excluded", f"Remote hiring is limited to {scope or location}."
+        return "excluded", f"Remote hiring is limited to {scope or location}.", ""
     authorization = _AUTHORIZATION.search(body)
     authorized_scopes = _scope_names(authorization[1]) if authorization else set()
     if authorized_scopes and authorized_scopes <= (_NAMED_SCOPES | {home}) and home not in authorized_scopes:
         if not sponsorship:
-            return "excluded", f"The posting requires local residence or work authorization in {authorization[1]}."
-        return "unknown", "Check how the local work-authorization requirement interacts with sponsorship."
+            return "excluded", f"The posting requires local residence or work authorization in {authorization[1]}.", ""
+        return "unknown", "Check how the local work-authorization requirement interacts with sponsorship.", ""
     if workplace := _ROLE_WORKPLACE.search(body):
         place = workplace[1].strip()
         if local_pattern.search(place):
             local = True
         elif sponsorship:
-            return "international", "The posting welcomes international applicants or offers visa sponsorship. Check the relocation terms."
+            return "international", "The posting welcomes international applicants or offers visa sponsorship. Check the relocation terms.", "international"
         elif (required := _scope_names(place)) and required <= _NAMED_SCOPES:
-            return "excluded", f"The posting says this role is based in {place}."
+            return "excluded", f"The posting says this role is based in {place}.", ""
         else:
-            return "unknown", f"The posting says this role is based in {place}. Check the workplace requirement."
+            return "unknown", f"The posting says this role is based in {place}. Check the workplace requirement.", ""
     if local and not office and scope and home not in scopes and not _WORLDWIDE.search(scope):
-        return "unknown", "The location and remote hiring area need confirmation."
+        return "unknown", "The location and remote hiring area need confirmation.", ""
     if local and not scope and not location.lower().endswith("/remote"):
-        return "eligible", f"Listed workplace: {location}."
+        if not office and _REMOTE.search(location):
+            return "eligible", f"Advertised remote workplace: {location}.", "remote"
+        return "eligible", f"Listed workplace: {location}.", "local"
     if office and not local:
         if sponsorship:
-            return "international", "The posting welcomes international applicants or offers visa sponsorship. Check the relocation terms."
+            return "international", "The posting welcomes international applicants or offers visa sponsorship. Check the relocation terms.", "international"
         if location and not _REMOTE.fullmatch(location) and location.lower() not in {"remote/unspecified", "local/remote"}:
-            return "excluded", f"The posting describes office or hybrid work in {location}."
-        return "unknown", "Office attendance is mentioned. The workplace needs confirmation."
+            return "excluded", f"The posting describes office or hybrid work in {location}.", ""
+        return "unknown", "Office attendance is mentioned. The workplace needs confirmation.", ""
     if authorization or _CONDITIONAL_SCOPE.search(body):
-        return "unknown", "The posting mentions a hiring restriction. Check the eligible locations."
-    if remote and home in scopes:
-        return "eligible", f"Remote hiring area includes {home_country}."
+        return "unknown", "The posting mentions a hiring restriction. Check the eligible locations.", ""
+    if (remote and home in scopes) or (home in body_scopes and body_scopes <= (_NAMED_SCOPES | {home})):
+        return "eligible", f"Remote hiring area includes {home_country}.", "remote"
     global_scope = bool(re.fullmatch(r"(?:worldwide|global|anywhere|anywhere in the world)", scope, re.I))
     if scope and scopes and not global_scope:
-        return "unknown", f"The advertised hiring area is {scope}. Confirm eligibility from {home_country}."
+        return "unknown", f"The advertised hiring area is {scope}. Confirm eligibility from {home_country}.", ""
     if _NO_GLOBAL_REMOTE.search(body):
-        return "unknown", "The posting limits remote work. Check the eligible locations."
+        return "unknown", "The posting limits remote work. Check the eligible locations.", ""
     if _WORLDWIDE.search(f"{title}\n{body}") or (
         remote and global_scope
     ):
-        return "eligible", "The posting advertises worldwide remote work."
+        return "eligible", "The posting advertises worldwide remote work.", "remote"
     if sponsorship:
-        return "international", "The posting welcomes international applicants or offers visa sponsorship. Check the relocation terms."
-    return "unknown", "The posting does not establish where this applicant can work."
+        return "international", "The posting welcomes international applicants or offers visa sponsorship. Check the relocation terms.", "international"
+    return "unknown", "The posting does not establish where this applicant can work.", ""
+
+
+def posting_eligibility(row, description=None, home_country="Palestine"):
+    """Return (state, evidence). Approval requires explicit posting evidence."""
+    state, note, _ = classify_posting_location(row, description, home_country)
+    return state, note
+
+
+_INTERNAL_ONLY = re.compile(r"\b(?:internal (?:applicants|candidates|employees) only|only open to current employees)\b", re.I)
+_GRADUATE_LEVEL = r"(?:master['’]?s|\bm\.?s\.?c\.?\b|\bph\.?d\.?\b|doctoral)"
+_UNDERGRAD_LEVEL = r"(?:undergraduate|bachelor['’]?s|\bb\.?s\.?c\.?\b|\bb\.?eng\.?\b)"
+_GRADUATE_ENROLLMENT = re.compile(
+    rf"^(?:(?:you (?:are|must be)|(?:applicants|candidates) must be|must be)\s+)?"
+    rf"(?:currently\s+)?(?:enrolled in|pursuing)\s+(?:an? )?{_GRADUATE_LEVEL}\b"
+    rf"|\benrol(?:l)?ment in (?:an? )?{_GRADUATE_LEVEL}[^.;\n]{{0,70}}\b(?:required|mandatory)\b", re.I,
+)
+_CURRENT_UNDERGRAD = re.compile(
+    rf"\b(?:(?:currently (?:pursuing|enrolled in)|pursuing|enrolled in)\s+(?:an? )?{_UNDERGRAD_LEVEL}"
+    rf"|(?:current|final[- ]year) [^\n.;]{{0,55}}\bundergraduate\b)", re.I,
+)
+_EXPECTED_UNDERGRAD = re.compile(
+    rf"\b{_UNDERGRAD_LEVEL}[^\n;]{{0,100}}\b(?:expected(?: graduation)?|graduating)"
+    r"\b[^\n;]{0,25}\b((?:19|20)\d{2})\b", re.I,
+)
+_CLEARANCE_REQUIRED = re.compile(
+    r"\b(?:must (?:already )?(?:hold|have|obtain|be able to obtain) (?:an? |active |valid )*"
+    r"(?:\w+ ){0,4}(?:security clearance|national security vetting)"
+    r"|(?:must|can) pass (?:\w+ ){0,3}national security vetting"
+    r"|(?:active |valid )?security clearance (?:is )?(?:required|mandatory))\b", re.I,
+)
+
+
+def mandatory_mismatch(row, body, cv_text):
+    """Suppress explicit blockers only when the posting and candidate evidence establish them."""
+    internal = any(
+        _INTERNAL_ONLY.search(line) and not re.search(r"\b(?:not|no longer|previously)\b", line, re.I)
+        for line in re.split(r"[\n;.!?]+", f"{text(row.get('title'))}\n{body}")
+    )
+    employer = text(row.get("company")).casefold()
+    if internal and employer and employer not in cv_text.casefold():
+        return "The posting is limited to internal applicants."
+    cv_text = cv_text.partition("\n\n=== PUBLIC GITHUB PROJECTS ===")[0]
+    expected = _EXPECTED_UNDERGRAD.search(cv_text)
+    current_undergrad = _CURRENT_UNDERGRAD.search(cv_text) or (expected and int(expected[1]) >= date.today().year)
+    if not current_undergrad or re.search(_GRADUATE_LEVEL, cv_text, re.I):
+        return ""
+    # Treat a line-wrapped alternative as part of the same requirement.
+    body = re.sub(r"\n\s*(?=or\b)", " ", body, flags=re.I)
+    for line in re.split(r"\n|;|(?<=[.!?])\s+(?=[A-Z])", body):
+        clause = line.strip(" -*•")
+        if (_GRADUATE_ENROLLMENT.search(clause)
+                and not re.search(rf"{_UNDERGRAD_LEVEL}|\b(?:preferred|optional|desirable|equivalent|a plus|may also|or (?:will|plan|intend) to)\b", clause, re.I)):
+            return "The posting requires current graduate enrollment. The CV shows current undergraduate enrollment."
+    return ""
 
 
 def experience_gap(description, experience_level):
@@ -273,7 +332,9 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     """Use evidence for the recommendation, with skill fit and geography independent."""
     complete = row.get("description_quality") in {None, "source", "verified"}
     body = description if complete else ""
-    state, location_note = posting_eligibility(row, body, text(row.get("home_country")) or "Palestine")
+    state, location_note, route = classify_posting_location(row, body, text(row.get("home_country")) or "Palestine")
+    blocker = mandatory_mismatch(row, body, cv_text)
+    clearance = _CLEARANCE_REQUIRED.search(body)
     gap = experience_gap(body, experience_level)
     posting_excerpt = (description if posting_excerpt is None else posting_excerpt) if complete else ""
     cv_excerpt = cv_text if cv_excerpt is None else cv_excerpt
@@ -288,7 +349,10 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     if not pay or _normalized(pay) not in _normalized(posting_excerpt):
         result["compensation"] = "Not stated"
     result["eligibility_note"] = location_note
-    result["gap_note"] = gap or (f'Check this requirement: “{gap_quote}”' if gap_quote else "")
+    result["gap_note"] = blocker or (
+        "The posting requires security clearance or national security vetting. Confirm that you can meet it."
+        if clearance else gap or (f'Check this requirement: "{gap_quote}"' if gap_quote else "")
+    )
     result["match_note"] = (
         f'CV: “{cv_quote}” · Role: “{role_quote}”' if role_quote and cv_quote else ""
     )
@@ -298,7 +362,11 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     result["has_cv_evidence"] = evidence
     safe = not (result["suspicious"] or result["scam"] or row.get("pre_flagged_low_quality") is True)
     has_link = bool(posting_key(row.get("job_url")))
-    plausible = result["is_valid"] and score >= 55 and result["tech_fit"] >= 55
+    plausible = result["is_valid"] and score >= 55 and result["tech_fit"] >= 55 and not blocker
+    # Requirements and evidence drive lead order before the raw CV percentage.
+    result["review_priority"] = 0 if clearance else (
+        1 + 2 * bool(route) + int(evidence) - int(bool(result["gap_note"]))
+    )
     result["is_valid"] = bool(
         safe and has_link and plausible and state in {"eligible", "international"} and evidence
         and row.get("path_fit", True) and row.get("type_fit", True)
@@ -308,7 +376,7 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     if not result["match_note"]:
         result["match_note"] = "The CV fit needs a closer look." if complete else "Full job description unavailable."
     if not row.get("path_fit", True) and not result["gap_note"]:
-        result["gap_note"] = "The title is outside your selected career paths."
+        result["gap_note"] = "The posting does not establish a match with your selected career paths."
     if not row.get("type_fit", True) and not result["gap_note"]:
         result["gap_note"] = "The posting's employment type needs confirmation."
     result["verdict"] = "\n".join(filter(None, (

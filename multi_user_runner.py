@@ -76,9 +76,10 @@ from pipeline.core_embedding import (
     save_job_embedding_cache,
 )
 from pipeline.core_notify import MATCH_DISPLAY_THRESHOLD, format_match_digest
-from pipeline.core_match import is_internship, posting_eligibility, posting_key, text as posting_text
+from pipeline.core_llm import verdict_provider_run
+from pipeline.core_match import is_internship, mandatory_mismatch, posting_key, text as posting_text
 from pipeline.core_posting import clean_description, source_description
-from pipeline.region_weighting import matches_career_path
+from pipeline.core_shortlist import enrich_shortlist_candidates, shortlist_metadata, split_shortlist
 # Transport: Gmail SMTP (sends to any recipient, no domain needed). Replaced
 # Resend, which required a verified custom domain to reach arbitrary addresses.
 from pipeline.core_email_smtp import send_email as send_email_transport
@@ -398,7 +399,7 @@ def _run_ai_loop(df, cv_text, *,
     blacklisteds = []
     leads, descriptions, eligibility_notes, match_notes, gap_notes, evidence = [], [], [], [], [], []
     description_qualities, locations, posting_urls = [], [], []
-    failed_calls, verdicts_received = [], []
+    failed_calls, verdicts_received, review_priorities = [], [], []
     prescreen_skipped = 0
 
     for _, row in df.iterrows():
@@ -434,6 +435,7 @@ def _run_ai_loop(df, cv_text, *,
         scams.append(result.get("scam", False))
         blacklisteds.append(bool(row.get("pre_flagged_low_quality", False)))
         leads.append(bool(evaluated and result.get("review_lead")))
+        review_priorities.append(result.get("review_priority", 0))
         descriptions.append(result.get("description", row.get("description", "")))
         description_qualities.append(result.get("description_quality", "unchecked"))
         locations.append(result.get("location", row.get("location", "")))
@@ -461,6 +463,7 @@ def _run_ai_loop(df, cv_text, *,
     out['pre_flagged_low_quality'] = blacklisteds
     out['is_valid'] = valid_mask
     out["review_lead"] = leads
+    out["review_priority"] = review_priorities
     out["description"] = descriptions
     out["description_quality"] = description_qualities
     out["location"] = locations
@@ -582,13 +585,12 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
             "local/remote", "palestine/remote", "remote/unspecified",
         }:
             row["location"] = ""
-        row["path_fit"] = not paths or matches_career_path(row["title"], paths)
         source = source_description(row)
         row["_complete_source"] = source.quality == "source"
-        state, _ = posting_eligibility(row, source.body if row["_complete_source"] else "", row["home_country"])
+        body = source.body if row["_complete_source"] else ""
         viable, _ = quick_viability_check(row, experience_level=experience_level, legacy_geo=False)
-        if viable:
-            row["has_location_evidence"] = state in {"eligible", "international"}
+        if viable and not mandatory_mismatch(row, body, user.get("cv_text") or ""):
+            row.update(shortlist_metadata(row, paths, body))
             records.append(row)
     if not records:
         return combined.iloc[0:0].copy()
@@ -953,6 +955,11 @@ def _jobs_to_rows(df: pd.DataFrame, run_id: int, user_id: str, *, ai_evaluated: 
     out = []
     for _, row in df.iterrows():
         description = str(row.get("description", "") or "")
+        review_notes = "\n".join(filter(None, (
+            posting_text(row.get("eligibility_note")),
+            posting_text(row.get("gap_note")),
+            posting_text(row.get("match_note")),
+        )))
         out.append({
             "run_id": run_id,
             "user_id": user_id,
@@ -962,7 +969,7 @@ def _jobs_to_rows(df: pd.DataFrame, run_id: int, user_id: str, *, ai_evaluated: 
             "job_url": posting_text(row.get("verified_posting_url")) or _safe_str(row.get("job_url")),
             "description_excerpt": description[:DESCRIPTION_EXCERPT_CHARS] or None,
             "ai_evaluated": ai_evaluated,
-            "ai_verdict": _safe_str(row.get("ai_verdict")) if ai_evaluated else None,
+            "ai_verdict": _safe_str(row.get("ai_verdict")) if ai_evaluated else review_notes or None,
             "is_valid": _coerce_bool(row.get("is_valid")) if ai_evaluated else None,
             "match_percentage": _coerce_int(row.get("match_percentage")),
             "tech_fit": _coerce_int(row.get("tech_fit")),
@@ -1275,6 +1282,7 @@ def _budget_allows_run(used: int, *, admin_override: bool = False) -> bool:
     return used < MAX_RUNS_PER_DAY
 
 
+@verdict_provider_run()
 def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                   local_cache=None, trigger: str = "scheduled",
                   admin_override: bool = False, job_embed_cache=None,
@@ -1434,6 +1442,9 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             pd.concat(filtered_parts, ignore_index=True), user, experience_level,
             blocked_companies=load_blocked_companies(user_id, client),
         )
+        description_cache = {}
+        if not combined.empty:
+            combined = enrich_shortlist_candidates(combined, paths, user["cv_text"], description_cache)
         stats["filtered"] = int(len(combined))
         if combined.empty:
             _finalize_run(client, run_id, status="success", **stats)
@@ -1497,23 +1508,10 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         if combined.empty:
             _finalize_run(client, run_id, status="success", **stats)
             return
-        combined = combined.sort_values(
-            ["has_location_evidence", "path_fit"], ascending=False, kind="stable"
-        ).reset_index(drop=True)
-        top_n = int(user.get("ai_eval_top_n") or AI_EVAL_TOP_N)
-        if len(combined) > top_n:
-            top_slice = combined.head(top_n)
-            rest = combined.iloc[top_n:]
-            n_wild = min(WILDCARD_COUNT, len(rest))
-            wildcards = rest.sample(n_wild, random_state=42) if n_wild else rest.iloc[:0]
-            ai_set = pd.concat([top_slice, wildcards]).reset_index(drop=True)
-            lower_ranked = rest.drop(wildcards.index).reset_index(drop=True)
-        else:
-            ai_set = combined.reset_index(drop=True)
-            lower_ranked = pd.DataFrame()
+        top_n = max(1, int(user.get("ai_eval_top_n") or AI_EVAL_TOP_N))
+        ai_set, lower_ranked = split_shortlist(combined, top_n, WILDCARD_COUNT, paths)
 
-        # 6. Top section — Cerebras+Groq
-        description_cache = {}
+        # 6. Top section, reusing descriptions already checked before ranking.
         ai_set = _run_ai_loop(
             ai_set, user["cv_text"],
             provider="cerebras_groq",
@@ -1551,7 +1549,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         lower_ranked = scored[
             scored["review_lead"] & ~scored["display_key"].isin(valid_top["display_key"])
         ].sort_values(
-            ["path_fit", "match_percentage"], ascending=False, kind="stable"
+            ["path_fit", "review_priority", "match_percentage"], ascending=False, kind="stable"
         ).drop_duplicates("display_key")
         stats["approved"] = len(valid_top)
         stats["lower_ranked"] = len(lower_ranked)
