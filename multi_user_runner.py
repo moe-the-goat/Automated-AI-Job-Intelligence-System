@@ -219,24 +219,22 @@ class _LocalJobsCache:
         return self._jobs
 
 
-def _dump_local_jobs(path: str, jobs: list) -> None:
-    """Write collected local jobs to JSON for the sharded 'process' jobs to read.
-    Best-effort: on failure write an empty list so downstream still runs."""
+def _dump_local_jobs(path: str, jobs: list) -> bool:
+    """Publish a complete snapshot without corrupting the previous one."""
+    temporary_path = f"{path}.tmp"
     try:
         d = os.path.dirname(path)
         if d:
             os.makedirs(d, exist_ok=True)
         # JobSpy records may contain date, Timestamp, and missing pandas values.
         payload = pd.DataFrame(jobs or []).to_json(orient="records", date_format="iso", force_ascii=False)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(payload)
-    except Exception as e:
-        logger.warning("Could not write local jobs to %s: %s", path, e)
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump([], f)
-        except Exception:
-            pass
+        with open(temporary_path, "w", encoding="utf-8") as output:
+            output.write(payload)
+        os.replace(temporary_path, path)
+    except Exception as error:
+        logger.warning("Could not publish local snapshot to %s: %s", path, error)
+        return False
+    return True
 
 
 def _load_local_jobs(path: str) -> list:
@@ -1697,21 +1695,23 @@ def main(argv: Optional[list] = None) -> int:
         out = args.local_jobs_file or "data/local_jobs.json"
         if not INCLUDE_LOCAL_SOURCES:
             logger.info("Local sources disabled — writing empty local-jobs file.")
-            _dump_local_jobs(out, [])
-            return 0
+            return 0 if _dump_local_jobs(out, []) else 1
+        if not _dump_local_jobs(out, []):
+            return 1
         try:
             gemini_key = os.environ.get("GEMINI_API_KEY", "")
-            jobs, st = collect_local_raw_jobs(gemini_key=gemini_key)
+            jobs, st = collect_local_raw_jobs(
+                gemini_key=gemini_key, checkpoint=lambda rows: _dump_local_jobs(out, rows),
+            )
             logger.info(
                 "collect-local: %d job(s) (ats=%d ddg=%d jobspy=%d telegram=%d jobs_ps=%d) → %s",
                 len(jobs), st["ats_jobs"], st["ddg_jobs"], st["jobspy_jobs"],
                 st["telegram_jobs"], st["jobsps_jobs"], out,
             )
         except Exception as e:
-            logger.warning("collect-local failed: %s — writing empty list.", e)
-            jobs = []
-        _dump_local_jobs(out, jobs)
-        return 0
+            logger.error("collect-local failed: %s — preserving the most recent snapshot.", e)
+            return 1
+        return 0 if _dump_local_jobs(out, jobs) else 1
 
     try:
         client = get_service_client()

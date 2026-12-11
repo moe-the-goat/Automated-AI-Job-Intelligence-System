@@ -87,3 +87,38 @@ def test_local_cache_returns_empty_list_not_none():
 def test_include_local_sources_flag_is_on():
     """Cutover requires local coverage in the multi-user pipeline to be enabled."""
     assert mur.INCLUDE_LOCAL_SOURCES is True
+
+
+def test_failed_collector_preserves_the_latest_partial_snapshot():
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    jobs = [{"title": "Software Engineer", "job_url": "https://example.org/jobs/1"}]
+
+    def interrupted(*, gemini_key=None, checkpoint=None):
+        if checkpoint is not None:
+            checkpoint(jobs)
+        raise RuntimeError("simulated collector outage")
+
+    restore = _swap_collect(interrupted)
+    try:
+        with TemporaryDirectory() as folder:
+            snapshot = str(Path(folder) / "local_jobs.json")
+            mur.main(["--collect-local-only", "--local-jobs-file", snapshot])
+            assert mur._load_local_jobs(snapshot) == jobs
+    finally:
+        restore()
+
+
+def test_interrupted_snapshot_write_preserves_previous_valid_json():
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    jobs = [{"title": "Previous job", "job_url": "https://example.org/jobs/42"}]
+    with TemporaryDirectory() as folder:
+        snapshot = str(Path(folder) / "local_jobs.json")
+        mur._dump_local_jobs(snapshot, jobs)
+        with patch.object(mur.os, "replace", side_effect=OSError("disk write interrupted")):
+            mur._dump_local_jobs(snapshot, [{"title": "New job"}])
+        assert mur._load_local_jobs(snapshot) == jobs

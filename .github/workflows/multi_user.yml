@@ -57,6 +57,11 @@ on:
         options:
           - "true"
           - "false"
+      skip_local_collection:
+        description: "Run with global feeds if the shared local collector is unavailable."
+        required: false
+        type: boolean
+        default: false
       user_id:
         description: "Optional: process only this user UUID (for replays / onboarding)."
         required: false
@@ -208,12 +213,25 @@ jobs:
       - name: QA gate
         run: python QA/run_all.py
       - name: Collect local-market jobs (once)
-        run: python multi_user_runner.py --collect-local-only --local-jobs-file data/local_jobs.json
+        env:
+          SKIP_LOCAL_COLLECTION: ${{ inputs.skip_local_collection }}
+        run: |
+          mkdir -p data
+          printf '[]\n' > data/local_jobs.json
+          if [ "$SKIP_LOCAL_COLLECTION" = "true" ]; then
+            echo "::warning::Local collection skipped for this recovery run."
+          elif timeout --kill-after=15s 25m python multi_user_runner.py --collect-local-only --local-jobs-file data/local_jobs.json; then
+            :
+          else
+            code=$?
+            echo "::warning::Local collection ended with status $code. Continuing with the last safe local snapshot and global feeds."
+          fi
       - name: Upload local jobs for the shards
         uses: actions/upload-artifact@v4
         with:
           name: local-jobs
           path: data/local_jobs.json
+          if-no-files-found: error
           retention-days: 1
 
   # ── Stage 2: process users in PARALLEL shards ─────────────────────────────
