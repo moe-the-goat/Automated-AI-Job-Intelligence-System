@@ -131,7 +131,7 @@ def test_blocked_page_remains_a_lead_even_with_realistic_cv_overlap():
     assert result["review_lead"] and not result["is_valid"] and not result["has_cv_evidence"]
     assert result["compensation"] == "Not stated"
     _, plain, _ = format_match_digest([], [{**row, **result}])
-    assert "Full job description unavailable" in plain and "CV fit 84%" not in plain
+    assert "Full job description unavailable" in plain and "Estimated CV fit 84%" in plain and "From the posting" not in plain
 
 
 def test_missing_description_does_not_spend_ai_credit():

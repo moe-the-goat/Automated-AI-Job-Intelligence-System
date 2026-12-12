@@ -144,10 +144,9 @@ def test_runs_used_today_zero_when_no_runs():
 
 
 def test_runs_used_today_fails_closed_on_db_error():
-    # A transient DB failure must NOT hand out free runs — return the cap so
-    # the caller skips the run rather than over-spending.
+    # The caller distinguishes unavailable counts from a genuinely exhausted budget.
     client = _CountClient([], raise_on_execute=True)
-    assert mur._runs_used_today(client, "u1") == mur.MAX_RUNS_PER_DAY
+    assert mur._runs_used_today(client, "u1") is None
 
 
 # ---------------------------------------------------------------------------
@@ -599,3 +598,31 @@ def test_starter_layers_below_the_user_note_general_to_specific():
     out = full({"title": "x"})
     # order: STARTER PROFILE, then the note, then the learned context
     assert out.index("STARTER PROFILE") < out.index("no crypto") < out.index("learned")
+
+
+def test_next_budget_reset_uses_tomorrows_offset_across_dst():
+    for month, day in ((3, 27), (10, 25)):
+        local_now = datetime(2026, month, day, 14, tzinfo=_JLM)
+        tomorrow = (local_now + timedelta(days=1)).date()
+        expected = datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=_JLM)
+        assert mur._next_budget_day_start_utc(now=local_now) == expected.astimezone(timezone.utc)
+
+
+def test_count_outage_leaves_due_user_scheduled_for_the_next_tick():
+    from unittest.mock import patch
+
+    client = _CountClient([], raise_on_execute=True)
+    with patch.object(mur, "_set_next_run") as reschedule, patch.object(mur, "_insert_run") as insert:
+        mur._run_for_user({"user_id": "u1"}, client, None, dry_run=False)
+    insert.assert_not_called()
+    reschedule.assert_not_called()
+
+
+def test_run_insert_does_not_retry_an_ambiguous_commit():
+    from unittest.mock import Mock
+
+    client = Mock()
+    insert = client.table.return_value.insert
+    insert.return_value.execute.side_effect = OSError("connection lost after request")
+    assert mur._insert_run(client, "u1") is None
+    insert.assert_called_once()

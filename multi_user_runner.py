@@ -76,9 +76,10 @@ from pipeline.core_embedding import (
     save_job_embedding_cache,
 )
 from pipeline.core_notify import MATCH_DISPLAY_THRESHOLD, format_match_digest
-from pipeline.core_match import is_internship, posting_eligibility, posting_key, text as posting_text
+from pipeline.core_llm import verdict_provider_run
+from pipeline.core_match import is_internship, mandatory_mismatch, posting_key, text as posting_text
 from pipeline.core_posting import clean_description, source_description
-from pipeline.region_weighting import matches_career_path
+from pipeline.core_shortlist import enrich_shortlist_candidates, shortlist_metadata, split_shortlist
 # Transport: Gmail SMTP (sends to any recipient, no domain needed). Replaced
 # Resend, which required a verified custom domain to reach arbitrary addresses.
 from pipeline.core_email_smtp import send_email as send_email_transport
@@ -396,7 +397,7 @@ def _run_ai_loop(df, cv_text, *,
     blacklisteds = []
     leads, descriptions, eligibility_notes, match_notes, gap_notes, evidence = [], [], [], [], [], []
     description_qualities, locations, posting_urls = [], [], []
-    failed_calls, verdicts_received = [], []
+    failed_calls, verdicts_received, review_priorities = [], [], []
     prescreen_skipped = 0
 
     for _, row in df.iterrows():
@@ -432,6 +433,7 @@ def _run_ai_loop(df, cv_text, *,
         scams.append(result.get("scam", False))
         blacklisteds.append(bool(row.get("pre_flagged_low_quality", False)))
         leads.append(bool(evaluated and result.get("review_lead")))
+        review_priorities.append(result.get("review_priority", 0))
         descriptions.append(result.get("description", row.get("description", "")))
         description_qualities.append(result.get("description_quality", "unchecked"))
         locations.append(result.get("location", row.get("location", "")))
@@ -459,6 +461,7 @@ def _run_ai_loop(df, cv_text, *,
     out['pre_flagged_low_quality'] = blacklisteds
     out['is_valid'] = valid_mask
     out["review_lead"] = leads
+    out["review_priority"] = review_priorities
     out["description"] = descriptions
     out["description_quality"] = description_qualities
     out["location"] = locations
@@ -580,13 +583,12 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
             "local/remote", "palestine/remote", "remote/unspecified",
         }:
             row["location"] = ""
-        row["path_fit"] = not paths or matches_career_path(row["title"], paths)
         source = source_description(row)
         row["_complete_source"] = source.quality == "source"
-        state, _ = posting_eligibility(row, source.body if row["_complete_source"] else "", row["home_country"])
+        body = source.body if row["_complete_source"] else ""
         viable, _ = quick_viability_check(row, experience_level=experience_level, legacy_geo=False)
-        if viable:
-            row["has_location_evidence"] = state in {"eligible", "international"}
+        if viable and not mandatory_mismatch(row, body, user.get("cv_text") or ""):
+            row.update(shortlist_metadata(row, paths, body))
             records.append(row)
     if not records:
         return combined.iloc[0:0].copy()
@@ -710,20 +712,14 @@ def _load_due_users(client, *, only_user_id: Optional[str] = None, skip_due_chec
     try:
         resp = _run_pref_query(_ext_cols)
     except Exception as e:
-        if ("min_match_percentage" in str(e) or "preference_note" in str(e)
-                or "experience_level" in str(e) or "paths" in str(e)):
+        if any(_missing_column(e, col) for col in ("min_match_percentage", "preference_note", "experience_level", "paths")):
             logger.warning(
                 "preferences SELECT rejected a newer column (migration 0021/0022/0023/0025 "
                 "not applied?) — retrying with base columns (defaults applied)."
             )
-            try:
-                resp = _run_pref_query(_base_cols)
-            except Exception as e2:
-                logger.critical("Failed to load due users: %s", e2)
-                return []
+            resp = _run_pref_query(_base_cols)
         else:
-            logger.critical("Failed to load due users: %s", e)
-            return []
+            raise
 
     pref_rows = resp.data or []
     if not pref_rows:
@@ -746,8 +742,7 @@ def _load_due_users(client, *, only_user_id: Optional[str] = None, skip_due_chec
         for s in searches_resp.data or []:
             searches_by_user.setdefault(s["user_id"], []).append(s)
     except Exception as e:
-        logger.critical("Failed to load search_queries: %s", e)
-        return []
+        raise RuntimeError("Could not load active search queries.") from e
 
     users = []
     for row in pref_rows:
@@ -826,6 +821,11 @@ def _load_due_users(client, *, only_user_id: Optional[str] = None, skip_due_chec
     return users
 
 
+def _missing_column(error, column):
+    message = str(error).lower()
+    return column in message and ("does not exist" in message or "schema cache" in message)
+
+
 def _insert_run(client, user_id: str, *, trigger: str = "scheduled") -> Optional[int]:
     """Create the runs row with status='running' and return its id.
 
@@ -842,7 +842,10 @@ def _insert_run(client, user_id: str, *, trigger: str = "scheduled") -> Optional
         rows = resp.data or []
         return rows[0]["id"] if rows else None
     except Exception as e:
-        # Most likely cause pre-migration: column run_trigger does not exist.
+        if not _missing_column(e, "run_trigger"):
+            logger.error("INSERT runs failed for user %s: %s", user_id, e)
+            return None
+        # The pre-migration column rejection cannot have inserted the first row.
         # Retry once without it so runs keep working during the deploy window.
         logger.warning(
             "INSERT runs with run_trigger failed for %s (%s) — retrying without it.",
@@ -904,45 +907,20 @@ def _finalize_run(client, run_id: int, *,
 
 def _persist_job_results(client, run_id: int, user_id: str,
                          top_df: pd.DataFrame, lower_df: pd.DataFrame):
-    """Bulk-insert job_results for one run. ai_evaluated=True for top + wildcards;
-    ai_evaluated=False for the lower-ranked section."""
-    rows = []
-    rows.extend(_jobs_to_rows(top_df, run_id, user_id, ai_evaluated=True))
+    """Insert a run's bounded result set in one transaction."""
+    rows = _jobs_to_rows(top_df, run_id, user_id, ai_evaluated=True)
     rows.extend(_jobs_to_rows(lower_df, run_id, user_id, ai_evaluated=False))
     if not rows:
         return 0
     try:
-        # Chunk to keep payload size sane on big runs.
-        chunk = 100
-        inserted = 0
-        for i in range(0, len(rows), chunk):
-            client.table("job_results").insert(rows[i:i + chunk]).execute()
-            inserted += len(rows[i:i + chunk])
-        return inserted
-    except Exception as e:
-        # Deploy-order safety net for W1: if the live schema predates
-        # migration 0011 (no `origin` column), strip the key and retry once
-        # rather than losing the whole run's results. Loud on purpose —
-        # the migration should have been applied before this code shipped.
-        if "origin" in str(e).lower():
-            logger.error(
-                "INSERT job_results rejected `origin` for run %s — migration "
-                "0011 is NOT applied. Retrying without provenance: %s",
-                run_id, e,
-            )
-            stripped = [{k: v for k, v in r.items() if k != "origin"} for r in rows]
-            try:
-                chunk = 100
-                inserted = 0
-                for i in range(0, len(stripped), chunk):
-                    client.table("job_results").insert(stripped[i:i + chunk]).execute()
-                    inserted += len(stripped[i:i + chunk])
-                return inserted
-            except Exception as e2:
-                logger.error("Retry without origin also failed for run %s: %s", run_id, e2)
-                return 0
-        logger.error("Bulk INSERT job_results failed for run %s: %s", run_id, e)
-        return 0
+        client.table("job_results").insert(rows).execute()
+    except Exception as error:
+        if not _missing_column(error, "origin"):
+            raise
+        logger.warning("job_results.origin is unavailable for run %s; retrying without it.", run_id)
+        without_origin = [{key: value for key, value in row.items() if key != "origin"} for row in rows]
+        client.table("job_results").insert(without_origin).execute()
+    return len(rows)
 
 
 def _jobs_to_rows(df: pd.DataFrame, run_id: int, user_id: str, *, ai_evaluated: bool):
@@ -951,6 +929,11 @@ def _jobs_to_rows(df: pd.DataFrame, run_id: int, user_id: str, *, ai_evaluated: 
     out = []
     for _, row in df.iterrows():
         description = str(row.get("description", "") or "")
+        review_notes = "\n".join(filter(None, (
+            posting_text(row.get("eligibility_note")),
+            posting_text(row.get("gap_note")),
+            posting_text(row.get("match_note")),
+        )))
         out.append({
             "run_id": run_id,
             "user_id": user_id,
@@ -960,7 +943,7 @@ def _jobs_to_rows(df: pd.DataFrame, run_id: int, user_id: str, *, ai_evaluated: 
             "job_url": posting_text(row.get("verified_posting_url")) or _safe_str(row.get("job_url")),
             "description_excerpt": description[:DESCRIPTION_EXCERPT_CHARS] or None,
             "ai_evaluated": ai_evaluated,
-            "ai_verdict": _safe_str(row.get("ai_verdict")) if ai_evaluated else None,
+            "ai_verdict": _safe_str(row.get("ai_verdict")) if ai_evaluated else review_notes or None,
             "is_valid": _coerce_bool(row.get("is_valid")) if ai_evaluated else None,
             "match_percentage": _coerce_int(row.get("match_percentage")),
             "tech_fit": _coerce_int(row.get("tech_fit")),
@@ -1142,16 +1125,16 @@ def _next_budget_day_start_utc(*, now=None) -> datetime:
     """The UTC instant of the NEXT local-midnight — i.e. when the budget next
     resets. Used to park a user's next_run_at past today so an exhausted or
     manually-triggered user isn't re-selected again today."""
-    return _budget_day_start_utc(now=now) + timedelta(days=1)
+    zone = ZoneInfo(RUN_BUDGET_TZ)
+    today = (now or datetime.now(timezone.utc)).astimezone(zone).date()
+    return datetime.combine(today + timedelta(days=1), datetime.min.time(), tzinfo=zone).astimezone(timezone.utc)
 
 
-def _runs_used_today(client, user_id: str, *, now=None) -> int:
+def _runs_used_today(client, user_id: str, *, now=None) -> Optional[int]:
     """How many runs this user has started since local-midnight Jerusalem.
 
     Counts runs rows directly — the same source of truth the dashboard reads
-    via the runs_used_today RPC. Returns a large sentinel on query failure so
-    a transient DB error fails CLOSED (skips the run) rather than handing out
-    free runs; the scheduled tick will simply try again next hour.
+    via the runs_used_today RPC. None means the count is unavailable.
     """
     day_start = _budget_day_start_utc(now=now)
     try:
@@ -1167,7 +1150,7 @@ def _runs_used_today(client, user_id: str, *, now=None) -> int:
         return len(resp.data or [])
     except Exception as e:
         logger.error("Count runs-today failed for %s: %s — failing closed.", user_id, e)
-        return MAX_RUNS_PER_DAY  # treat as exhausted so we don't over-spend
+        return None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1273,6 +1256,7 @@ def _budget_allows_run(used: int, *, admin_override: bool = False) -> bool:
     return used < MAX_RUNS_PER_DAY
 
 
+@verdict_provider_run()
 def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                   local_cache=None, trigger: str = "scheduled",
                   admin_override: bool = False, job_embed_cache=None,
@@ -1304,7 +1288,10 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
     # (so the skip itself doesn't burn a slot). This is the authoritative
     # enforcement point — the dashboard's count is only a mirror.
     used = _runs_used_today(client, user_id)
-    if not _budget_allows_run(used, admin_override=admin_override):
+    if used is None and not admin_override:
+        # Preserve the due time so the next tick can retry the count.
+        return False
+    if used is not None and not _budget_allows_run(used, admin_override=admin_override):
         logger.info(
             "User %s: daily run budget exhausted (%d/%d) — skipping %s run; "
             "budget resets at local midnight.",
@@ -1316,7 +1303,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         if trigger == "scheduled":
             _set_next_run(client, user_id, _next_budget_day_start_utc())
         return
-    if admin_override and used >= MAX_RUNS_PER_DAY:
+    if admin_override and used is not None and used >= MAX_RUNS_PER_DAY:
         logger.info(
             "User %s: admin override — running despite budget (%d/%d used today).",
             user_id, used, MAX_RUNS_PER_DAY,
@@ -1325,7 +1312,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
     run_id = _insert_run(client, user_id, trigger=trigger)
     if run_id is None:
         logger.error("Could not create run row for %s — skipping.", user_id)
-        return
+        return False
 
     # Claim the user up front: push next_run_at to now + cadence BEFORE the slow
     # pipeline runs, so a cron tick that overlaps this run won't re-select this
@@ -1432,6 +1419,9 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             pd.concat(filtered_parts, ignore_index=True), user, experience_level,
             blocked_companies=load_blocked_companies(user_id, client),
         )
+        description_cache = {}
+        if not combined.empty:
+            combined = enrich_shortlist_candidates(combined, paths, user["cv_text"], description_cache)
         stats["filtered"] = int(len(combined))
         if combined.empty:
             _finalize_run(client, run_id, status="success", **stats)
@@ -1464,16 +1454,15 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         complete_urls = set(combined.loc[combined["_complete_source"], "job_url"])
         trusted_embeddings = {url: vector for url, vector in job_embeddings.items() if url in complete_urls}
 
-        # 4b. Semantic dedup — drop "same job reposted at a new URL" against this
-        # user's rolling 14-day embedding history (the multi-user analog of the
-        # legacy local cache; SupabaseJobTracker already handled exact-URL repeats).
+        # Identical wording can belong to different requisitions. Use semantic
+        # similarity as a ranking signal and leave URL/requisition checks to dedup.
         history = load_job_embedding_history(user_id, client=client)
         if history and trusted_embeddings:
-            before = len(combined)
-            combined = drop_semantic_duplicates(combined, trusted_embeddings, history=history)
-            dropped = before - len(combined)
-            if dropped:
-                logger.info("User %s: semantic dedup dropped %d reposted job(s).", user_id, dropped)
+            distinct = drop_semantic_duplicates(combined, trusted_embeddings, history=history)
+            possible_reposts = combined[~combined["job_url"].isin(distinct["job_url"])]
+            if not possible_reposts.empty:
+                combined = pd.concat([distinct, possible_reposts], ignore_index=True)
+                logger.info("User %s: deprioritized %d possible repost(s).", user_id, len(possible_reposts))
 
         # 4c. Relevance floor — drop GLOBAL jobs too textually-dissimilar to the CV
         # to be worth an AI verdict. Ranking only ORDERS; this GATES, so a thin day
@@ -1495,23 +1484,10 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         if combined.empty:
             _finalize_run(client, run_id, status="success", **stats)
             return
-        combined = combined.sort_values(
-            ["has_location_evidence", "path_fit"], ascending=False, kind="stable"
-        ).reset_index(drop=True)
-        top_n = int(user.get("ai_eval_top_n") or AI_EVAL_TOP_N)
-        if len(combined) > top_n:
-            top_slice = combined.head(top_n)
-            rest = combined.iloc[top_n:]
-            n_wild = min(WILDCARD_COUNT, len(rest))
-            wildcards = rest.sample(n_wild, random_state=42) if n_wild else rest.iloc[:0]
-            ai_set = pd.concat([top_slice, wildcards]).reset_index(drop=True)
-            lower_ranked = rest.drop(wildcards.index).reset_index(drop=True)
-        else:
-            ai_set = combined.reset_index(drop=True)
-            lower_ranked = pd.DataFrame()
+        top_n = max(1, int(user.get("ai_eval_top_n") or AI_EVAL_TOP_N))
+        ai_set, lower_ranked = split_shortlist(combined, top_n, WILDCARD_COUNT, paths)
 
-        # 6. Top section — Cerebras+Groq
-        description_cache = {}
+        # 6. Top section, reusing descriptions already checked before ranking.
         ai_set = _run_ai_loop(
             ai_set, user["cv_text"],
             provider="cerebras_groq",
@@ -1549,13 +1525,14 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         lower_ranked = scored[
             scored["review_lead"] & ~scored["display_key"].isin(valid_top["display_key"])
         ].sort_values(
-            ["path_fit", "match_percentage"], ascending=False, kind="stable"
+            ["path_fit", "review_priority", "match_percentage"], ascending=False, kind="stable"
         ).drop_duplicates("display_key")
+        # Published counts and email must reflect the durable result set.
+        persisted = _persist_job_results(client, run_id, user_id, valid_top, lower_ranked)
+        if persisted != len(valid_top) + len(lower_ranked):
+            raise RuntimeError("Could not save all job results.")
         stats["approved"] = len(valid_top)
         stats["lower_ranked"] = len(lower_ranked)
-
-        # 8. Persist to Supabase
-        persisted = _persist_job_results(client, run_id, user_id, valid_top, lower_ranked)
         logger.info("User %s: persisted %d job_results row(s).", user_id, persisted)
 
         # 9. Send email (skipped on --dry-run). Honor the user's min-match floor
@@ -1564,7 +1541,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         configured_floor = user.get("min_match_percentage")
         min_match = MATCH_DISPLAY_THRESHOLD if configured_floor is None else int(configured_floor)
         email_top = _filter_by_min_match(valid_top, min_match)
-        email_lower = _filter_by_min_match(lower_ranked, min_match).head(5)
+        email_lower = _filter_by_min_match(lower_ranked, min_match)
         if min_match > 0:
             logger.info(
                 "User %s: min_match=%d%% → emailing %d/%d top + %d/%d lower-ranked.",
@@ -1590,6 +1567,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
 
             html, text, subject = format_match_digest(
                 email_top.to_dict("records"), email_lower.to_dict("records"), feedback_url=feedback_url,
+                saved_count=len(valid_top) + len(lower_ranked), min_match=min_match,
             )
             ok, _info = send_email_transport(
                 user["notification_email"],
@@ -1614,8 +1592,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         if email_status == "sent":
             kept_urls.update(email_top["job_url"])
             kept_urls.update(email_lower["job_url"])
-        if persisted == len(valid_top) + len(lower_ranked):
-            kept_urls.update(valid_top.loc[~valid_top["posting_key"].isin(email_top["posting_key"]), "job_url"])
+        kept_urls.update(valid_top.loc[~valid_top["posting_key"].isin(email_top["posting_key"]), "job_url"])
         kept_keys = scored.loc[scored["job_url"].isin(kept_urls), "display_key"]
         related = scored[scored["display_key"].isin(kept_keys)]
         kept_urls.update(related["job_url"])
@@ -1641,6 +1618,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         # well before the full cadence would have allowed.
         _set_next_run(client, user_id, _compute_retry())
         tracker.save()
+        return False
 
     finally:
         # Flush this user's LLM/embedding usage tally to Supabase, attributed to
@@ -1719,11 +1697,11 @@ def main(argv: Optional[list] = None) -> int:
         logger.critical(str(e))
         return 2
 
-    users = _load_due_users(
-        client,
-        only_user_id=args.user_id,
-        skip_due_check=args.skip_due_check,
-    )
+    try:
+        users = _load_due_users(client, only_user_id=args.user_id, skip_due_check=args.skip_due_check)
+    except Exception as e:
+        logger.critical("Could not load users or their search queries: %s", e)
+        return 1
     # Keep only the users that belong to THIS shard (disjoint across shards). A
     # targeted --user-id run still routes to its hash-assigned shard, so the other
     # shards no-op rather than double-processing.
@@ -1762,13 +1740,16 @@ def main(argv: Optional[list] = None) -> int:
     if args.admin_override and not args.user_id:
         logger.warning("--admin-override ignored: it requires --user-id.")
     tick_start = time.time()
+    failed_users = 0
     for user in users:
         user_start = time.time()
         logger.info("--- Starting user %s (%s) ---", user["user_id"], trigger)
-        _run_for_user(user, client, api_cache, dry_run=args.dry_run,
-                      local_cache=local_cache, trigger=trigger,
-                      admin_override=admin_override, job_embed_cache=job_embed_cache,
-                      shard_index=shard_index, shard_count=shard_count)
+        outcome = _run_for_user(
+            user, client, api_cache, dry_run=args.dry_run, local_cache=local_cache,
+            trigger=trigger, admin_override=admin_override, job_embed_cache=job_embed_cache,
+            shard_index=shard_index, shard_count=shard_count,
+        )
+        failed_users += int(outcome is False)
         logger.info(
             "--- Finished user %s in %.1fs ---",
             user["user_id"], time.time() - user_start,
@@ -1779,10 +1760,10 @@ def main(argv: Optional[list] = None) -> int:
     save_job_embedding_cache(job_embed_cache)
 
     logger.info(
-        "Multi-user runner: %d user(s) done in %.1fs.",
-        len(users), time.time() - tick_start,
+        "Multi-user runner: %d user(s), %d failed, %.1fs elapsed.",
+        len(users), failed_users, time.time() - tick_start,
     )
-    return 0
+    return int(failed_users > 0)
 
 
 if __name__ == "__main__":

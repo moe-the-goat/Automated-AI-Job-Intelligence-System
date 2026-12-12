@@ -271,7 +271,7 @@ jobs:
           path: |
             data/cv_embedding.json
             data/job_embedding_cache.json
-          key: worker-cv-${{ github.run_id }}-shard-${{ matrix.shard }}
+          key: worker-cv-shard-${{ matrix.shard }}-${{ github.run_id }}
           restore-keys: |
             worker-cv-shard-${{ matrix.shard }}-
             worker-cv-

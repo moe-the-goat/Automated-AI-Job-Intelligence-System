@@ -16,7 +16,11 @@ Both Cerebras and Groq use OpenAI-compatible APIs. We use their official
 Python SDKs for clean error handling — the SDKs are lazy-imported inside
 the call helpers so unit tests don't need them installed.
 """
+import re
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 
 from pipeline.logging_setup import get_logger
 from pipeline.core_llm_usage import get_tracker, extract_tokens
@@ -117,6 +121,61 @@ _RETRYABLE_MARKERS = (
     "overloaded", "Overloaded", "OVERLOADED",
     "service unavailable", "Service Unavailable",
 )
+
+
+@dataclass
+class _VerdictRun:
+    blocked: set = field(default_factory=set)
+    skipped_attempts: int = 0
+    skipped_backoff: float = 0.0
+
+    def skip(self, provider, key, backoff):
+        if (provider, key) not in self.blocked:
+            return False
+        self.skipped_attempts += 1
+        self.skipped_backoff += backoff
+        return True
+
+    def block(self, provider, key):
+        self.blocked.add((provider, key))
+        logger.warning("[LLM %s] billing or hard quota rejected an account; skipping it for this run", provider)
+
+
+_VERDICT_RUN = ContextVar("verdict_run", default=None)
+
+
+@contextmanager
+def verdict_provider_run():
+    """Share verdict quota failures across jobs within a single user run."""
+    scope = _VerdictRun()
+    token = _VERDICT_RUN.set(scope)
+    started = time.monotonic()
+    try:
+        yield scope
+    finally:
+        _VERDICT_RUN.reset(token)
+        if scope.blocked:
+            logger.info(
+                "Verdict provider cooldown: %d blocked account(s), %d planned attempts skipped, "
+                "%.1fs of planned retry backoff bypassed, %.1fs run elapsed",
+                len(scope.blocked), scope.skipped_attempts, scope.skipped_backoff,
+                time.monotonic() - started,
+            )
+
+
+def _is_hard_quota_error(exc):
+    response = getattr(exc, "response", None)
+    statuses = (getattr(exc, "status_code", None), getattr(response, "status_code", None),
+                getattr(exc, "code", None))
+    message = str(exc).lower()
+    if any(str(status) == "402" for status in statuses) or re.search(r"\b402\b.*payment required", message):
+        return True
+    return any(marker in message for marker in (
+        "insufficient_quota", "billing_hard_limit_reached", "billing_not_active",
+        "requests per day", "tokens per day", "requests_per_day", "tokens_per_day",
+        "daily quota", "daily limit", "daily rate limit", "monthly quota", "monthly limit",
+        "_per_day", "perday",
+    )) and (429 in statuses or bool(re.search(r"\b429\b|quota|exhausted", message)))
 
 
 def _is_retryable_error(exc):
@@ -225,7 +284,7 @@ def _call_cerebras(prompt, api_key):
     """Single Cerebras call. Raises on any error (caller decides retry policy)."""
     _throttle("Cerebras", api_key)
     from cerebras.cloud.sdk import Cerebras
-    client = Cerebras(api_key=api_key)
+    client = Cerebras(api_key=api_key, max_retries=0)
     kwargs = dict(
         model=_CEREBRAS_MODEL,
         messages=[{"role": "user", "content": prompt}],
@@ -247,7 +306,7 @@ def _call_groq(prompt, api_key):
     """Single Groq call. Raises on any error (caller decides retry policy)."""
     _throttle("Groq", api_key)
     from groq import Groq
-    client = Groq(api_key=api_key)
+    client = Groq(api_key=api_key, max_retries=0)
     kwargs = dict(
         model=_GROQ_MODEL,
         messages=[{"role": "user", "content": prompt}],
@@ -306,27 +365,37 @@ def call_gemini_verdict(prompt, api_key, max_attempts=3, label=""):
     if not keys:
         raise ValueError("GEMINI_API_KEY is not set")
 
+    scope = _VERDICT_RUN.get() or _VerdictRun()
     start = _take_start("GeminiVerdict", len(keys))
     last_exc = None
+    needs_backoff = False
     for idx in range(max_attempts):
         key = keys[(start + idx) % len(keys)]
+        backoff = _INTER_ATTEMPT_BACKOFF_SECONDS * (2 ** (idx - 1)) if idx else 0
+        if scope.skip("Gemini", key, backoff):
+            continue
         try:
-            if idx > 0:
-                backoff = _INTER_ATTEMPT_BACKOFF_SECONDS * (2 ** (idx - 1))
+            if needs_backoff:
                 logger.warning("[LLM Gemini RETRY %d/%d] backing off %.1fs for %s",
                                idx + 1, max_attempts, backoff, label[:55])
                 time.sleep(backoff)
+            else:
+                scope.skipped_backoff += backoff
             return _call_gemini(prompt, key)
         except Exception as e:
             last_exc = e
             err_str = str(e)[:200]
-            if _is_retryable_error(e):
+            needs_backoff = True
+            if _is_hard_quota_error(e):
+                scope.block("Gemini", key)
+                needs_backoff = False
+            elif _is_retryable_error(e):
                 logger.warning("[LLM Gemini] retryable error attempt %d: %s", idx + 1, err_str)
             else:
                 logger.warning("[LLM Gemini] non-retryable error: %s", err_str)
                 break
 
-    raise last_exc if last_exc else RuntimeError("Gemini call exhausted with no exception")
+    raise last_exc if last_exc else RuntimeError("Gemini verdict accounts are unavailable for this run")
 
 
 # Round-robin cursors so multiple keys per provider (multiple accounts) are
@@ -387,7 +456,7 @@ def call_llm_with_fallback(prompt, cerebras_key, groq_key, max_attempts=4, label
         cerebras_key: CEREBRAS_API_KEY — one key, or comma-separated for multiple
             accounts (may be empty/None to skip Cerebras).
         groq_key: GROQ_API_KEY — same (one or comma-separated).
-        max_attempts: minimum total attempts across both providers (default 4).
+        max_attempts: maximum planned attempts across both providers (default 4).
         label: short tag for log lines, usually the job title.
 
     Returns:
@@ -425,21 +494,28 @@ def call_llm_with_fallback(prompt, cerebras_key, groq_key, max_attempts=4, label
             groq_used += 1
             providers.append(("Groq", _call_groq, key))
 
+    scope = _VERDICT_RUN.get() or _VerdictRun()
     last_exc = None
+    needs_backoff = False
     groq_too_large = False  # a Groq 413 means this prompt structurally can't fit
     for idx, (name, fn, key) in enumerate(providers):
         # A prior Groq attempt already 413'd on request size — retrying Groq with
         # the SAME prompt will 413 again, so skip it and let Cerebras take the job.
         if name == "Groq" and groq_too_large:
             continue
+        backoff = _INTER_ATTEMPT_BACKOFF_SECONDS if idx else 0
+        if scope.skip(name, key, backoff):
+            continue
         try:
-            if idx > 0:
+            if needs_backoff:
                 logger.warning(
                     "[LLM RETRY %d/%d] switching to %s after %.1fs for %s",
                     idx + 1, max_attempts, name, _INTER_ATTEMPT_BACKOFF_SECONDS,
                     label[:55],
                 )
                 time.sleep(_INTER_ATTEMPT_BACKOFF_SECONDS)
+            else:
+                scope.skipped_backoff += backoff
             return fn(prompt, key)
         except Exception as e:
             last_exc = e
@@ -450,7 +526,11 @@ def call_llm_with_fallback(prompt, cerebras_key, groq_key, max_attempts=4, label
             except Exception:
                 pass
             err_str = str(e)[:200]
-            if name == "Groq" and _is_request_too_large(e):
+            needs_backoff = True
+            if _is_hard_quota_error(e):
+                scope.block(name, key)
+                needs_backoff = False
+            elif name == "Groq" and _is_request_too_large(e):
                 # Structural, not transient — stop trying Groq for this job.
                 groq_too_large = True
                 logger.warning(
@@ -467,4 +547,4 @@ def call_llm_with_fallback(prompt, cerebras_key, groq_key, max_attempts=4, label
                 )
 
     # All attempts exhausted.
-    raise last_exc if last_exc else RuntimeError("LLM fallback exhausted with no exception")
+    raise last_exc if last_exc else RuntimeError("Cerebras and Groq verdict accounts are unavailable for this run")

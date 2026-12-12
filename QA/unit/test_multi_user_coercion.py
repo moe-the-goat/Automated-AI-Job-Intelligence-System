@@ -103,3 +103,24 @@ def test_jobs_to_rows_handles_empty_df():
     import pandas as pd
     assert mur._jobs_to_rows(pd.DataFrame(), run_id=1, user_id="u1", ai_evaluated=True) == []
     assert mur._jobs_to_rows(None, run_id=1, user_id="u1", ai_evaluated=False) == []
+
+
+def test_review_lead_keeps_digest_evidence_and_verified_application_url():
+    import pandas as pd
+
+    frame = pd.DataFrame([{
+        "job_url": "https://example.com/aggregator",
+        "verified_posting_url": "https://example.com/employer",
+        "eligibility_note": "Hiring area needs confirmation.",
+        "gap_note": "Degree requirement needs checking.",
+        "match_note": "Matches the CV project.",
+    }])
+    row, = mur._jobs_to_rows(frame, run_id=1, user_id="u1", ai_evaluated=False)
+    assert row["job_url"] == "https://example.com/employer"
+    assert row["ai_evaluated"] is False
+    assert row["is_valid"] is None
+    assert row["ai_verdict"].splitlines() == [
+        "Hiring area needs confirmation.",
+        "Degree requirement needs checking.",
+        "Matches the CV project.",
+    ]

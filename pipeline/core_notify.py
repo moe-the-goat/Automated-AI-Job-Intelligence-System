@@ -615,7 +615,54 @@ def format_email_text(internships_df, jobs_df, stats, lower_ranked_df=None,
     text += "Manage delivery or pause these emails in your preferences.\n"
     return text
 
-def format_match_digest(matches, leads, feedback_url=None, today=None):
+def _role_excerpt(row):
+    """Quote a short responsibility from complete posting text, never from a search preview."""
+    from pipeline.core_posting import clean_description
+    if row.get("description_quality") not in {"source", "verified"}:
+        return ""
+    body = clean_description(row.get("description"))
+    candidates = []
+    for line in re.split(r"\n+|(?<=[.!?])\s+", body[:12000]):
+        line = " ".join(line.strip(" •-*#\t").split())
+        if len(line) < 28 or re.search(
+            r"https?://|@|equal opportunity|reasonable accommodation|privacy policy|apply now|"
+            r"cookie policy|all qualified applicants|about (our company|us)\b", line, re.I
+        ):
+            continue
+        duty = bool(re.search(
+            r"\byou(?:'ll|’ll| will| would)|\bresponsible for\b|"
+            r"^(?:build|develop|create|design|maintain|implement|support|collaborate|"
+            r"manage|deliver|test|analy[sz]e|work with|lead|write|assist|monitor|research)\b", line, re.I
+        ))
+        candidates.append((duty, line))
+        if duty:
+            break
+    if not candidates:
+        return ""
+    excerpt = max(candidates, key=lambda c: c[0])[1]
+    return excerpt if len(excerpt) <= 220 else excerpt[:220].rsplit(" ", 1)[0] + "…"
+
+
+def _fit_badge(row):
+    def percent(key):
+        try:
+            value = float(row.get(key))
+        except (TypeError, ValueError):
+            return ""
+        return f"{round(value)}%" if 0 <= value <= 100 else ""
+
+    score = percent("match_percentage")
+    if not score:
+        return "CV fit unavailable"
+    label = "CV fit" if row.get("has_cv_evidence") else "Estimated CV fit"
+    parts = [f"{label} {score}"]
+    for key, name in (("tech_fit", "Tech"), ("experience_fit", "Experience")):
+        if value := percent(key):
+            parts.append(f"{name} {value}")
+    return " · ".join(parts)
+
+
+def format_match_digest(matches, leads, feedback_url=None, today=None, *, saved_count=None, min_match=0):
     """Render the same evidence and URLs in mobile-friendly HTML and plain text."""
     from html import escape
     from pipeline.core_match import is_internship, posting_key, text
@@ -635,6 +682,12 @@ def format_match_digest(matches, leads, feedback_url=None, today=None):
         f"{count} role{'s' if count != 1 else ''} with location evidence and CV overlap."
         if count else "Today's scan found leads that need a closer look."
     )
+    if count and leads:
+        subject = subject.replace(" · ", f" + {len(leads)} review lead{'s' if len(leads) != 1 else ''} · ", 1)
+    shown = count + len(leads)
+    if saved_count and saved_count > shown:
+        introduction += f" Showing {shown} of {saved_count} saved jobs at your {min_match}% email minimum."
+    introduction += " CV fit estimates skills and experience. Check eligibility separately."
     plain = ["JOB ALERTS", introduction]
     body = [f'<h1 style="font-size:25px;margin:0 0 6px;color:#142438">Job Alerts</h1>'
             f'<p style="margin:0 0 20px;color:#435569">{escape(introduction)}</p>']
@@ -646,17 +699,21 @@ def format_match_digest(matches, leads, feedback_url=None, today=None):
         for row in jobs:
             title = text(row.get("title")) or "Job opening"
             line = " · ".join(filter(None, (text(row.get("company")), text(row.get("location")))))
-            score = int(row.get("match_percentage") or 0)
+            excerpt = _role_excerpt(row)
+            note = text(row.get("match_note"))
+            if note == "The CV fit needs a closer look.":
+                note = "No direct CV overlap verified."
             details = [
+                f"From the posting · {excerpt}" if excerpt else "",
                 text(row.get("eligibility_note")),
-                text(row.get("match_note")),
                 text(row.get("gap_note")),
+                note,
                 text(row.get("compensation")) if row.get("compensation") != "Not stated" else "",
             ]
             details = list(filter(None, details))
             url = text(row.get("verified_posting_url")) or text(row.get("job_url"))
             actionable = bool(posting_key(url))
-            badge = f"CV fit {score}%" if score and row.get("has_cv_evidence") else "CV fit needs review"
+            badge = _fit_badge(row)
             action = "Employer careers page" if row.get("source") == "careers_page" else "View posting"
             plain.extend((f"\n{title} · {badge}", line, *details))
             if actionable:

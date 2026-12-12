@@ -169,3 +169,12 @@ def test_github_summary_absent_leaves_cv_unchanged():
     })
     users = mur._load_due_users(client, skip_due_check=True)
     assert users[0]["cv_text"] == "base cv"
+
+
+def test_shard_reports_an_error_when_the_due_user_query_is_unavailable():
+    from unittest.mock import Mock, patch
+
+    client = Mock()
+    client.table.side_effect = OSError("database unavailable")
+    with patch.object(mur, "get_service_client", return_value=client):
+        assert mur.main([]) != 0

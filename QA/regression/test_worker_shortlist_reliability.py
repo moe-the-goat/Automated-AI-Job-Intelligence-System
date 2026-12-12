@@ -154,7 +154,8 @@ def test_feedback_lookup_uses_the_checked_posting_and_skips_unreadable_jobs():
     preferences.assert_not_called()
 
 
-def run_worker_with_model_outage(recovery, *, dry_run=True, location=ROW["location"]):
+def run_worker_with_model_outage(recovery, *, dry_run=True, location=ROW["location"], persisted=7,
+                                 embed=None, history=None):
     jobs = pd.DataFrame([
         {**ROW, "title": f"Backend Engineer {index}", "job_url": f"https://example.org/jobs/{index}",
          "location": location, "description": BODY, "description_completeness": "full"}
@@ -170,9 +171,9 @@ def run_worker_with_model_outage(recovery, *, dry_run=True, location=ROW["locati
         "_build_preferences_provider": Mock(return_value=(preferences, "digest")),
         "_scrape_for_user": Mock(return_value=jobs),
         "load_blocked_companies": Mock(return_value=set()),
-        "attach_similarity": Mock(side_effect=lambda frame, *_, **__: (frame, {})),
-        "load_job_embedding_history": Mock(return_value={}),
-        "_persist_job_results": Mock(return_value=7),
+        "attach_similarity": Mock(side_effect=embed or (lambda frame, *_, **__: (frame, {}))),
+        "load_job_embedding_history": Mock(return_value=history or {}),
+        "_persist_job_results": Mock(return_value=persisted),
         "_finalize_run": Mock(),
         "_flush_llm_usage": Mock(),
         "create_feedback_token": Mock(return_value="test-token"),
@@ -221,3 +222,35 @@ def test_leads_only_email_links_back_to_feedback_for_that_run():
     for part in (email.args[2], email.kwargs["text"]):
         assert "Rate these leads" in part
         assert "https://app.example.org/f/test-token" in part
+
+
+def test_write_failure_cannot_report_saved_matches_or_send_their_email():
+    config, _, _ = run_worker_with_model_outage(
+        lambda *_, **__: json.dumps(VERDICT), dry_run=False, persisted=0,
+    )
+    status = config["_finalize_run"].call_args.kwargs
+    assert status["status"] == "failed"
+    assert status["approved"] == status["lower_ranked"] == 0
+    assert config["_set_next_run"].call_count == 2
+    config["create_feedback_token"].assert_not_called()
+    config["send_email_transport"].assert_not_called()
+
+
+def test_matching_text_at_another_requisition_does_not_erase_candidates():
+    config, _, _ = run_worker_with_model_outage(
+        lambda *_, **__: json.dumps(VERDICT),
+        embed=lambda frame, *_, **__: (frame, dict.fromkeys(frame["job_url"], [1.0, 0.0])),
+        history={"https://example.org/jobs/previous-requisition": [1.0, 0.0]},
+    )
+    assert config["_finalize_run"].call_args.kwargs["ai_evaluated"] == 7
+    assert config["_finalize_run"].call_args.kwargs["approved"] == 7
+
+
+def test_embedding_cache_key_starts_with_its_shards_restore_prefix():
+    from pathlib import Path
+
+    workflow = Path(worker.__file__).parent / ".github" / "workflows" / "multi_user.yml"
+    cache_config = workflow.read_text(encoding="utf-8").split("- name: Restore embedding caches", 1)[1]
+    key = cache_config.split("key: ", 1)[1].splitlines()[0]
+    prefix = cache_config.split("restore-keys: |", 1)[1].splitlines()[1].strip()
+    assert key.startswith(prefix)

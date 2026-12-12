@@ -177,20 +177,29 @@ def test_indeed_country_error_does_not_discard_other_configured_boards():
 
 
 def test_worker_sends_leads_after_primary_outage_without_claiming_matches():
+    _exercise_delivery(1)
+
+
+def test_seven_saved_leads_make_it_into_both_email_parts():
+    _exercise_delivery(7)
+
+
+def _exercise_delivery(count):
     from json import dumps
     from unittest.mock import Mock
     import multi_user_runner as worker
 
     body = DESCRIPTION + " This role uses documented APIs and a shared test suite. " * 3
     jobs = pd.DataFrame([
-        {**BASE, "location": "Remote", "description": body, "description_completeness": "full"},
+        *[{**BASE, "location": "Remote", "description": body, "description_completeness": "full",
+           "job_url": f"https://example.org/jobs/{100+i}", "company": f"Company {i}"} for i in range(count)],
         {**BASE, "job_url": "https://example.org/jobs/13", "location": "Remote, USA", "description": body},
     ])
     tracker = Mock()
     tracker.is_seen.return_value = False
     send = Mock(return_value=(True, "accepted"))
     finalize = Mock()
-    persist = Mock(return_value=1)
+    persist = Mock(return_value=count)
     config = {
         "_runs_used_today": Mock(return_value=0),
         "_insert_run": Mock(return_value=1),
@@ -212,10 +221,60 @@ def test_worker_sends_leads_after_primary_outage_without_claiming_matches():
             with patch("pipeline.core_llm.call_llm_with_fallback", side_effect=RuntimeError("quota exhausted")):
                 with patch("pipeline.core_llm.call_gemini_verdict", return_value=dumps(result())) as gemini:
                     worker._run_for_user(user, Mock(), _ApiCache(), dry_run=False)
-    assert gemini.call_count == 1
+    assert gemini.call_count == count
     assert persist.call_args.args[3].empty
-    assert len(persist.call_args.args[4]) == 1
-    assert "1 job lead to check" in send.call_args.args[1]
+    assert len(persist.call_args.args[4]) == count
+    assert f"{count} job lead" in send.call_args.args[1]
+    for i in range(count):
+        assert f"Company {i}" in send.call_args.args[2] and f"Company {i}" in send.call_args.kwargs["text"]
     assert "where this applicant can work" in send.call_args.kwargs["text"]
     assert finalize.call_args.kwargs["email_status"] == "sent"
-    tracker.mark_seen.assert_called_once_with(BASE["job_url"])
+    assert tracker.mark_seen.call_count == count
+
+def test_digest_keeps_estimates_and_selects_the_actual_duties():
+    row = {**BASE, "description_quality": "source", "match_percentage": 84,
+           "tech_fit": 90, "experience_fit": 75, "has_cv_evidence": False,
+           "description": "About us\nWe are a fast growing company.\nResponsibilities\n" + DESCRIPTION,
+           "eligibility_note": "Check work authorization."}
+    for part in format_match_digest([], [row])[:2]:
+        assert "Estimated CV fit 84%" in part
+        assert "Tech 90%" in part and "Experience 75%" in part
+        assert DESCRIPTION in part and "fast growing" not in part
+        assert "Check work authorization." in part
+    limited = {**row, "description_quality": "unavailable", "match_percentage": float("nan")}
+    for part in format_match_digest([], [limited])[:2]:
+        assert DESCRIPTION not in part and "CV fit unavailable" in part
+
+
+def test_remote_worldwide_location_label_supplies_evidence():
+    row = {**BASE, "location": "Remote (Worldwide)"}
+    assert posting_eligibility(row, DESCRIPTION)[0] == "eligible"
+    assert posting_eligibility(row, DESCRIPTION + " You must reside in Canada.")[0] == "excluded"
+
+
+def test_role_restriction_cannot_be_hidden_by_an_earlier_worldwide_line():
+    row = {**BASE, "location": "Remote"}
+    body = "Remote - Worldwide\nRemote - United States\n" + DESCRIPTION
+    assert posting_eligibility(row, body)[0] == "excluded"
+
+
+def test_foreign_city_named_after_palestine_is_not_a_palestinian_workplace():
+    row = {**BASE, "location": "New Palestine, Indiana, United States"}
+    assert posting_eligibility(row, DESCRIPTION)[0] != "eligible"
+
+
+def test_verified_local_body_names_the_workplace_without_source_metadata():
+    row = {**BASE, "location": ""}
+    state, note = posting_eligibility(row, "This role is based in Nablus. " + DESCRIPTION)
+    assert state == "eligible"
+    assert "Nablus" in note
+
+
+def test_digest_explains_email_floor_and_mixed_sections():
+    row = {**BASE, "match_percentage": 90, "description_quality": "verified",
+           "description": "Develop APIs for <b>payments</b> and test orders."}
+    html, plain, subject = format_match_digest([row], [{**row, "title": "Role B"}], saved_count=7, min_match=80)
+    assert "1 job match + 1 review lead" in subject
+    for part in (html, plain):
+        assert "Showing 2 of 7 saved jobs at your 80% email minimum" in part
+        assert "Develop APIs for payments and test orders." in part
