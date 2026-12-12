@@ -856,6 +856,16 @@ def _gemini_structure_jobs(text_content, careers_url, company_name, gemini_api_k
             pass
         logger.warning("%s+Gemini extraction failed for %s: %s", source_label, company_name, str(e)[:120])
         return []
+    finally:
+        # This stage can be killed at the collection deadline. Store each
+        # completed extraction now, without billing it to the first job seeker.
+        if os.environ.get("JOB_ALERTS_SHARED_COLLECTION") == "1":
+            try:
+                from pipeline.core_supabase import get_service_client
+                from pipeline.usage_store import flush_usage
+                flush_usage(get_service_client(), None, "Local collection")
+            except Exception:
+                logger.warning("Unable to save shared collection usage")
     jobs = parse_jina_jobs_response(text, company_name)
     if jobs:
         logger.info("%s fallback: extracted %d job(s) for %s", source_label, len(jobs), company_name)
