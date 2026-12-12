@@ -297,7 +297,7 @@ def _local_company_matches(expected, actual):
     return shorter == longer or (len(shorter) >= 4 and longer.startswith(shorter + " "))
 
 
-def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS):
+def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS, checkpoint=None):
     """Gather raw local-market jobs from every local source. Returns a list of dicts.
 
     Pure gathering — no filtering, AI, or delivery. Never raises: each source is
@@ -308,6 +308,38 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
     """
     raw_jobs = []
     stats = {"ats_jobs": 0, "ddg_jobs": 0, "jobspy_jobs": 0, "telegram_jobs": 0, "jobsps_jobs": 0}
+
+    def save_progress():
+        if checkpoint is not None:
+            # Full collection verifies search snippets before handing them off.
+            # A partial snapshot contains only source-backed rows.
+            source_jobs = [job for job in raw_jobs if not str(job.get("source", "")).startswith("ddg_")]
+            checkpoint(drop_stale_ats_jobs(source_jobs))
+
+    # Public Telegram channels.
+    if TELEGRAM_JOB_CHANNELS:
+        try:
+            from pipeline.core_telegram import fetch_telegram_jobs
+            tg_jobs = fetch_telegram_jobs(TELEGRAM_JOB_CHANNELS, lookback_days=lookback_days)
+            if tg_jobs:
+                logger.info("Telegram channels contributed %d post(s).", len(tg_jobs))
+                stats["telegram_jobs"] = len(tg_jobs)
+                raw_jobs.extend(tg_jobs)
+                save_progress()
+        except Exception as e:
+            logger.warning("Telegram sweep failed: %s", e)
+
+    # jobs.ps (JSON-LD).
+    try:
+        from pipeline.core_jobsps import fetch_jobsps_jobs
+        jobsps = fetch_jobsps_jobs(lookback_days=lookback_days)
+        if jobsps:
+            logger.info("jobs.ps contributed %d job(s).", len(jobsps))
+            stats["jobsps_jobs"] = len(jobsps)
+            raw_jobs.extend(jobsps)
+            save_progress()
+    except Exception as e:
+        logger.warning("jobs.ps sweep failed: %s", e)
 
     companies_df = load_local_companies()
     if companies_df.empty:
@@ -341,6 +373,7 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
                             j.setdefault("source", "ats_api")
                         stats["ats_jobs"] += len(ats_jobs)
                         raw_jobs.extend(ats_jobs)
+                        save_progress()
                 except Exception as e:
                     logger.warning("ATS scrape failed for %s: %s", company_name, str(e)[:120])
 
@@ -375,34 +408,14 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
                         stats["jobspy_jobs"] += 1
             except Exception as e:
                 logger.warning("JobSpy failed for %s: %s", company_name, str(e)[:120])
+            else:
+                if not jobspy_res.empty:
+                    save_progress()
 
         ats_cache.save()
         # Persist the careers-extraction cache too, so later ticks in the day
         # reuse extractions instead of re-calling Gemini (see core_ats).
         save_careers_cache()
-
-    # Public Telegram channels.
-    if TELEGRAM_JOB_CHANNELS:
-        try:
-            from pipeline.core_telegram import fetch_telegram_jobs
-            tg_jobs = fetch_telegram_jobs(TELEGRAM_JOB_CHANNELS, lookback_days=lookback_days)
-            if tg_jobs:
-                logger.info("Telegram channels contributed %d post(s).", len(tg_jobs))
-                stats["telegram_jobs"] = len(tg_jobs)
-                raw_jobs.extend(tg_jobs)
-        except Exception as e:
-            logger.warning("Telegram sweep failed: %s", e)
-
-    # jobs.ps (JSON-LD).
-    try:
-        from pipeline.core_jobsps import fetch_jobsps_jobs
-        jobsps = fetch_jobsps_jobs(lookback_days=lookback_days)
-        if jobsps:
-            logger.info("jobs.ps contributed %d job(s).", len(jobsps))
-            stats["jobsps_jobs"] = len(jobsps)
-            raw_jobs.extend(jobsps)
-    except Exception as e:
-        logger.warning("jobs.ps sweep failed: %s", e)
 
     # Drop stale ATS listings (still 200 in the API but long abandoned) and
     # dead DDG URLs (404/410) before the AI sees them.

@@ -171,17 +171,22 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
                   or text(row.get("is_remote")).lower() in {"true", "1"})
     office = _OFFICE.search(f"{location} {title}") or _OFFICE_REQUIREMENT.search(body)
     local_pattern = _PALESTINE if home == "palestine" else re.compile(rf"\b{re.escape(home)}\b", re.I)
-    local = bool(location and (local_pattern.search(location) or (home in scopes and not scope)))
+    location_scopes = _scope_names(location)
+    local = bool(location and not (location_scopes & (_NAMED_SCOPES - {home}))
+                 and (local_pattern.search(location) or home in location_scopes))
     # A company headquarters or general preference isn't a location requirement.
     # A publisher's finite remote list, or a location label consisting solely of
     # recognized countries, is stronger evidence than a search query's country.
     sponsorship = _sponsor_evidence(body) and not _NO_SPONSOR.search(body)
-    restriction = _REMOTE_REQUIREMENT.search(body)
-    if restriction is None:
-        restriction = re.search(r"\b(?:work|hire|hiring) remotely from ([^\n.;:]{2,75})", body, re.I)
-    body_scopes = _scope_names(restriction[1]) if restriction else set()
-    if body_scopes and body_scopes <= (_NAMED_SCOPES | {home}) and home not in body_scopes:
-        return "excluded", f"The posting limits remote hiring to {restriction[1]}.", ""
+    restrictions = list(_REMOTE_REQUIREMENT.finditer(body))
+    restrictions.extend(re.finditer(r"\b(?:work|hire|hiring) remotely from ([^\n.;:]{2,75})", body, re.I))
+    body_includes_home = False
+    for restriction in restrictions:
+        body_scopes = _scope_names(restriction[1])
+        if body_scopes and body_scopes <= (_NAMED_SCOPES | {home}):
+            if home not in body_scopes:
+                return "excluded", f"The posting limits remote hiring to {restriction[1]}.", ""
+            body_includes_home = True
     if remote and scopes and scopes <= (_NAMED_SCOPES | {home}) and home not in scopes:
         return "excluded", f"Remote hiring is limited to {scope or location}.", ""
     authorization = _AUTHORIZATION.search(body)
@@ -192,8 +197,9 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
         return "unknown", "Check how the local work-authorization requirement interacts with sponsorship.", ""
     if workplace := _ROLE_WORKPLACE.search(body):
         place = workplace[1].strip()
-        if local_pattern.search(place):
+        if local_pattern.search(place) and not (_scope_names(place) & (_NAMED_SCOPES - {home})):
             local = True
+            location = place
         elif sponsorship:
             return "international", "The posting welcomes international applicants or offers visa sponsorship. Check the relocation terms.", "international"
         elif (required := _scope_names(place)) and required <= _NAMED_SCOPES:
@@ -214,14 +220,14 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
         return "unknown", "Office attendance is mentioned. The workplace needs confirmation.", ""
     if authorization or _CONDITIONAL_SCOPE.search(body):
         return "unknown", "The posting mentions a hiring restriction. Check the eligible locations.", ""
-    if (remote and home in scopes) or (home in body_scopes and body_scopes <= (_NAMED_SCOPES | {home})):
+    if (remote and home in scopes) or body_includes_home:
         return "eligible", f"Remote hiring area includes {home_country}.", "remote"
     global_scope = bool(re.fullmatch(r"(?:worldwide|global|anywhere|anywhere in the world)", scope, re.I))
     if scope and scopes and not global_scope:
         return "unknown", f"The advertised hiring area is {scope}. Confirm eligibility from {home_country}.", ""
     if _NO_GLOBAL_REMOTE.search(body):
         return "unknown", "The posting limits remote work. Check the eligible locations.", ""
-    if _WORLDWIDE.search(f"{title}\n{body}") or (
+    if _WORLDWIDE.search(f"{title}\n{location}\n{body}") or (
         remote and global_scope
     ):
         return "eligible", "The posting advertises worldwide remote work.", "remote"
