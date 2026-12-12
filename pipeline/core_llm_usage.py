@@ -27,6 +27,8 @@ the DB client into them.
 """
 
 import time
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from collections import defaultdict
 from threading import Lock
 
@@ -36,17 +38,19 @@ class _UsageTracker:
         self._lock = Lock()
         # key: (provider, model) -> dict of counters
         self._counts = defaultdict(
-            lambda: {"requests": 0, "requests_failed": 0, "tokens": 0, "peak_rpm": 0}
+            lambda: {"requests": 0, "requests_failed": 0, "tokens": 0, "peak_rpm": 0, "token_reports": 0,
+                     "remaining_requests": None, "remaining_tokens": None, "observed_at": None}
         )
         # key: (provider, model) -> list of recent call timestamps (for peak RPM)
         self._timestamps = defaultdict(list)
 
-    def record(self, provider, model, *, ok=True, tokens=0):
+    def record(self, provider, model, *, ok=True, tokens=0, headers=None):
         """Record one call. `tokens` is best-effort (0 when unknown)."""
         if not provider or not model:
             return
-        key = (provider, model)
         now = time.time()
+        instant = datetime.fromtimestamp(now, timezone.utc)
+        key = (provider, model, instant.astimezone(ZoneInfo("Asia/Jerusalem")).date().isoformat())
         with self._lock:
             c = self._counts[key]
             c["requests"] += 1
@@ -54,12 +58,21 @@ class _UsageTracker:
                 c["requests_failed"] += 1
             if tokens:
                 c["tokens"] += int(tokens)
+                c["token_reports"] += 1
+            if headers:
+                for name in ("requests", "tokens"):
+                    value = headers.get("x-ratelimit-remaining-" + name)
+                    if isinstance(value, str) and value.isdecimal() and len(value) <= 9:
+                        if c["observed_at"] != instant.isoformat():
+                            c["remaining_requests"] = c["remaining_tokens"] = None
+                        c["observed_at"] = instant.isoformat()
+                        c["remaining_" + name] = int(value)
             # Rolling 60s window for peak-RPM: keep only the last minute of
             # timestamps, then the window length is the current RPM; track its max.
             ts = self._timestamps[key]
             ts.append(now)
             cutoff = now - 60
-            while ts and ts[0] < cutoff:
+            while ts and ts[0] <= cutoff:
                 ts.pop(0)
             if len(ts) > c["peak_rpm"]:
                 c["peak_rpm"] = len(ts)
@@ -73,22 +86,18 @@ class _UsageTracker:
         """
         with self._lock:
             rows = [
-                {"provider": p, "model": m, **vals}
-                for (p, m), vals in self._counts.items()
+                {"provider": p, "model": m, "day": day, **vals}
+                for (p, m, day), vals in self._counts.items()
             ]
             self._counts.clear()
             self._timestamps.clear()
             return rows
 
 
-_TRACKER = None
+_TRACKER = _UsageTracker()
 
 
 def get_tracker():
-    """Process-wide singleton tracker."""
-    global _TRACKER
-    if _TRACKER is None:
-        _TRACKER = _UsageTracker()
     return _TRACKER
 
 
@@ -110,6 +119,11 @@ def extract_tokens(response):
             tot = getattr(meta, "total_token_count", None)
             if isinstance(tot, int):
                 return tot
+        # Gemini embedding responses expose per-embedding statistics.
+        embeddings = getattr(response, "embeddings", None) or []
+        counts = [getattr(getattr(e, "statistics", None), "token_count", None) for e in embeddings]
+        if counts and all(isinstance(n, (int, float)) and n >= 0 for n in counts):
+            return int(sum(counts))
     except Exception:
         pass
     return 0

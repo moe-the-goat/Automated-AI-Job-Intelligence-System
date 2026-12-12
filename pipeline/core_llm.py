@@ -31,7 +31,7 @@ logger = get_logger(__name__)
 _usage_record_warned = False
 
 
-def _record_usage(provider, model, response):
+def _record_usage(provider, model, response, headers=None):
     """Tally a successful call into the in-memory usage tracker. Best-effort —
     usage tracking must never break a verdict, so failures are swallowed. But we
     log the FIRST failure (once) instead of silently doing nothing forever, so a
@@ -39,7 +39,7 @@ def _record_usage(provider, model, response):
     global _usage_record_warned
     try:
         get_tracker().record(
-            provider, model, ok=True, tokens=extract_tokens(response)
+            provider, model, ok=True, tokens=extract_tokens(response), headers=headers
         )
     except Exception as e:
         if not _usage_record_warned:
@@ -298,8 +298,9 @@ def _call_cerebras(prompt, api_key):
         response = client.chat.completions.create(reasoning_effort="low", **kwargs)
     except TypeError:
         response = client.chat.completions.create(**kwargs)
+    content = response.choices[0].message.content
     _record_usage("Cerebras", _CEREBRAS_MODEL, response)
-    return response.choices[0].message.content
+    return content
 
 
 def _call_groq(prompt, api_key):
@@ -323,14 +324,20 @@ def _call_groq(prompt, api_key):
     # Guarded: an older groq SDK (or a non-reasoning GROQ_MODEL override) that
     # rejects the kwargs falls back to a plain call; core_ai._parse_ai_response
     # still brace-extracts the JSON if a reasoning preamble sneaks through.
+    endpoint = client.chat.completions
+    raw = getattr(endpoint, "with_raw_response", None)
+    create = raw.create if raw is not None else endpoint.create
     try:
-        response = client.chat.completions.create(
+        response = create(
             reasoning_effort="low", reasoning_format="hidden", **kwargs
         )
     except TypeError:
-        response = client.chat.completions.create(**kwargs)
-    _record_usage("Groq", _GROQ_MODEL, response)
-    return response.choices[0].message.content
+        response = create(**kwargs)
+    headers = response.headers if raw is not None else None
+    response = response.parse() if raw is not None else response
+    content = response.choices[0].message.content
+    _record_usage("Groq", _GROQ_MODEL, response, headers)
+    return content
 
 
 def _call_gemini(prompt, api_key):
@@ -347,8 +354,9 @@ def _call_gemini(prompt, api_key):
             max_output_tokens=_MAX_OUTPUT_TOKENS,
         ),
     )
+    content = response.text
     _record_usage("Gemini", _GEMINI_VERDICT_MODEL, response)
-    return response.text
+    return content
 
 
 def call_gemini_verdict(prompt, api_key, max_attempts=3, label=""):
@@ -384,6 +392,10 @@ def call_gemini_verdict(prompt, api_key, max_attempts=3, label=""):
             return _call_gemini(prompt, key)
         except Exception as e:
             last_exc = e
+            try:
+                get_tracker().record("Gemini", _GEMINI_VERDICT_MODEL, ok=False)
+            except Exception:
+                pass
             err_str = str(e)[:200]
             needs_backoff = True
             if _is_hard_quota_error(e):

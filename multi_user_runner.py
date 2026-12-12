@@ -254,48 +254,9 @@ def _load_local_jobs(path: str) -> list:
 # Pipeline plumbing
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _flush_llm_usage(client, user_id: str) -> None:
-    """Persist this user-run's LLM/embedding usage to llm_usage_daily and reset
-    the tracker for the next user. Upserts per (user_id, provider, model, day),
-    ADDING to today's counters via the increment RPC so multiple runs in a day
-    accumulate. Best-effort: any failure is logged, never raised.
-    """
-    try:
-        from pipeline.core_llm_usage import get_tracker
-        rows = get_tracker().snapshot_and_reset()
-        if not rows:
-            # Visible on purpose: "no usage recorded" is itself diagnostic — it
-            # means record() never fired (vs. an RPC failure below).
-            logger.info("llm_usage: nothing to flush for %s (0 tracked calls).", user_id)
-            return
-        total = sum(r["requests"] for r in rows)
-        logger.info(
-            "llm_usage: flushing %d model-rows (%d calls) for %s.",
-            len(rows), total, user_id,
-        )
-        day = _budget_day_str()
-        ok_rows = 0
-        for r in rows:
-            try:
-                client.rpc("bump_llm_usage", {
-                    "p_user_id": user_id,
-                    "p_provider": r["provider"],
-                    "p_model": r["model"],
-                    "p_day": day,
-                    "p_requests": r["requests"],
-                    "p_requests_failed": r["requests_failed"],
-                    "p_tokens": r["tokens"],
-                    "p_peak_rpm": r["peak_rpm"],
-                }).execute()
-                ok_rows += 1
-            except Exception as e:
-                logger.warning(
-                    "llm_usage flush failed for %s %s/%s: %s",
-                    user_id, r["provider"], r["model"], str(e)[:200],
-                )
-        logger.info("llm_usage: %d/%d rows written for %s.", ok_rows, len(rows), user_id)
-    except Exception as e:
-        logger.warning("llm_usage flush skipped for %s: %s", user_id, str(e)[:120])
+def _flush_llm_usage(client, user_id: str, run_id=None) -> None:
+    from pipeline.usage_store import flush_usage
+    flush_usage(client, user_id, "Job search", run_id)
 
 
 def _join_keys(*env_names) -> str:
@@ -1624,7 +1585,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         # Flush this user's LLM/embedding usage tally to Supabase, attributed to
         # them, and reset for the next user. Runs on success AND failure so even
         # a crashed run's spent calls are counted. Never raises into the loop.
-        _flush_llm_usage(client, user_id)
+        _flush_llm_usage(client, user_id, run_id)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

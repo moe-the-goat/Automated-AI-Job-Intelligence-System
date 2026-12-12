@@ -276,6 +276,9 @@ def main(argv: Optional[list] = None) -> int:
         except Exception as e:
             failures += 1
             logger.error("Digest: unexpected error for %s: %s", uid, e)
+        finally:
+            from pipeline.usage_store import flush_usage
+            flush_usage(client, uid, "Feedback analysis")
 
     logger.info(
         "Digest tick complete: %d processed, %d failure(s), %.1fs.",

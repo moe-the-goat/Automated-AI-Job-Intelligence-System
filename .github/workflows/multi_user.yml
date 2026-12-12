@@ -220,7 +220,7 @@ jobs:
           printf '[]\n' > data/local_jobs.json
           if [ "$SKIP_LOCAL_COLLECTION" = "true" ]; then
             echo "::warning::Local collection skipped for this recovery run."
-          elif timeout --kill-after=15s 25m python multi_user_runner.py --collect-local-only --local-jobs-file data/local_jobs.json; then
+          elif JOB_ALERTS_SHARED_COLLECTION=1 timeout --kill-after=15s 25m python multi_user_runner.py --collect-local-only --local-jobs-file data/local_jobs.json; then
             :
           else
             code=$?
