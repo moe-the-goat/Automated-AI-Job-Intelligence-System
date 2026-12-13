@@ -812,6 +812,9 @@ def _senior_requirement_skip(description, experience_level, title=""):
 def _prepare_posting(row, experience_level, description_cache, cv_text=""):
     posting = resolve_posting_description(row, description_cache)
     row = posting_context(row, posting)
+    if posting.quality == "verified" and row.get("selected_paths"):
+        from pipeline.core_shortlist import shortlist_metadata
+        row.update(shortlist_metadata(row, row["selected_paths"], posting.body))
 
     if posting.quality in {"closed", "missing"}:
         reason = "The posting has expired." if posting.quality == "closed" else "Job description unavailable."
@@ -830,6 +833,7 @@ def _prepare_posting(row, experience_level, description_cache, cv_text=""):
 
 def _attach_posting(result, row, description):
     result["description"] = description
+    result["path_fit"] = row.get("path_fit", True)
     result["description_quality"] = row["description_quality"]
     result["location"] = row.get("location", "")
     result["verified_posting_url"] = row.get("verified_posting_url", "")

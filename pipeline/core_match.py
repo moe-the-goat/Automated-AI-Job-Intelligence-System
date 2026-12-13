@@ -1,4 +1,5 @@
 """Posting evidence and per-user match policy shared by both verdict passes."""
+import hashlib
 import html
 import re
 from datetime import date
@@ -19,7 +20,8 @@ _WORLDWIDE = re.compile(
     r"\b(?!\s+(?:teams?|company|workforce|community|operations|organisation|organization)\b)", re.I
 )
 _NO_GLOBAL_REMOTE = re.compile(
-    r"\b(?:not (?:a )?(?:fully )?remote(?: worldwide| globally| role| position)|"
+    r"\b(?:not (?:hire|hiring|work) remotely from (?:anywhere|any country)|"
+    r"not (?:a )?(?:fully )?remote(?: worldwide| globally| role| position)|"
     r"(?:worldwide|global) remote (?:work|hiring) (?:is )?not (?:available|supported|offered))\b", re.I
 )
 _ROLE_WORKPLACE = re.compile(
@@ -68,6 +70,7 @@ _NAMED_SCOPES = {
     "united states", "united kingdom", "canada", "australia", "new zealand", "germany",
     "netherlands", "ireland", "france", "spain", "portugal", "italy", "poland", "ukraine",
     "romania", "sweden", "switzerland", "india", "pakistan", "brazil", "argentina",
+    "belgium", "austria", "denmark", "finland", "norway", "greece", "czechia",
     "mexico", "colombia", "singapore", "japan", "south korea", "philippines",
     "israel", "united arab emirates", "saudi arabia", "egypt", "jordan", "turkey", "türkiye",
     "eu", "europe", "north america", "latin america", "latam", "apac", "asia pacific",
@@ -81,7 +84,7 @@ _ALIASES = {
     "west bank": "palestine", "gaza": "palestine", "ps": "palestine",
 }
 _PALESTINE = re.compile(
-    r"\b(?:palestine|palestinian territories|west bank|gaza|ramallah|rawabi|nablus|hebron|"
+    r"\b(?:palestine(?!,?\s+(?:tx|texas|oh|ohio)\b)|palestinian territories|west bank|gaza|ramallah|rawabi|nablus|hebron|"
     r"bethlehem|jenin|tulkarm|qalqilya|salfit|jericho|al[- ]bireh)\b|"
     r"فلسطين|الضفة الغربية|رام الله|روابي|نابلس|الخليل|بيت لحم|جنين|طولكرم|غزة", re.I
 )
@@ -137,8 +140,23 @@ def posting_key(url):
     return urlunsplit(("https", parts.netloc.lower(), path or "/", urlencode(sorted(query)), ""))
 
 
+def listing_key(row):
+    """A shared careers URL identifies an employer, not a particular opening.
+
+    Keep a canonical role key only in internal history. Never use it as a link.
+    """
+    url = posting_key(row.get("job_url"))
+    if not url or text(row.get("source")) != "careers_page":
+        return url
+    title = _normalized(row.get("title"))
+    if not title:
+        return ""
+    digest = hashlib.sha256(title.encode("utf-8")).hexdigest()[:24]
+    return posting_key(url + ("&" if "?" in url else "?") + "ja_role=" + digest)
+
+
 def _scope_names(value):
-    value = re.sub(r"\b(?:fully\s+)?remote\b|\bonly\b", "", value.lower())
+    value = re.sub(r"\b(?:fully\s+)?remote\b|\b(?:the|only)\b", "", value.lower())
     return {_ALIASES.get(part, part) for item in re.split(r"[,;/|()]|\s+(?:or|and)\s+", value)
             if (part := item.strip(" -–—:"))}
 
@@ -163,7 +181,25 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
         return "unknown", "The employer careers page needs a check for this role's full requirements.", ""
     if _CLOSED.search(body):
         return "excluded", "The posting says applications are closed.", ""
+    # Punctuation in country abbreviations is not a sentence boundary.
+    # Preserve country lists while retaining sentence boundaries.
+    body = re.sub(r"\bU\.(S|K)\.(?:A\.)?(?=[,;)]|\s+(?:or|and|only|residents?|citizens?|work)\b)",
+                  lambda m: "USA" if m[1].lower() == "s" else "UK", body, flags=re.I)
+    body = re.sub(r"\bU\.S\.(?:A\.)?(?=\s|$|[,;)])", "USA.", body, flags=re.I)
+    body = re.sub(r"\bU\.K\.(?=\s|$|[,;)])", "UK.", body, flags=re.I)
     scopes = _scope_names(scope or location)
+    if home == "palestine" and re.search(r"\b(?:east )?palestine,?\s+(?:tx|texas|oh|ohio)\b", location, re.I):
+        location = "United States"
+        scopes = _scope_names(scope or location)
+    if home == "palestine" and re.search(
+        r"\b(?:US(?:A)?\.?|United States)[ -](?:residents?|citizens?) only\b"
+        r"|\b(?:US(?:A)?\.?|United States) (?:citizenship|work authorization) (?:is )?required\b"
+        r"|\bmust be (?:a )?(?:US(?:A)?\.?|United States) citizen\b", body, re.I,
+    ):
+        return "excluded", "This role requires US residence, citizenship or work authorization.", ""
+    for exception in re.finditer(r"\b(?:except(?: for)?|excluding)\s+([^\n.;:]{2,120})", body, re.I):
+        if home in _scope_names(exception[1]):
+            return "excluded", f"The posting explicitly excludes {home_country}.", ""
     if body and re.search(rf"\b(?:exclud(?:es|ing)|except(?: for)?)\s+(?:applicants in |candidates in )?{re.escape(home)}\b", body, re.I):
         return "excluded", f"The posting explicitly excludes {home_country}.", ""
 
@@ -178,7 +214,7 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
     # A publisher's finite remote list, or a location label consisting solely of
     # recognized countries, is stronger evidence than a search query's country.
     sponsorship = _sponsor_evidence(body) and not _NO_SPONSOR.search(body)
-    restrictions = list(_REMOTE_REQUIREMENT.finditer(body))
+    restrictions = list(_REMOTE_REQUIREMENT.finditer(re.sub(r"[.!?]\s+", "\n", body)))
     restrictions.extend(re.finditer(r"\b(?:work|hire|hiring) remotely from ([^\n.;:]{2,75})", body, re.I))
     body_includes_home = False
     for restriction in restrictions:
@@ -189,12 +225,18 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
             body_includes_home = True
     if remote and scopes and scopes <= (_NAMED_SCOPES | {home}) and home not in scopes:
         return "excluded", f"Remote hiring is limited to {scope or location}.", ""
-    authorization = _AUTHORIZATION.search(body)
-    authorized_scopes = _scope_names(authorization[1]) if authorization else set()
-    if authorized_scopes and authorized_scopes <= (_NAMED_SCOPES | {home}) and home not in authorized_scopes:
-        if not sponsorship:
-            return "excluded", f"The posting requires local residence or work authorization in {authorization[1]}.", ""
-        return "unknown", "Check how the local work-authorization requirement interacts with sponsorship.", ""
+    authorization = False
+    for requirement in _AUTHORIZATION.finditer(body):
+        place = re.split(r"\s+(?:at the time of|prior to|before applying|when applying)\b", requirement[1], flags=re.I)[0]
+        required = _scope_names(place)
+        if required and required <= (_NAMED_SCOPES | {home}) and home not in required:
+            if not sponsorship:
+                return "excluded", f"The posting requires local residence or work authorization in {place}.", ""
+            return "unknown", "Check how the local work-authorization requirement interacts with sponsorship.", ""
+        if home in required and remote and not re.search(r"eligible|authori[sz]ed", requirement[0], re.I):
+            body_includes_home = True
+        else:
+            authorization = True
     if workplace := _ROLE_WORKPLACE.search(body):
         place = workplace[1].strip()
         if local_pattern.search(place) and not (_scope_names(place) & (_NAMED_SCOPES - {home})):
@@ -218,11 +260,13 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
         if location and not _REMOTE.fullmatch(location) and location.lower() not in {"remote/unspecified", "local/remote"}:
             return "excluded", f"The posting describes office or hybrid work in {location}.", ""
         return "unknown", "Office attendance is mentioned. The workplace needs confirmation.", ""
+    if body_includes_home and not authorization and not _NO_GLOBAL_REMOTE.search(body):
+        return "eligible", f"Remote hiring area includes {home_country}.", "remote"
     if authorization or _CONDITIONAL_SCOPE.search(body):
         return "unknown", "The posting mentions a hiring restriction. Check the eligible locations.", ""
-    if (remote and home in scopes) or body_includes_home:
+    if (remote and home in scopes):
         return "eligible", f"Remote hiring area includes {home_country}.", "remote"
-    global_scope = bool(re.fullmatch(r"(?:worldwide|global|anywhere|anywhere in the world)", scope, re.I))
+    global_scope = bool(re.fullmatch(r"(?:worldwide|global|anywhere|anywhere in the world)", scope or location, re.I))
     if scope and scopes and not global_scope:
         return "unknown", f"The advertised hiring area is {scope}. Confirm eligibility from {home_country}.", ""
     if _NO_GLOBAL_REMOTE.search(body):
@@ -298,9 +342,11 @@ def experience_gap(description, experience_level):
     if required and not re.search(r"\b(?:preferred|a plus|optional)\b", required[0], re.I):
         return "The posting asks for graduate-level enrollment or a graduate degree."
     for match in _MIN_YEARS.finditer(body):
-        sentence = body[max(0, match.start() - 40):match.end() + 45]
+        before = re.split(r"[.!?;\n]", body[max(0, match.start() - 60):match.start()])[-1]
+        after = re.split(r"[.!?;\n]", body[match.end():match.end() + 60])[0]
+        sentence = before + match[0] + after
         if int(match["minimum"]) >= 2 and not re.search(
-            r"\b(?:preferred|desirable|a plus|equivalent|bonus|nice to have)\b", sentence, re.I
+            r"\b(?:preferred|optional|desirable|a plus|equivalent|bonus|nice[- ]to[- ]have)\b", sentence, re.I
         ):
             return f"The posting asks for {match[0]}."
     return ""
@@ -324,14 +370,16 @@ _GENERIC_TERMS = set(
     "good great had has have help including into looking minimum more must needed our over position "
     "preferred projects relevant required requires role should skills software strong such team than "
     "that the their these this those through under using was were which will with within work working "
-    "would years your".split()
+    "would years your systems system modern web existing maintain reliable least more knowledge understanding "
+    "tools products services teams expertise business solutions developing design designing technologies technical "
+    "of in an on at to as is it or we be by if my up so do no us you can all any are out".split()
 )
 
 
 def _evidence_terms(value):
     normalized = _normalized(value).replace("postgresql", "postgres")
     terms = {term.strip(".-") for term in re.findall(r"[\w+#.-]{2,}", normalized)}
-    return {term for term in terms if len(term) >= 2 and term not in _GENERIC_TERMS}
+    return {term for term in terms if len(term) >= 2 and not term.isnumeric() and term not in _GENERIC_TERMS}
 
 
 def assess_match(row, result, cv_text, description, experience_level, *, posting_excerpt=None, cv_excerpt=None):

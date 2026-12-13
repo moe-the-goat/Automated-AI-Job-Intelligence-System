@@ -159,7 +159,7 @@ def is_specific_job_url_like(url):
     except ValueError:
         path = url
     # Reject when the path ENDS at the job segment (landing page, no detail slug).
-    if _CAREERS_LANDING_RE.search(path):
+    if _CAREERS_LANDING_RE.search(path) or re.search(r"/jobs/location/[-+]?\d+\.\d+,", path, re.I):
         return False
     return True
 

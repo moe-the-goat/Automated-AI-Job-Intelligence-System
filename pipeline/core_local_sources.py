@@ -114,6 +114,19 @@ def linkedin_handle_matches(url, company_name):
     return any(len(tok) >= 3 and tok in handle for tok in name_tokens)
 
 
+def employer_search_hit(company, domain, url, title, body):
+    """Do not assign every listing on a shared board to the searched company."""
+    host = extract_domain(url).lower()
+    domain = domain.lower().removeprefix("www.")
+    if not domain or not (host == domain or host.endswith("." + domain)):
+        return False
+    if domain not in {"jobs.ps", "linkedin.com", "indeed.com", "bayt.com"}:
+        return True
+    words = re.findall(r"\w+", text(company).casefold())
+    snippet = " ".join(re.findall(r"\w+", f"{title} {body}".casefold()))
+    return bool(words and f" {' '.join(words)} " in f" {snippet} ")
+
+
 def ddg_search_for_jobs(company_name, domain, linkedin_handle=None):
     """Search for recent job posts on LinkedIn and the company website.
 
@@ -173,13 +186,16 @@ def ddg_search_for_jobs(company_name, domain, linkedin_handle=None):
     # 2. Company Website (require a SPECIFIC job-detail URL, not a landing page).
     if domain:
         try:
-            q2 = f"site:{domain} (hiring OR careers OR jobs OR vacancy)"
+            qualifier = f'"{company_name}" ' if domain in {"jobs.ps", "linkedin.com", "indeed.com", "bayt.com"} else ""
+            q2 = f"site:{domain} {qualifier}(hiring OR careers OR jobs OR vacancy)"
             logger.info("Searching Website (%s) for: %s...", domain, company_name)
             res2 = web_search(q2, max_results=3, timelimit="w")
             for r in res2:
                 title = r.get("title", "")
                 body = r.get("body", "")
                 link = r.get("href", "")
+                if not employer_search_hit(company_name, domain, link, title, body):
+                    continue
                 if not is_specific_job_url_like(link):
                     logger.info("Skipping non-specific URL for %s: %s", company_name, link[:80])
                     continue

@@ -160,12 +160,13 @@ class SupabaseJobTracker:
         """Flush newly-seen URLs to the seen_jobs table in a single UPSERT."""
         if not self._pending:
             return
-        rows = [{"user_id": self.user_id, "job_url": url} for url in self._pending]
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc).isoformat()
+        rows = [{"user_id": self.user_id, "job_url": url, "evaluated_at": now} for url in self._pending]
         try:
-            # on_conflict="user_id,job_url" matches the composite PK so re-marks
-            # are a no-op (preserves the original evaluated_at).
+            # A new delivery after the lookback must start a new suppression window.
             self._client.table("seen_jobs").upsert(
-                rows, on_conflict="user_id,job_url", ignore_duplicates=True
+                rows, on_conflict="user_id,job_url"
             ).execute()
             logger.info(
                 "SupabaseJobTracker.save: persisted %d new URL(s) for user %s.",
