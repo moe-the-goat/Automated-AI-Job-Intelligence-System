@@ -77,9 +77,9 @@ from pipeline.core_embedding import (
 )
 from pipeline.core_notify import MATCH_DISPLAY_THRESHOLD, format_match_digest
 from pipeline.core_llm import verdict_provider_run
-from pipeline.core_match import is_internship, mandatory_mismatch, posting_key, text as posting_text
+from pipeline.core_match import is_internship, listing_key, mandatory_mismatch, posting_key, text as posting_text
 from pipeline.core_posting import clean_description, source_description
-from pipeline.core_shortlist import enrich_shortlist_candidates, shortlist_metadata, split_shortlist
+from pipeline.core_shortlist import enrich_shortlist_candidates, evaluable_candidates, shortlist_metadata, split_shortlist
 # Transport: Gmail SMTP (sends to any recipient, no domain needed). Replaced
 # Resend, which required a verified custom domain to reach arbitrary addresses.
 from pipeline.core_email_smtp import send_email as send_email_transport
@@ -358,7 +358,7 @@ def _run_ai_loop(df, cv_text, *,
     blacklisteds = []
     leads, descriptions, eligibility_notes, match_notes, gap_notes, evidence = [], [], [], [], [], []
     description_qualities, locations, posting_urls = [], [], []
-    failed_calls, verdicts_received, review_priorities = [], [], []
+    failed_calls, verdicts_received, review_priorities, path_fits = [], [], [], []
     prescreen_skipped = 0
 
     for _, row in df.iterrows():
@@ -382,6 +382,7 @@ def _run_ai_loop(df, cv_text, *,
                     description_cache=description_cache,
                 )
 
+        path_fits.append(result.get("path_fit", row.get("path_fit", True)))
         verdicts.append(result["verdict"])
         valid_mask.append(result["is_valid"])
         match_pcts.append(result["match_percentage"])
@@ -423,6 +424,7 @@ def _run_ai_loop(df, cv_text, *,
     out['is_valid'] = valid_mask
     out["review_lead"] = leads
     out["review_priority"] = review_priorities
+    out["path_fit"] = path_fits
     out["description"] = descriptions
     out["description_quality"] = description_qualities
     out["location"] = locations
@@ -523,7 +525,7 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
     if "" in requested_types:
         requested_types.clear()
     for row in combined.to_dict("records"):
-        url = posting_key(row.get("job_url"))
+        url = listing_key(row)
         if not url:
             continue
         row["posting_key"] = url
@@ -1363,7 +1365,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             if not g.empty:
                 filtered_parts.append(g)
         if not local_jobs.empty:
-            l = apply_pipeline_filters(local_jobs, tracker=tracker, local=True, preserve_postings=True)
+            l = apply_pipeline_filters(local_jobs, tracker=tracker, local=True, experience_level=experience_level, preserve_postings=True)
             # Local is the differentiator — log scraped→survived so a big gap here
             # (jobs lost AFTER scraping) is visible vs a collection shortfall.
             logger.info("User %s: local jobs %d scraped → %d survived filtering.",
@@ -1383,6 +1385,9 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         description_cache = {}
         if not combined.empty:
             combined = enrich_shortlist_candidates(combined, paths, user["cv_text"], description_cache)
+            before = len(combined)
+            combined = evaluable_candidates(combined)
+            logger.info("Skipped %d cached missing descriptions before ranking.", before - len(combined))
         stats["filtered"] = int(len(combined))
         if combined.empty:
             _finalize_run(client, run_id, status="success", **stats)
@@ -1476,6 +1481,13 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         else:
             scored = ai_set
         stats["ai_evaluated"] = int(scored["verdict_received"].sum())
+        logger.info(
+            "Shortlist: %d candidates, %d verdicts, %d provider failures, %d skipped, "
+            "%d matches, %d review leads before deduplication.",
+            len(scored), stats["ai_evaluated"], int(scored["evaluation_failed"].sum()),
+            int((~scored["verdict_received"] & ~scored["evaluation_failed"]).sum()),
+            int(scored["is_valid"].sum()), int(scored["review_lead"].sum()),
+        )
         if not stats["ai_evaluated"] and scored["evaluation_failed"].any():
             raise RuntimeError("No AI provider returned a verdict for the shortlisted jobs.")
         scored["display_key"] = scored["verified_posting_url"].map(posting_key).replace("", pd.NA).fillna(scored["posting_key"])
@@ -1549,18 +1561,16 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             email_status = "skipped"
             logger.info("User %s: --dry-run, email not sent.", user_id)
 
-        kept_urls = set()
+        kept_keys = set(valid_top.loc[~valid_top["posting_key"].isin(email_top["posting_key"]), "display_key"])
         if email_status == "sent":
-            kept_urls.update(email_top["job_url"])
-            kept_urls.update(email_lower["job_url"])
-        kept_urls.update(valid_top.loc[~valid_top["posting_key"].isin(email_top["posting_key"]), "job_url"])
-        kept_keys = scored.loc[scored["job_url"].isin(kept_urls), "display_key"]
+            kept_keys.update(email_top["display_key"])
+            kept_keys.update(email_lower["display_key"])
         related = scored[scored["display_key"].isin(kept_keys)]
-        kept_urls.update(related["job_url"])
+        kept_urls = set(related["posting_key"])
         kept_urls.update(filter(None, related["verified_posting_url"]))
         for url in kept_urls:
             tracker.mark_seen(url)
-        survivors = {u: v for u, v in trusted_embeddings.items() if u in kept_urls and v is not None}
+        survivors = {u: v for u, v in trusted_embeddings.items() if posting_key(u) in kept_urls and v is not None}
         if survivors:
             save_job_embedding_history(user_id, survivors, client=client)
 

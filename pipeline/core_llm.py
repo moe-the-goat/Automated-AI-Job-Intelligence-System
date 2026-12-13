@@ -196,12 +196,15 @@ def _is_request_too_large(exc):
     (with a far larger TPM) take it. Distinct from a plain 429, which does clear
     with time and stays retryable."""
     msg = str(exc).lower()
-    return (
-        "413" in msg
-        or "request too large" in msg
-        or "tokens per minute" in msg
-        or "reduce your message" in msg
-    )
+    # A minute throttle also mentions TPM. An unrelated token count or
+    # organization identifier may contain the digits 413.
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    if status is None:
+        code = re.search(r"(?:^|error code: |http )(413|429)\b", msg)
+        status = code.group(1) if code else None
+    if status is not None:
+        return str(status) == "413"
+    return "request too large" in msg or "reduce your message" in msg
 
 
 # Output budget: 2048 tokens. The actual JSON verdict is ~500 tokens (200-token

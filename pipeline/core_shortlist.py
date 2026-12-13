@@ -38,6 +38,7 @@ def shortlist_metadata(row, paths, body):
     return {
         "hiring_route": route,
         "has_location_evidence": bool(route),
+        "selected_paths": tuple(paths),
         "path_matches": matches,
         "path_fit": not paths or bool(matches),
     }
@@ -98,7 +99,10 @@ def enrich_shortlist_candidates(frame, paths, cv_text, cache, *, limit=PREFETCH_
 
     for index in chosen:
         posting = resolve_posting_description(rows[index], cache, find_employer=True)
-        if posting.quality == "closed":
+        if posting.quality == "missing":
+            # The shared cache would return this same miss during evaluation.
+            rows[index]["_missing_body"] = True
+        elif posting.quality == "closed":
             rows[index] = None
         elif posting.quality == "verified":
             row = posting_context(rows[index], posting)
@@ -114,10 +118,17 @@ def enrich_shortlist_candidates(frame, paths, cv_text, cache, *, limit=PREFETCH_
     return pd.DataFrame(rows) if rows else frame.iloc[0:0]
 
 
+def evaluable_candidates(frame):
+    """Keep unprobed roles and partial leads, skipping only known misses."""
+    if "_missing_body" not in frame:
+        return frame
+    return frame.loc[~frame["_missing_body"].eq(True)].reset_index(drop=True)
+
+
 def split_shortlist(frame, top_n, wildcard_count, paths):
     """Fill the primary budget with covered routes/paths, then normal ranked choices."""
     frame = frame.sort_values(
-        ["has_location_evidence", "path_fit"], ascending=False, kind="stable",
+        ["path_fit", "has_location_evidence"], ascending=False, kind="stable",
     ).reset_index(drop=True)
     if len(frame) <= top_n:
         return frame, frame.iloc[0:0]

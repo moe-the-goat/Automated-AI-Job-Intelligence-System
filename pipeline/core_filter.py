@@ -1,5 +1,6 @@
 import pandas as pd
 from pipeline.region_weighting import matches_career_path
+from pipeline.core_match import listing_key
 import re
 import json
 import os
@@ -247,7 +248,13 @@ def apply_pipeline_filters(combined_jobs, tracker=None, local=False, experience_
     # 0. Drop URLs we've already evaluated on prior runs (cheapest filter -> runs first)
     if tracker is not None and "job_url" in combined_jobs.columns:
         before = len(combined_jobs)
-        combined_jobs = combined_jobs[~combined_jobs['job_url'].astype(str).apply(tracker.is_seen)]
+        keys = combined_jobs["job_url"].astype(str)
+        if "source" in combined_jobs:
+            shared = combined_jobs["source"].eq("careers_page")
+            if shared.any():
+                keys = keys.copy()
+                keys.loc[shared] = combined_jobs.loc[shared].apply(listing_key, axis=1)
+        combined_jobs = combined_jobs[~keys.apply(tracker.is_seen)]
         logger.info("Seen-jobs filter: dropped %d previously-evaluated jobs.", before - len(combined_jobs))
 
     # 0b. Tag rows against the reputation list (flag, don't drop).

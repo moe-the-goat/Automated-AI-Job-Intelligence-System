@@ -55,7 +55,7 @@ def test_groq_output_budget_fits_under_free_tier_tpm():
 
 def test_is_request_too_large_recognizes_413_but_not_plain_429():
     assert _is_request_too_large(Exception("Error code: 413 - request too large"))
-    assert _is_request_too_large(Exception("rate_limit_exceeded on tokens per minute (TPM): Limit 8000"))
+    assert not _is_request_too_large(Exception("rate_limit_exceeded on tokens per minute (TPM): Limit 8000"))
     # A plain 429 rate limit is transient, NOT a structural too-large — it should
     # stay retryable and not trigger the skip-Groq path.
     assert not _is_request_too_large(Exception("429 Too Many Requests"))
@@ -308,3 +308,10 @@ def test_gemini_hard_quota_keeps_a_healthy_account_available_for_the_run():
                 assert core_llm.call_gemini_verdict("p", "dailyQuota,healthy") == "verdict"
 
     assert calls == ["dailyQuota", "healthy", "healthy", "healthy"]
+
+def test_groq_tpm_throttle_can_retry_after_other_account_is_blocked():
+    transient = Exception("Error code: 429 - Rate limit reached on tokens per minute (TPM): Limit 12000, Used 10413, Requested 2000")
+    with patch.object(core_llm, "_call_cerebras", side_effect=Exception("402 Payment Required")), \
+         patch.object(core_llm, "_call_groq", side_effect=[transient, "ok"]), \
+         patch.object(core_llm, "_INTER_ATTEMPT_BACKOFF_SECONDS", 0):
+        assert call_llm_with_fallback("p", cerebras_key="c", groq_key="g", max_attempts=4) == "ok"
