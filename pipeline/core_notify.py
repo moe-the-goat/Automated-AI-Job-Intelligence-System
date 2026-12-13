@@ -6,6 +6,7 @@ import pandas as pd
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 from pipeline.logging_setup import get_logger
 
@@ -530,7 +531,7 @@ def build_email_subject(match_count, today=None):
     pattern, and it also tells the reader nothing about whether it's worth
     opening.
     """
-    stamp = (today or datetime.now().date()).strftime("%b %d")
+    stamp = (today or datetime.now(ZoneInfo("Asia/Jerusalem")).date()).strftime("%b %d")
     if match_count <= 0:
         return f"No strong matches today ({stamp})"
     if match_count == 1:
@@ -673,7 +674,7 @@ def format_match_digest(matches, leads, feedback_url=None, today=None, *, saved_
         ("Worth checking", leads),
     )
     count = len(matches)
-    stamp = (today or datetime.now().date()).strftime("%b %d")
+    stamp = (today or datetime.now(ZoneInfo("Asia/Jerusalem")).date()).strftime("%b %d")
     subject = (
         f"{count} job match{'es' if count != 1 else ''} · {stamp}" if count
         else f"{len(leads)} job lead{'s' if len(leads) != 1 else ''} to check · {stamp}"

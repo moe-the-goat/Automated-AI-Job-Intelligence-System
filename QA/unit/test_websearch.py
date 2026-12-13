@@ -159,3 +159,26 @@ def test_google_non_json_returns_ddg():
         assert ws.web_search("q") == [{"title": "fallback", "body": "", "href": "z"}]
     finally:
         restore()
+
+
+def test_repeated_ddg_outages_pause_queries_then_probe_again():
+    import sys
+    from unittest.mock import Mock, patch
+    from types import SimpleNamespace
+
+    engine = Mock()
+    engine.text.side_effect = [TimeoutError("network timeout")] * 5 + [[{"title": "back"}], []]
+    with patch.object(ws, "_ddg_failures", 0), patch.object(ws, "_ddg_resume_at", 0), \
+         patch.dict(sys.modules, {"ddgs": SimpleNamespace(DDGS=lambda: engine)}), \
+         patch.object(ws, "google_search_configured", return_value=False), \
+         patch("time.monotonic", return_value=100) as clock:
+        for n in range(30):
+            assert ws.web_search(str(n)) == []
+        assert engine.text.call_count == 5
+        with patch.object(ws, "google_search_configured", return_value=True), \
+             patch.object(ws, "_google_search", return_value=[{"title": "still available"}]):
+            assert ws.web_search("alternate")[0]["title"] == "still available"
+        clock.return_value += 61
+        assert ws.web_search("probe")[0]["title"] == "back"
+        assert ws.web_search("normal") == []
+        assert engine.text.call_count == 7

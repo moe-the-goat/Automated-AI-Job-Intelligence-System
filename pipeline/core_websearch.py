@@ -31,6 +31,7 @@ Env:
 """
 
 import os
+import time
 from typing import List, Dict
 
 import requests
@@ -99,18 +100,39 @@ def _google_search(query: str, max_results: int) -> List[Dict]:
     return out
 
 
+# Local collection is serial and runs in its own process. A failing provider
+# should not consume the entire collection deadline. Never sleep here.
+_DDG_FAILURE_LIMIT = 5
+_DDG_PAUSE_SECONDS = 60
+_ddg_failures = 0
+_ddg_resume_at = 0.0
+
+
 def _ddg_search(query: str, max_results: int, timelimit: str = "w") -> List[Dict]:
     """Fallback: DuckDuckGo via `ddgs`. Normalized to the same shape. [] on failure."""
+    global _ddg_failures, _ddg_resume_at
+    if time.monotonic() < _ddg_resume_at:
+        return []
     try:
         from ddgs import DDGS  # lazy — only imported on the fallback path
         results = DDGS().text(query, max_results=max_results, timelimit=timelimit)
-        return [
+        rows = [
             {"title": r.get("title", ""), "body": r.get("body", ""), "href": r.get("href", "")}
             for r in results
         ]
     except Exception as e:
+        if str(e).strip().lower().startswith("no results"):
+            _ddg_failures = 0
+            return []
+        _ddg_failures += 1
+        if _ddg_failures >= _DDG_FAILURE_LIMIT:
+            _ddg_resume_at = time.monotonic() + _DDG_PAUSE_SECONDS
+            logger.warning("Pausing DDG for %ds after %d failures. Other sources continue.",
+                           _DDG_PAUSE_SECONDS, _ddg_failures)
         logger.warning("DDG search failed: %s", e)
         return []
+    _ddg_failures = 0
+    return rows
 
 
 def web_search(query: str, max_results: int = 3, timelimit: str = "w") -> List[Dict]:
