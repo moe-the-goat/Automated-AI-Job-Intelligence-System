@@ -53,6 +53,10 @@ on:
         options:
           - "true"
           - "false"
+      preview_sample:
+        description: "Dry run only. Sample up to 12 roles per user before embedding, without generative source extraction."
+        type: boolean
+        default: false
       preview_public_key:
         description: "Optional public key for a private, single-user dry-run report. Never enter a private key."
         required: false
@@ -296,6 +300,7 @@ jobs:
           path: data
       - name: Run shard
         env:
+          JOB_PREVIEW_SAMPLE: ${{ inputs.preview_sample }}
           PREVIEW_PUBLIC_KEY: ${{ github.event.inputs.user_id && github.event.inputs.preview_public_key || '' }}
           DRY_RUN: ${{ needs.gate.outputs.dry_run }}
           SKIP_LOCAL_COLLECTION: ${{ inputs.skip_local_collection }}

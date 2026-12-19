@@ -196,6 +196,42 @@ def _sponsor_evidence(body):
     return ""
 
 
+_REGION = r"(EMEA|MENA|Middle East)"
+_REGION_NAME = re.compile(rf"(?:the )?{_REGION}(?: region)?(?: only)?", re.I)
+_REMOTE_REGION = re.compile(
+    rf"(?:home[- ]based|(?:fully )?remote)\b\s*(?:[-–—,:(]|in\b|within\b|from\b)?\s*"
+    rf"(?:the )?{_REGION}(?: region)?(?: only)?\)?", re.I
+)
+_REGIONAL_ROLE = re.compile(
+    r"(?:^|[.;:\n])\s*(?:(?:this|the) (?:role|position|job) is )?"
+    + _REMOTE_REGION.pattern + r"(?=\s*(?:$|[.;\n]))", re.I
+)
+_REGION_RESIDENCE = re.compile(
+    rf"\bmust (?:be based|be located|reside|live) in (?:the )?{_REGION}(?: region)?(?: only)?(?=\s*(?:$|[.;\n]))",
+    re.I,
+)
+
+
+def _regional_workplace(location, scope, title, body, remote):
+    """Only explicit role-level hiring geography, never sales territories or time zones."""
+    if scope and not _REGION_NAME.fullmatch(scope) and not _REMOTE_REGION.fullmatch(scope):
+        if scope.lower() not in {"worldwide", "global", "remote"}:
+            return ""
+    # Several employer boards list alternative home bases separated by ';'.
+    for label in (scope, *location.split(";")):
+        match = _REMOTE_REGION.fullmatch(label.strip())
+        if not match and remote:
+            match = _REGION_NAME.fullmatch(label.strip())
+        if match:
+            return match[1]
+    if location and not _REMOTE.fullmatch(location):
+        return ""
+    match = _REGIONAL_ROLE.search(body) or re.search(
+        r"(?:\(|\s+[-–—|]\s+)" + _REMOTE_REGION.pattern + r"$", title, re.I,
+    )
+    return match[1] if match else ""
+
+
 def classify_posting_location(row, description=None, home_country="Palestine"):
     """Return the eligibility state, evidence note, and evidenced hiring route."""
     home = _ALIASES.get(home_country.lower(), home_country.lower())
@@ -264,8 +300,17 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
         return "excluded", f"The posted remote workplace is limited to {location}.", ""
     if remote and scopes and scopes <= (_NAMED_SCOPES | {home}) and home not in scopes:
         return "excluded", f"Remote hiring is limited to {scope or location}.", ""
+    region = ""
+    if home == "palestine" and not office and not _NO_GLOBAL_REMOTE.search(body):
+        region = _regional_workplace(
+            "" if row.get("location_is_inferred") is True else location, scope, title, body, remote,
+        )
+        if remote and (residence := _REGION_RESIDENCE.search(body)):
+            region = residence[1]
     authorization = False
     for requirement in _AUTHORIZATION.finditer(body):
+        if region and _REGION_RESIDENCE.fullmatch(requirement[0].strip()):
+            continue
         place = re.split(r"\s+(?:at the time of|prior to|before applying|when applying)\b", requirement[1], flags=re.I)[0]
         required = _scope_names(place)
         if required and required <= (_NAMED_SCOPES | {home}) and home not in required:
@@ -305,10 +350,15 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
         return "unknown", "Office attendance is mentioned. The workplace needs confirmation.", ""
     if body_includes_home and not authorization and not _NO_GLOBAL_REMOTE.search(body):
         return "eligible", f"Remote hiring area includes {home_country}.", "remote"
-    if authorization or _CONDITIONAL_SCOPE.search(body):
+    if authorization or _CONDITIONAL_SCOPE.search(_REGION_RESIDENCE.sub("", body) if region else body):
         return "unknown", "The posting mentions a hiring restriction. Check the eligible locations.", ""
     if (remote and home in scopes):
         return "eligible", f"Remote hiring area includes {home_country}.", "remote"
+    if region:
+        source = "employer listing" if text(row.get("source")).startswith("ats_") else "posting"
+        name = "Middle East" if region.lower() == "middle east" else region.upper()
+        return ("unknown", f"The {source} lists {name} for remote work. "
+                f"Check whether the employer hires in {home_country}.", "regional")
     global_scope = bool(re.fullmatch(r"(?:worldwide|global|anywhere|anywhere in the world)", scope or location, re.I))
     if scope and scopes and not global_scope:
         return "unknown", f"The advertised hiring area is {scope}. Confirm eligibility from {home_country}.", ""
@@ -318,6 +368,12 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
         remote and global_scope
     ):
         return "eligible", "The posting advertises worldwide remote work.", "remote"
+    if (home == "palestine" and not office and not scope and row.get("source") == "himalayas"
+            and text(row.get("palestine_board_reference"))
+            and location.lower() in {"", "remote", "worldwide"}
+            and re.search(r"\bremote (?:roles|positions|jobs) open in (?:every|all) time zones?\b", body, re.I)):
+        return ("unknown", "This posting offers remote roles across all time zones. Another listing "
+                "from the same employer includes Palestine. Verify this vacancy's hiring area.", "regional")
     if sponsorship:
         return "international", "The posting welcomes international applicants or offers visa sponsorship. Check the relocation terms.", "international"
     return "unknown", "The posting does not establish where this applicant can work.", ""
@@ -381,6 +437,15 @@ def experience_gap(description, experience_level):
     if experience_level != "entry":
         return ""
     body = text(description)
+    for clause in re.split(r"[.!?;\n]", body):
+        post_degree = re.search(
+            r"\b(?:at least |minimum (?:of )?)?(?:[1-9]\d*|one)\+? years? (?:of )?"
+            r"(?:post[- ]?graduat(?:e|ion)|after graduation) (?:work(?:ing)? |professional )?experience\b",
+            clause, re.I,
+        )
+        if post_degree and not re.search(
+                r"\b(?:preferred|optional|a plus|bonus|not required|up to|no more than)\b", clause, re.I):
+            return f"Check experience after graduation: {post_degree[0]}."
     for match in _GRAD_REQUIRED.finditer(body):
         before = re.split(r"[.!?;\n]", body[max(0, match.start() - 80):match.start()])[-1]
         after = re.split(r"[.!?;\n]", body[match.end():match.end() + 80])[0]
@@ -412,29 +477,6 @@ def grounded_excerpt(quote, source):
     ):
         return quote
     return ""
-
-
-_GENERIC_TERMS = set(
-    "about ability able all also and any applicant applications are been both build building can "
-    "candidate comfortable company data degree develop development engineer engineering experience for from "
-    "good great had has have help including into looking minimum more must needed our over position "
-    "preferred projects relevant required requires role should skills software strong such team than "
-    "that the their these this those through under using was were which will with within work working "
-    "would years your systems system modern web existing maintain reliable least more knowledge understanding "
-    "tools products services teams expertise business solutions developing design designing technologies technical "
-    "api apis built developed programming "
-    "of in an on at to as is it or we be by if my up so do no us you can all any are out".split()
-)
-
-
-def _evidence_terms(value):
-    # Canonicalize only after both literal excerpts have been independently verified.
-    normalized = re.sub(r"\bpostgresql\b", "postgres", _normalized(value))
-    normalized = re.sub(r"\b(react|vue)\.?js\b", r"\1", normalized)
-    normalized = re.sub(r"\bnode\.js\b", "nodejs", normalized)
-    normalized = re.sub(r"-based\b", "", normalized)
-    terms = {term.strip(".-") for term in re.findall(r"[\w+#.-]{2,}", normalized)}
-    return {term for term in terms if len(term) >= 2 and not term.isnumeric() and term not in _GENERIC_TERMS}
 
 
 def _team_scope_only(quote, description):
@@ -480,19 +522,25 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
         "The posting requires security clearance or national security vetting. Confirm that you can meet it."
         if clearance else gap or (f'Check this requirement: "{gap_quote}"' if gap_quote else "")
     )
-    result["match_note"] = (
-        f'CV: “{cv_quote}” · Role: “{role_quote}”' if role_quote and cv_quote else ""
-    )
-    evidence = bool(_evidence_terms(role_quote) & _evidence_terms(cv_quote))
-    if not evidence:
-        result["match_note"] = ""
+    from pipeline.cv_evidence import positive, recover, skills
+    evidence = bool(positive(cv_quote, cv_text) and positive(role_quote, body)
+                    and skills(cv_quote) & skills(role_quote))
+    result["evidence_source"] = "model excerpts" if evidence else "unverified"
+    if complete and not evidence:
+        found_cv, found_role = recover(cv_text, body, text(result.get("cv_evidence")),
+                                       text(result.get("role_evidence")))
+        if found_cv and found_role:
+            cv_quote, role_quote = found_cv, found_role
+            evidence = True
+            result["evidence_source"] = "verified source text"
+    result["match_note"] = f'CV: “{cv_quote}” · Role: “{role_quote}”' if evidence else ""
     result["has_cv_evidence"] = evidence
     safe = not (result["suspicious"] or result["scam"] or row.get("pre_flagged_low_quality") is True)
     has_link = bool(posting_key(row.get("job_url")))
     plausible = result["is_valid"] and score >= 55 and result["tech_fit"] >= 55 and not blocker
     # Requirements and evidence drive lead order before the raw CV percentage.
     result["review_priority"] = 0 if clearance else (
-        1 + 2 * bool(route) + int(evidence) - int(bool(result["gap_note"]))
+        1 + (1 if route == "regional" else 2 * bool(route)) + int(evidence) - int(bool(result["gap_note"]))
     )
     # The decision and the explanation share the same gates. Record every
     # failing gate before path/type fallback text overwrites an empty gap.
@@ -514,7 +562,7 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
         gates.extend([
             (role_quote, "Missing or unverifiable posting excerpt"),
             (cv_quote, "Missing or unverifiable CV excerpt"),
-            (not (role_quote and cv_quote), "Verified excerpts lack specific common skills"),
+            (not (role_quote and cv_quote), "Verified excerpts lack specific common skills or include a negation"),
         ])
     result["blockers"] = tuple(reason for passed, reason in gates if not passed)
     result["is_valid"] = not result["blockers"]

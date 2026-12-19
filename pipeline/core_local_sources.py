@@ -400,17 +400,22 @@ _LOCAL_AREA = re.compile(
 )
 
 
-def _regional_linkedin_jobs(search, lookback_days):
+def _regional_linkedin_jobs(search, lookback_days, *, nvidia_fallback=False):
     """Discover employers outside the spreadsheets. LinkedIn sometimes resolves
     'State of Palestine' to Iowa, so always verify the result's actual area."""
     jobs = {}
-    for location, term in (("Ramallah", "software"), ("Ramallah", "data"), ("Gaza Strip", "software")):
+    queries = [("Ramallah", "software"), ("Ramallah", "data"), ("Gaza Strip", "software")]
+    if nvidia_fallback:
+        queries.append(("Ramallah", "NVIDIA"))
+    for location, term in queries:
         try:
             results = search(
                 site_name=["linkedin"], search_term=term, location=location,
-                distance=100, results_wanted=10, hours_old=lookback_days * 24,
+                distance=100, results_wanted=10, hours_old=(30 if term == "NVIDIA" else lookback_days) * 24,
             )
             for row in results.to_dict("records"):
+                if term == "NVIDIA" and text(row.get("company")).casefold() != "nvidia":
+                    continue
                 url = text(row.get("job_url"))
                 if url and _LOCAL_AREA.search(text(row.get("location"))):
                     jobs.setdefault(url, {**row, "source": "linkedin_regional"})
@@ -463,7 +468,19 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
     except Exception as e:
         logger.warning("jobs.ps sweep failed: %s", e)
 
+    # Independent technology boards can still work when Jobs.ps denies access.
+    try:
+        from pipeline.core_palestine_boards import fetch_palestine_board_jobs
+        board_jobs = fetch_palestine_board_jobs(lookback_days)
+        if board_jobs:
+            stats["other_boards"] = len(board_jobs)
+            raw_jobs.extend(board_jobs)
+            save_progress()
+    except Exception as exc:
+        logger.warning("Palestinian board sweep unavailable: %s", type(exc).__name__)
+
     # Independent employer coverage remains available during board outages.
+    direct = []
     try:
         direct = _nvidia_palestine_jobs()
         logger.info("NVIDIA contributed %d verified Palestinian posting(s).", len(direct))
@@ -477,7 +494,7 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
     regional_urls = set()
     try:
         from jobspy import scrape_jobs
-        regional = _regional_linkedin_jobs(scrape_jobs, lookback_days)
+        regional = _regional_linkedin_jobs(scrape_jobs, lookback_days, nvidia_fallback=not direct)
         regional_urls = {job["job_url"] for job in regional}
         logger.info("Regional LinkedIn contributed %d distinct listing(s).", len(regional))
         if regional:

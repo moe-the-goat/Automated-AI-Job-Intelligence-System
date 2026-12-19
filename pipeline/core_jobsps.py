@@ -101,7 +101,7 @@ def _location_str(job_location) -> str:
 
 
 def parse_jobposting_ld(detail_html: str, url: str, lookback_days: int,
-                        now: Optional[datetime] = None) -> Optional[Dict]:
+                        now: Optional[datetime] = None, *, expected_id=None, source="jobs_ps") -> Optional[Dict]:
     """Parse one detail page's JSON-LD JobPosting into a job dict, or None.
 
     Returns None when there's no JobPosting block, it's malformed, or the post
@@ -115,6 +115,10 @@ def parse_jobposting_ld(detail_html: str, url: str, lookback_days: int,
     if len(matches) != 1:
         return None
     posting = matches[0]
+    if expected_id is not None:
+        identifier = posting.get("identifier")
+        if not isinstance(identifier, dict) or str(identifier.get("value")) != str(expected_id):
+            return None
     if posting_expired(posting.get("validThrough"), now):
         return None
 
@@ -129,6 +133,8 @@ def parse_jobposting_ld(detail_html: str, url: str, lookback_days: int,
         except ValueError:
             post_dt = None
     if post_dt and post_dt < cutoff:
+        return None
+    if expected_id is not None and (post_dt is None or post_dt > now):
         return None
 
     title = str(posting.get("title", "")).strip()
@@ -153,7 +159,7 @@ def parse_jobposting_ld(detail_html: str, url: str, lookback_days: int,
         job_type = "fulltime"
 
     location = _location_str(posting.get("jobLocation"))
-    return {
+    job = {
         "title": title,
         "company": company,
         "location": location,
@@ -163,9 +169,12 @@ def parse_jobposting_ld(detail_html: str, url: str, lookback_days: int,
         "description_completeness": "full",
         "job_type": job_type,
         "job_type_is_inferred": not employment.strip() and job_type == "fulltime",
-        "source": "jobs_ps",
+        "source": source,
         "date_posted": post_dt.isoformat() if post_dt else str(date_posted),
     }
+    if expected_id is not None:
+        job["valid_through"] = str(posting.get("validThrough") or "")[:10]
+    return job
 
 
 def fetch_jobsps_jobs(lookback_days: int = 7, max_jobs: int = 40) -> List[Dict]:

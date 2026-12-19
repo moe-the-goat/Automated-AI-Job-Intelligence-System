@@ -155,11 +155,11 @@ def test_feedback_lookup_uses_the_checked_posting_and_skips_unreadable_jobs():
 
 
 def run_worker_with_model_outage(recovery, *, dry_run=False, location=ROW["location"], persisted=7,
-                                 embed=None, history=None, trigger="scheduled", used=0, empty=False):
+                                 embed=None, history=None, trigger="scheduled", used=0, empty=False, count=7):
     jobs = pd.DataFrame([
         {**ROW, "title": f"Backend Engineer {index}", "job_url": f"https://example.org/jobs/{index}",
          "location": location, "description": BODY, "description_completeness": "full"}
-        for index in range(7)
+        for index in range(count)
     ])
     tracker = Mock()
     tracker.is_seen.return_value = False
@@ -309,3 +309,11 @@ def test_embedding_cache_key_starts_with_its_shards_restore_prefix():
     key = cache_config.split("key: ", 1)[1].splitlines()[0]
     prefix = cache_config.split("restore-keys: |", 1)[1].splitlines()[1].strip()
     assert key.startswith(prefix)
+
+def test_small_preview_caps_embedding_pool_and_retries_without_writes():
+    with patch.dict("os.environ", {"JOB_PREVIEW_SAMPLE": "true"}):
+        config, recovered, reads = run_worker_with_model_outage(
+            lambda *_, **__: json.dumps(VERDICT), dry_run=True, count=25)
+    _assert_no_writes(config)
+    assert len(config["attach_similarity"].call_args.args[0]) == 12
+    assert recovered == reads == 12

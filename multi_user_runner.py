@@ -89,7 +89,7 @@ from pipeline.core_supabase import (
     load_job_embedding_history,
     save_job_embedding_history,
 )
-from pipeline.run_mode import preview, search_mode
+from pipeline.run_mode import preview, search_mode, sample_preview
 from pipeline.core_feedback_supabase import (
     count_feedback_entries,
     RAG_FEEDBACK_THRESHOLD,
@@ -207,7 +207,7 @@ class _LocalJobsCache:
             logger.info("Local cache: loaded %d job(s) from %s.", len(self._jobs), self._from_file)
             return self._jobs
         try:
-            gemini_key = os.environ.get("GEMINI_API_KEY", "")
+            gemini_key = "" if sample_preview() else os.environ.get("GEMINI_API_KEY", "")
             jobs, st = collect_local_raw_jobs(gemini_key=gemini_key)
             self._jobs = jobs
             logger.info(
@@ -360,6 +360,7 @@ def _run_ai_loop(df, cv_text, *,
     leads, descriptions, eligibility_notes, match_notes, gap_notes, evidence = [], [], [], [], [], []
     description_qualities, locations, posting_urls = [], [], []
     failed_calls, verdicts_received, review_priorities, path_fits = [], [], [], []
+    evidence_sources = []
     explanations = []
     skip_categories = []
     prescreen_skipped = 0
@@ -399,6 +400,7 @@ def _run_ai_loop(df, cv_text, *,
             reasons = (result["verdict"],)
         else:
             reasons = result.get("blockers", ())
+        evidence_sources.append(result.get("evidence_source", ""))
         explanations.append(reasons)
         skip_categories.append(result.get("skip_category", "") if is_viable else "pre_screen")
         path_fits.append(result.get("path_fit", row.get("path_fit", True)))
@@ -430,6 +432,7 @@ def _run_ai_loop(df, cv_text, *,
                 provider, prescreen_skipped, len(df))
     logger.info("Posting descriptions (%s): %s", provider, dict(Counter(description_qualities)))
     out = df.copy()
+    out["evidence_source"] = evidence_sources
     out["blockers"] = explanations
     out["review_provider"] = provider
     out['skip_category'] = skip_categories
@@ -528,7 +531,7 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
 
     # 3) YC Work at a Startup — only if Gemini key is set
     yc_key = os.environ.get("GEMINI_API_KEY", "")
-    if yc_key:
+    if yc_key and not sample_preview():
         yc_raw = api_cache.get("YC", lambda: fetch_yc_workatastartup_jobs(gemini_api_key=yc_key))
         if not yc_raw.empty:
             all_dfs.append(yc_raw)
@@ -1434,6 +1437,11 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 _finalize_run(client, run_id, status="success", **stats)
             return
 
+        if sample_preview():
+            combined, _ = split_shortlist(combined, 12, 0, paths)
+            logger.info("Sample preview: %d roles before embedding; generative source extraction disabled.",
+                        len(combined))
+
         # 4. CV embedding pre-rank
         # All providers AUTO-DISCOVER their accounts (base → MULTI_ legacy →
         # _2/_3…), so adding an account is just a new secret — no code change.
@@ -1651,7 +1659,14 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         # a crashed run's spent calls are counted. Never raises into the loop.
         if dry_run:
             from pipeline.core_llm_usage import get_tracker
-            get_tracker().snapshot_and_reset()
+            for usage in get_tracker().snapshot_and_reset():
+                logger.info(
+                    "Preview usage %s/%s: %d attempts, %d failed, %d reported tokens (%d reports), "
+                    "last observed remaining request/token headers %s/%s at %s",
+                    usage["provider"], usage["model"], usage["requests"], usage["requests_failed"],
+                    usage["tokens"], usage["token_reports"], usage["remaining_requests"],
+                    usage["remaining_tokens"], usage["observed_at"],
+                )
         else:
             _flush_llm_usage(client, user_id, run_id)
 

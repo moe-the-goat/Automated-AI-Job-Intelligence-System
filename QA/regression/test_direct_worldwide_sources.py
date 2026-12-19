@@ -24,7 +24,8 @@ def test_palestine_search_preserves_general_feed_and_deduplicates_without_invent
 
     with patch("pipeline.core_search.requests.get", side_effect=get) as read:
         rows = fetch_himalayas_jobs().to_dict("records")
-    assert read.call_count == 2
+    assert read.call_count == 3
+    assert any("seniority=Entry-level" in call.args[0] for call in read.call_args_list)
     assert [r["job_url"] for r in rows] == [common["applicationLink"], "https://himalayas.app/jobs/3"]
     assert all(classify_posting_location(r)[0] == "unknown" for r in rows)
 
@@ -68,7 +69,8 @@ def test_direct_boards_use_requisition_level_evidence_and_isolate_outages():
         {"location": "Remote, Global", "employmentType": "PartTime"},
         {"location": "Remote, Global", "isListed": False},
     ]}, "Supabase")
-    with patch("pipeline.core_ats.fetch_greenhouse_jobs", side_effect=greenhouse), \
+    with patch("pipeline.core_ats.fetch_lever_jobs", return_value=[]), \
+            patch("pipeline.core_ats.fetch_greenhouse_jobs", side_effect=greenhouse), \
             patch("pipeline.core_ats.fetch_ashby_jobs", return_value=ashby):
         world, emea, global_job = fetch_international_employer_jobs().to_dict("records")
     assert world["job_url"] == url and world["source"] == "ats_canonical"

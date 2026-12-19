@@ -464,3 +464,7 @@ gh run view RUN_ID --log | python -m pipeline.preview_report read ~/job-preview.
 ```
 
 The encrypted report travels in Actions logs. It covers shortlisted postings after retries, including skipped jobs and duplicates. Provider failures have no fit score. The report excludes CV excerpts and raw model responses. Earlier filters and jobs outside the review budget are not scored.
+
+For lower-cost diagnostics, add \`-F preview_sample=true\` to the targeted GitHub dry run or set \`JOB_PREVIEW_SAMPLE=true\` for a local dry run. This examines at most 12 candidates per user before embedding and skips generative careers-page extraction. It is a sample, so its counts cannot be compared directly with a full run. Calls for embeddings, feedback and retries can exceed the number of jobs. Preview usage is logged separately without saving to the dashboard. Provider headers are snapshots, not a daily balance.
+
+An explicit remote hiring region such as EMEA can promote a role for review. Regional coverage alone cannot confirm eligibility in Palestine. A verified skill overlap never overrides a failed experience, location, safety or role check.

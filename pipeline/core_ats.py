@@ -299,7 +299,10 @@ def parse_lever_payload(payload, company_name):
             description="\n".join(filter(None, sections)),
             description_completeness="full",
             date_posted=_lever_ms_to_iso(j.get("createdAt")),
+            job_type=advertised_job_type(cats.get("commitment")),
         ))
+        if j.get("workplaceType") == "remote":
+            out[-1]["is_remote"] = True
     return out
 
 
@@ -392,6 +395,8 @@ def parse_ashby_payload(payload, company_name):
             date_posted=j.get("publishedAt", "") or j.get("updatedAt", ""),
             job_type=advertised_job_type(j.get("employmentType")),
         ))
+        if j.get("isRemote") is True and j.get("workplaceType") in ("Remote", None):
+            out[-1]["is_remote"] = True
     return out
 
 

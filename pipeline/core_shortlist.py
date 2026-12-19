@@ -29,6 +29,10 @@ def candidate_path_matches(title, body, paths):
     if body and _GENERAL_ROLE.fullmatch(title):
         duties = [line.strip(" -*•") for line in re.split(r"\n|(?<=[.!?])\s+", body)]
         duties = [line for line in duties if _DUTY.match(line)]
+    if body and re.fullmatch(r"مبرمج(?:/ة|ة)?", title):
+        # A generic programmer title needs actual server/data duties.
+        if re.search(r"كتابة الشيفرة|تطوير البرمجيات", body) and re.search(r"قواعد (?:البيانات|المعلومات)|واجهات برمجة", body):
+            duties.append("backend")
     content = "\n".join((title, *duties))
     return tuple(path for path in paths if matches_career_path(content, (path,)))
 
@@ -38,7 +42,7 @@ def shortlist_metadata(row, paths, body):
     matches = candidate_path_matches(row.get("title"), body, paths)
     return {
         "hiring_route": route,
-        "has_location_evidence": bool(route),
+        "has_location_evidence": route in _ROUTES,
         "selected_paths": tuple(paths),
         "path_matches": matches,
         "path_fit": not paths or bool(matches),
@@ -92,7 +96,7 @@ def enrich_shortlist_candidates(frame, paths, cv_text, cache, *, limit=PREFETCH_
             not rows[item[0]]["_complete_source"],
             bool(text(rows[item[0]].get("job_url_direct"))),
             rows[item[0]]["path_fit"],
-            not item[1],
+            item[1] == "regional",
         ), reverse=True,
     )
     for index, _, _ in priority:
@@ -142,9 +146,12 @@ def split_shortlist(frame, top_n, wildcard_count, paths):
     """Fill the primary budget with covered routes/paths, then normal ranked choices."""
     # Within equally relevant paths and routes, prioritize roles we can
     # substantiate. Preserve the embedding order within each evidence tier.
-    order = ["path_fit", "has_location_evidence"]
+    # Regional hiring is a useful lead for both evaluation passes, never
+    # country evidence. Keep the guaranteed route slots for verified routes.
+    frame = frame.assign(_regional=frame["hiring_route"].eq("regional"))
+    order = ["path_fit", "has_location_evidence", "_regional"]
     order.extend(key for key in ("type_fit", "_complete_source") if key in frame)
-    frame = frame.sort_values(order, ascending=False, kind="stable").reset_index(drop=True)
+    frame = frame.sort_values(order, ascending=False, kind="stable").drop(columns="_regional").reset_index(drop=True)
     if len(frame) <= top_n:
         return frame, frame.iloc[0:0]
 

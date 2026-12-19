@@ -166,22 +166,43 @@ def _himalayas_page(url):
         return pd.DataFrame()
 
 
+def _palestine_hiring_signals(rows):
+    """An explicit PS listing by the same board tenant can support a lead only."""
+    def tenant(row):
+        match = re.match(r"https://himalayas\.app/companies/([a-z0-9-]+)/jobs/[^/?]+", str(row.get("job_url")))
+        return (match[1], str(row["company"]).strip().casefold()) if match and row.get("company") else None
+
+    published = {}
+    for row in rows:
+        key = tenant(row)
+        if key and "Palestine" in {x.strip() for x in str(row.get("hiring_scope")).split(",")}:
+            published[key] = row["job_url"]
+    for row in rows:
+        other = published.get(tenant(row))
+        if other and not row["hiring_scope"] and other.split("?")[0] != row["job_url"].split("?")[0]:
+            row["palestine_board_reference"] = other
+    return pd.DataFrame(rows)
+
+
 def fetch_himalayas_jobs(limit=100):
     """Keep the general feed and add a Palestine + worldwide engineering search.
 
-    Both public endpoints cap each page at 20. A search hit is discovery only.
+    Each page caps at 20. A dedicated junior page avoids a senior-heavy first
+    page crowding out early-career roles. A search hit is discovery only.
     Every user still needs independent evidence of workplace eligibility.
     """
     base = "https://himalayas.app/jobs/api"
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         pages = list(pool.map(_himalayas_page, [
+            f"{base}/search?country=PS&sort=recent&q=engineer&seniority=Entry-level",
             f"{base}/search?country=PS&q=engineer&sort=recent",
             f"{base}?limit={min(limit, 20)}",
         ]))
     merged = pd.concat(pages, ignore_index=True)
     if merged.empty:
         return merged
-    return merged.drop_duplicates("job_url").head(limit).reset_index(drop=True)
+    unique = merged.drop_duplicates("job_url").head(limit)
+    return _palestine_hiring_signals(unique.to_dict("records"))
 
 
 def parse_himalayas_payload(payload):
@@ -218,7 +239,7 @@ def parse_himalayas_payload(payload):
 
 def fetch_international_employer_jobs():
     """Direct employer boards add coverage independently of scraped aggregators."""
-    from pipeline.core_ats import fetch_ashby_jobs, fetch_greenhouse_jobs
+    from pipeline.core_ats import fetch_ashby_jobs, fetch_greenhouse_jobs, fetch_lever_jobs
 
     boards = [
         (fetch_greenhouse_jobs, "gitlab", "GitLab"),
@@ -226,17 +247,31 @@ def fetch_international_employer_jobs():
         (fetch_greenhouse_jobs, "mozilla", "Mozilla"),
         (fetch_greenhouse_jobs, "canonical", "Canonical"),
         (fetch_ashby_jobs, "supabase", "Supabase"),
+        (fetch_ashby_jobs, "trust-wallet", "Trust Wallet"),
+        (fetch_lever_jobs, "coinmarketcap", "CoinMarketCap"),
     ]
 
     def read_board(spec):
         fetch, token, company = spec
         try:
             rows = fetch(token, company)
+            global_remote_only = token in {"trust-wallet", "coinmarketcap"}
+            if global_remote_only:
+                # Require both a global location and a remote work mode on
+                # the actual posting. Ignore generic talent network forms.
+                rows = [
+                    row for row in rows
+                    if row.get("is_remote") is True
+                    and re.fullmatch(r"(?:Remote - )?Global", row.get("location") or "", re.I)
+                    and not re.search(r"\btalent (?:network|pool|community)\b", row.get("title") or "", re.I)
+                ]
             for row in rows:
                 row["source"] = f"ats_{token}"
                 # Only exact requisition labels count. EMEA or company-wide
                 # distributed work policies never imply worldwide eligibility.
-                if re.fullmatch(r"Home based - Worldwide|Remote, Global", row.get("location") or "", re.I):
+                if global_remote_only or re.fullmatch(
+                    r"Home based - Worldwide|Remote, Global", row.get("location") or "", re.I,
+                ):
                     row.update(is_remote=True, hiring_scope="Worldwide")
             logger.info("Employer ATS %s: %d postings.", company, len(rows))
             return rows
@@ -245,7 +280,7 @@ def fetch_international_employer_jobs():
             return []
 
     # Two bounded waves instead of sequential requests. Preserve source order.
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         jobs = [job for rows in pool.map(read_board, boards) for job in rows]
     return pd.DataFrame(jobs)
 
@@ -321,6 +356,17 @@ def fetch_wwr_jobs():
         return pd.DataFrame()
 
 
+def _wwr_countries(value):
+    """WWR publishes flag-prefixed countries even on 'Anywhere' listings."""
+    value = re.sub(r"(?:\band\s+)?[\U0001f1e6-\U0001f1ff]{2}", ",", value)
+    names = value.split(",")
+    aliases = {
+        "United Kingdom of Great Britain and Northern Ireland": "United Kingdom",
+        "United States of America": "United States",
+    }
+    return ", ".join(aliases.get(name.strip(), name.strip()) for name in names if name.strip())
+
+
 def parse_wwr_feed(feed):
     """Pure parser. Accepts either a feedparser FeedParserDict or a stub dict."""
     parsed = []
@@ -339,12 +385,14 @@ def parse_wwr_feed(feed):
         # Keep explicit restrictions and require independent positive evidence.
         if region.casefold().strip() in {"anywhere in the world", "anywhere", "worldwide", "global"}:
             region = ""
+        countries = (entry.get("country") if isinstance(entry, dict) else getattr(entry, "country", "")) or ""
+        scope = _wwr_countries(countries) or region
         parsed.append({
             "title": title,
             "company": company,
             "source": "wwr",
-            "location": "Remote" if not region else f"Remote - {region}",
-            "hiring_scope": region,
+            "location": "Remote" if not scope else f"Remote - {scope}",
+            "hiring_scope": scope,
             "is_remote": True,
             "job_url": link,
             "description": summary,

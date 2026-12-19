@@ -129,7 +129,8 @@ _RETRYABLE_MARKERS = (
 
 @dataclass
 class _VerdictRun:
-    blocked: set = field(default_factory=set)
+    blocked: set = field(default_factory=set, repr=False)
+    errors: dict = field(default_factory=dict)
     skipped_attempts: int = 0
     skipped_backoff: float = 0.0
     groq_ready_at: dict = field(default_factory=dict, repr=False)
@@ -142,6 +143,16 @@ class _VerdictRun:
         self.skipped_attempts += 1
         self.skipped_backoff += backoff
         return True
+
+    def failure(self, provider, exc):
+        if _is_hard_quota_error(exc):
+            kind = "billing_or_quota"
+        elif _groq_retry_delay(exc) or "429" in str(exc):
+            kind = "rate_limit"
+        else:
+            kind = "other"
+        label = f"{provider}.{kind}"
+        self.errors[label] = self.errors.get(label, 0) + 1
 
     def block(self, provider, key):
         self.blocked.add((provider, key))
@@ -179,6 +190,12 @@ def verdict_provider_run():
         yield scope
     finally:
         _VERDICT_RUN.reset(token)
+        if scope.errors:
+            from pipeline.logging_setup import get_logger
+            get_logger("pipeline.provider_health").warning(
+                "Verdict attempt failures %s; %d hard-blocked accounts; %d skipped attempts",
+                scope.errors, len(scope.blocked), scope.skipped_attempts,
+            )
         if scope.groq_ready_at:
             logger.info("Groq rate limits: %.1fs waited, %d planned calls deferred.",
                         scope.groq_waited, scope.groq_deferred)
@@ -446,6 +463,7 @@ def call_gemini_verdict(prompt, api_key, max_attempts=3, label=""):
                 pass
             err_str = str(e)[:200]
             needs_backoff = True
+            scope.failure("Gemini", e)
             if _is_hard_quota_error(e):
                 scope.block("Gemini", key)
                 needs_backoff = False
@@ -591,6 +609,7 @@ def call_llm_with_fallback(prompt, cerebras_key, groq_key, max_attempts=4, label
                 pass
             err_str = str(e)[:200]
             needs_backoff = True
+            scope.failure(name, e)
             if _is_hard_quota_error(e):
                 scope.block(name, key)
                 needs_backoff = False

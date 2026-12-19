@@ -26,12 +26,14 @@ def report_rows(scored, unique):
             reasons.append("Duplicate of another posting in this preview")
             status = "duplicate"
         info = {k: text(job.get(k))[:200] for k in
-                ("title", "company", "location", "source", "site", "review_provider", "description_quality")}
+                ("title", "company", "location", "source", "site", "review_provider", "description_quality", "evidence_source")}
         url = text(job.get("verified_posting_url")) or text(job.get("job_url"))
         info.update(status=status, url=url if posting_key(url) else "", blockers=reasons)
         if scored_ok:
             info.update({k: int(job[k]) for k in ("match_percentage", "tech_fit", "experience_fit")})
             info["eligibility"] = text(job.get("eligibility_note"))
+            if "Another listing" in info["eligibility"]:
+                info["related_listing"] = text(job.get("palestine_board_reference"))
         rows.append(info)
     return rows
 
@@ -43,9 +45,13 @@ def render(rows):
         lines = [heading, job["url"]]
         if "match_percentage" in job:
             lines.append(f"Fit {job['match_percentage']}%, technical {job['tech_fit']}, experience {job['experience_fit']}")
+            if job.get("evidence_source"):
+                lines.append("CV evidence: " + job["evidence_source"])
             if job["eligibility"] and job["eligibility"] not in job["blockers"]:
                 lines.append(job["eligibility"])
         lines.extend("- " + reason for reason in job["blockers"])
+        if job.get("related_listing"):
+            lines.append("Separate listing for context only: " + job["related_listing"])
         print("\n".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", line) for line in lines), end="\n\n")
 
 
