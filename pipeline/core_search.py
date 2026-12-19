@@ -1,6 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
+import re
+import time
+
 import requests
 import pandas as pd
 
+from pipeline.core_ats import advertised_job_type
 from pipeline.logging_setup import get_logger
 
 logger = get_logger(__name__)
@@ -39,6 +44,8 @@ def fetch_remotive_jobs():
             parsed_jobs.append({
                 "title": j.get("title", ""),
                 "company": j.get("company_name", ""),
+                "source": "remotive",
+                "job_type": advertised_job_type(j.get("job_type")),
                 "location": j.get("candidate_required_location", "Remote"),
                 "hiring_scope": j.get("candidate_required_location", ""),
                 "description": j.get("description", ""),
@@ -65,6 +72,8 @@ def fetch_arbeitnow_jobs():
                 parsed_jobs.append({
                     "title": j.get("title", ""),
                     "company": j.get("company_name", ""),
+                    "source": "arbeitnow",
+                    "job_type": advertised_job_type(j.get("job_types")),
                     "location": j.get("location", "") or "Remote",
                     "is_remote": True,
                     "description": j.get("description", ""),
@@ -98,6 +107,8 @@ def fetch_jobicy_jobs():
             parsed_jobs.append({
                 "title": j.get("jobTitle", ""),
                 "company": j.get("companyName", ""),
+                "source": "jobicy",
+                "job_type": advertised_job_type(j.get("jobType")),
                 "location": j.get("jobGeo", "Remote"),
                 "hiring_scope": j.get("jobGeo", ""),
                 "job_url": j.get("url", ""),
@@ -126,6 +137,7 @@ def fetch_remoteok_jobs():
             parsed_jobs.append({
                 "title": j.get("position", ""),
                 "company": j.get("company", ""),
+                "source": "remoteok",
                 "location": j.get("location", "Remote"),
                 "hiring_scope": j.get("location", ""),
                 "job_url": j.get("url", ""),
@@ -143,17 +155,8 @@ def fetch_remoteok_jobs():
 # Wave 1 additions — Himalayas, The Muse, WeWorkRemotely
 # ---------------------------------------------------------------------------
 
-def fetch_himalayas_jobs(limit=100):
-    """https://himalayas.app/jobs/api — 100% free, no auth, remote-tech focus.
-
-    Response shape:
-      {"comments": ..., "offset": 0, "limit": 100, "totalCount": N, "jobs": [
-        {"title": "...", "companyName": "...", "locationRestrictions": ["EU", "Worldwide"],
-         "applicationLink": "...", "pubDate": "ISO8601", "description": "...", ...}
-      ]}
-    """
+def _himalayas_page(url):
     try:
-        url = f"https://himalayas.app/jobs/api?limit={limit}"
         response = requests.get(url, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT})
         response.raise_for_status()
         payload = response.json()
@@ -163,20 +166,48 @@ def fetch_himalayas_jobs(limit=100):
         return pd.DataFrame()
 
 
+def fetch_himalayas_jobs(limit=100):
+    """Keep the general feed and add a Palestine + worldwide engineering search.
+
+    Both public endpoints cap each page at 20. A search hit is discovery only.
+    Every user still needs independent evidence of workplace eligibility.
+    """
+    base = "https://himalayas.app/jobs/api"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pages = list(pool.map(_himalayas_page, [
+            f"{base}/search?country=PS&q=engineer&sort=recent",
+            f"{base}?limit={min(limit, 20)}",
+        ]))
+    merged = pd.concat(pages, ignore_index=True)
+    if merged.empty:
+        return merged
+    return merged.drop_duplicates("job_url").head(limit).reset_index(drop=True)
+
+
 def parse_himalayas_payload(payload):
     """Pure parser. Separate from network so QA can pin it down."""
     parsed = []
     for j in (payload or {}).get("jobs", []) or []:
+        if not isinstance(j, dict):
+            continue
+        expiry = j.get("expiryDate")
+        if str(expiry).isdigit() and int(expiry) <= time.time():
+            continue
         locations = j.get("locationRestrictions") or []
         if isinstance(locations, list):
-            location = ", ".join(str(x) for x in locations) or "Remote"
+            scope = ", ".join("Palestine" if x == "Palestine, State of" else str(x) for x in locations)
+            location = f"Remote ({len(locations)} countries)" if len(scope) > 100 else scope or "Remote"
         else:
-            location = str(locations) or "Remote"
+            scope = str(locations)
+            location = scope or "Remote"
         parsed.append({
             "title": j.get("title", ""),
             "company": j.get("companyName", ""),
+            "source": "himalayas",
+            "is_remote": True,
+            "job_type": advertised_job_type(j.get("employmentType")),
             "location": location,
-            "hiring_scope": location if locations else "",
+            "hiring_scope": scope,
             "job_url": j.get("applicationLink", "") or j.get("guid", ""),
             "description": j.get("description", "") or j.get("excerpt", ""),
             "description_completeness": "full" if j.get("description") else "partial",
@@ -187,17 +218,35 @@ def parse_himalayas_payload(payload):
 
 def fetch_international_employer_jobs():
     """Direct employer boards add coverage independently of scraped aggregators."""
-    from pipeline.core_ats import fetch_greenhouse_jobs
+    from pipeline.core_ats import fetch_ashby_jobs, fetch_greenhouse_jobs
 
-    jobs = []
-    for token, company in (
-        ("gitlab", "GitLab"),
-        ("wikimedia", "Wikimedia Foundation"),
-        ("mozilla", "Mozilla"),
-    ):
-        board = fetch_greenhouse_jobs(token, company)
-        logger.info("Employer ATS %s: %d postings.", company, len(board))
-        jobs.extend(board)
+    boards = [
+        (fetch_greenhouse_jobs, "gitlab", "GitLab"),
+        (fetch_greenhouse_jobs, "wikimedia", "Wikimedia Foundation"),
+        (fetch_greenhouse_jobs, "mozilla", "Mozilla"),
+        (fetch_greenhouse_jobs, "canonical", "Canonical"),
+        (fetch_ashby_jobs, "supabase", "Supabase"),
+    ]
+
+    def read_board(spec):
+        fetch, token, company = spec
+        try:
+            rows = fetch(token, company)
+            for row in rows:
+                row["source"] = f"ats_{token}"
+                # Only exact requisition labels count. EMEA or company-wide
+                # distributed work policies never imply worldwide eligibility.
+                if re.fullmatch(r"Home based - Worldwide|Remote, Global", row.get("location") or "", re.I):
+                    row.update(is_remote=True, hiring_scope="Worldwide")
+            logger.info("Employer ATS %s: %d postings.", company, len(rows))
+            return rows
+        except Exception as exc:
+            logger.warning("Unable to parse %s board: %s", company, exc)
+            return []
+
+    # Two bounded waves instead of sequential requests. Preserve source order.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = [job for rows in pool.map(read_board, boards) for job in rows]
     return pd.DataFrame(jobs)
 
 
@@ -237,6 +286,7 @@ def parse_themuse_payload(payload):
         parsed.append({
             "title": j.get("name", ""),
             "company": company,
+            "source": "themuse",
             "location": location or "Remote/Unspecified",
             "job_url": refs.get("landing_page", "") if isinstance(refs, dict) else "",
             "description": j.get("contents", "") or "",
@@ -262,7 +312,9 @@ def fetch_wwr_jobs():
         return pd.DataFrame()
     try:
         url = "https://weworkremotely.com/categories/remote-programming-jobs.rss"
-        feed = feedparser.parse(url)
+        response = requests.get(url, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT})
+        response.raise_for_status()
+        feed = feedparser.parse(response.content)
         return parse_wwr_feed(feed)
     except Exception as e:
         logger.warning("Failed to fetch WWR jobs: %s", e)
@@ -282,10 +334,18 @@ def parse_wwr_feed(feed):
         link = (entry.get("link", "") if isinstance(entry, dict) else getattr(entry, "link", "")) or ""
         summary = (entry.get("summary", "") if isinstance(entry, dict) else getattr(entry, "summary", "")) or ""
         pub = (entry.get("published", "") if isinstance(entry, dict) else getattr(entry, "published", "")) or ""
+        region = (entry.get("region") if isinstance(entry, dict) else getattr(entry, "region", "")) or ""
+        # The broad default is also attached to geographically restricted ads.
+        # Keep explicit restrictions and require independent positive evidence.
+        if region.casefold().strip() in {"anywhere in the world", "anywhere", "worldwide", "global"}:
+            region = ""
         parsed.append({
             "title": title,
             "company": company,
-            "location": "Remote",
+            "source": "wwr",
+            "location": "Remote" if not region else f"Remote - {region}",
+            "hiring_scope": region,
+            "is_remote": True,
             "job_url": link,
             "description": summary,
             "date_posted": pub,
@@ -354,6 +414,7 @@ def fetch_yc_workatastartup_jobs(query="software engineer", remote=True, gemini_
             out.append({
                 "title": j.get("title", ""),
                 "company": j.get("company", "") or "YC Startup",
+                "source": j.get("source") or "yc",
                 "location": j.get("location", "") or "Remote",
                 "job_url": j.get("job_url", ""),
                 "description": j.get("description", ""),

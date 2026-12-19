@@ -127,9 +127,11 @@ def evaluable_candidates(frame):
 
 def split_shortlist(frame, top_n, wildcard_count, paths):
     """Fill the primary budget with covered routes/paths, then normal ranked choices."""
-    frame = frame.sort_values(
-        ["path_fit", "has_location_evidence"], ascending=False, kind="stable",
-    ).reset_index(drop=True)
+    # Within equally relevant paths and routes, prioritize roles we can
+    # substantiate. Preserve the embedding order within each evidence tier.
+    order = ["path_fit", "has_location_evidence"]
+    order.extend(key for key in ("type_fit", "_complete_source") if key in frame)
+    frame = frame.sort_values(order, ascending=False, kind="stable").reset_index(drop=True)
     if len(frame) <= top_n:
         return frame, frame.iloc[0:0]
 

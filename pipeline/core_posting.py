@@ -76,7 +76,8 @@ def source_description(row):
     if not body or body.startswith(("[NO DESCRIPTION", "[DESCRIPTION TRUNCATED")):
         return PostingDescription("", "missing")
     if (row.get("description_completeness") == "full"
-            and text(row.get("source")) not in {"careers_summary", "careers_page"} and _usable(body)):
+            and (text(row.get("source")) not in {"careers_summary", "careers_page"}
+                 or row.get("employer_dialog") is True) and _usable(body)):
         return PostingDescription(body, "source", text(row.get("job_url")))
     return PostingDescription(body, "partial")
 

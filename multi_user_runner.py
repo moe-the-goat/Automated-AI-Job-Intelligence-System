@@ -359,6 +359,7 @@ def _run_ai_loop(df, cv_text, *,
     leads, descriptions, eligibility_notes, match_notes, gap_notes, evidence = [], [], [], [], [], []
     description_qualities, locations, posting_urls = [], [], []
     failed_calls, verdicts_received, review_priorities, path_fits = [], [], [], []
+    skip_categories = []
     prescreen_skipped = 0
 
     for _, row in df.iterrows():
@@ -382,6 +383,7 @@ def _run_ai_loop(df, cv_text, *,
                     description_cache=description_cache,
                 )
 
+        skip_categories.append(result.get("skip_category", "") if is_viable else "pre_screen")
         path_fits.append(result.get("path_fit", row.get("path_fit", True)))
         verdicts.append(result["verdict"])
         valid_mask.append(result["is_valid"])
@@ -411,6 +413,7 @@ def _run_ai_loop(df, cv_text, *,
                 provider, prescreen_skipped, len(df))
     logger.info("Posting descriptions (%s): %s", provider, dict(Counter(description_qualities)))
     out = df.copy()
+    out['skip_category'] = skip_categories
     out['ai_verdict'] = verdicts
     out['match_percentage'] = match_pcts
     out['tech_fit'] = tech_fits
@@ -514,6 +517,26 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
     if not all_dfs:
         return pd.DataFrame()
     return pd.concat(all_dfs, ignore_index=True)
+
+
+def _source_yield(frame):
+    """Aggregate unique final postings without logging user or job content."""
+    counts = {}
+    for row in frame.to_dict("records"):
+        label = posting_text(row.get("source")) or posting_text(row.get("site"))
+        label = label.lower() if label and label.isascii() and label.replace("_", "").isalnum() else "other"
+        bucket = counts.setdefault(label[:32], Counter())
+        if row.get("is_valid"):
+            bucket["confirmed"] += 1
+        elif row.get("review_lead"):
+            bucket["lead"] += 1
+        elif row.get("evaluation_failed"):
+            bucket["failed"] += 1
+        elif row.get("verdict_received"):
+            bucket["rejected"] += 1
+        else:
+            bucket[posting_text(row.get("skip_category")) or "skipped"] += 1
+    return {key: dict(value) for key, value in counts.items()}
 
 
 def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
@@ -1500,6 +1523,9 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         ].sort_values(
             ["path_fit", "review_priority", "match_percentage"], ascending=False, kind="stable"
         ).drop_duplicates("display_key")
+        # Attribute a duplicate to its winning copy, matching the saved order.
+        unique = pd.concat([valid_top, lower_ranked, scored]).drop_duplicates("display_key")
+        logger.info("Unique shortlist outcomes by source: %s", _source_yield(unique))
         # Published counts and email must reflect the durable result set.
         persisted = _persist_job_results(client, run_id, user_id, valid_top, lower_ranked)
         if persisted != len(valid_top) + len(lower_ranked):
