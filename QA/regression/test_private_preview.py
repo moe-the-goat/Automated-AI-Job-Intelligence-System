@@ -41,3 +41,23 @@ def test_report_round_trip_keeps_details_off_actions_logs():
         with redirect_stdout(out):
             show_report(frame, frame)
         assert "Private job" not in out.getvalue()
+
+
+def test_team_scope_is_not_a_mandatory_candidate_requirement():
+    from pipeline.core_match import assess_match
+    row = dict(location="Remote", hiring_scope="Worldwide", job_url="https://example.org/jobs/1")
+    quote = "work from the lowest levels of Linux to desktop applications"
+    result = dict(is_valid=True, tech_fit=60, experience_fit=70, suspicious=False, scam=False,
+                  role_evidence="Develop Python services", gap_evidence=quote)
+    body = "We " + quote + ". Develop Python services."
+    cv = "Built Python services"
+    incomplete = assess_match(row, dict(result), cv, body, "entry")
+    assert not incomplete["is_valid"] and not incomplete["gap_note"]
+    assert incomplete["blockers"] == ("Missing or unverifiable CV excerpt",)
+    result["cv_evidence"] = cv
+    assert assess_match(row, dict(result), cv, body, "entry")["is_valid"]
+    for requirement in ("You must " + quote, "We require you to " + quote,
+                        "We " + quote + " and require expertise in firmware",
+                        "We " + quote + ". You must " + quote):
+        checked = assess_match(row, dict(result), cv, requirement + ". Develop Python services.", "entry")
+        assert checked["gap_note"] and not checked["is_valid"]

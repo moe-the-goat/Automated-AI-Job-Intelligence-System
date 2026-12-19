@@ -437,6 +437,22 @@ def _evidence_terms(value):
     return {term for term in terms if len(term) >= 2 and not term.isnumeric() and term not in _GENERIC_TERMS}
 
 
+def _team_scope_only(quote, description):
+    """Discard a gap only when the entire cited context describes the employer."""
+    body, phrase = _normalized(description), _normalized(quote)
+    if not phrase or body.count(phrase) != 1:
+        return False
+    start = body.index(phrase)
+    left = re.split(r"[.!?;]\s+", body[:start])[-1]
+    right = re.split(r"[.!?;]\s+", body[start + len(phrase):])[0]
+    context = left + phrase + right
+    return bool(
+        re.match(r"^(?:we|our teams?) work (?:from|on|across|with|in) ", context)
+        and not re.search(r"\b(?:you|your|applicants?|candidates?|must|need\w*|requir\w*|expect\w*|"
+                          r"mandatory|qualifications?|experience|expertise|proficien\w*)\b", context)
+    )
+
+
 def assess_match(row, result, cv_text, description, experience_level, *, posting_excerpt=None, cv_excerpt=None):
     """Use evidence for the recommendation, with skill fit and geography independent."""
     complete = row.get("description_quality") in {None, "source", "verified"}
@@ -450,6 +466,8 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     role_quote = grounded_excerpt(result.get("role_evidence"), posting_excerpt)
     cv_quote = grounded_excerpt(result.get("cv_evidence"), cv_excerpt)
     gap_quote = grounded_excerpt(result.get("gap_evidence"), posting_excerpt)
+    if gap_quote and _team_scope_only(gap_quote, body):
+        gap_quote = ""
     score = (3 * result["tech_fit"] + 2 * result["experience_fit"] + 2) // 5
     result["match_percentage"] = score
     result["logistics_fit"] = {"eligible": 100, "international": 75, "unknown": 0, "excluded": 0}[state]
