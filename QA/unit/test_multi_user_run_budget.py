@@ -4,7 +4,7 @@ Locks the data layer behind the dashboard's "Run now" / 2-runs-a-day feature:
   * the local-midnight (Asia/Jerusalem) day boundary the budget resets on;
   * _runs_used_today counts runs since that boundary and fails CLOSED;
   * _insert_run stamps run_trigger and degrades gracefully pre-migration;
-  * main()'s --manual flag only takes effect with --user-id.
+  * targeted immediate dispatches preserve the user's scheduled time.
 
 Pure-helper tests use fixed `now`; the count/insert tests use a tiny fake
 Supabase client modeling only the calls these functions make.
@@ -626,3 +626,52 @@ def test_run_insert_does_not_retry_an_ambiguous_commit():
     insert.return_value.execute.side_effect = OSError("connection lost after request")
     assert mur._insert_run(client, "u1") is None
     insert.assert_called_once()
+
+
+def test_cli_targeted_immediate_runs_use_manual_trigger_and_preview_skips_cache_save():
+    from unittest.mock import Mock, patch
+
+    for args, trigger in ((["--manual"], "manual"), (["--skip-due-check"], "manual"),
+                          (["--manual", "--dry-run"], "manual"), ([], "scheduled")):
+        load = Mock(return_value=[{"user_id": "u1"}])
+        run, save = Mock(return_value=None), Mock()
+        with patch.multiple(mur, configure_logging=Mock(), get_service_client=Mock(),
+                            _load_due_users=load, _run_for_user=run, INCLUDE_LOCAL_SOURCES=False,
+                            load_job_embedding_cache=Mock(return_value={}), save_job_embedding_cache=save):
+            assert mur.main(["--user-id", "u1", *args]) == 0
+        assert load.call_args.kwargs == {"only_user_id": "u1", "skip_due_check": trigger == "manual"}
+        run.assert_called_once()
+        assert run.call_args.kwargs["trigger"] == trigger
+        assert run.call_args.kwargs["dry_run"] == ("--dry-run" in args)
+        assert save.call_count == (0 if "--dry-run" in args else 1)
+
+
+def test_cli_rejects_batch_manual_and_preview_snapshot_before_accessing_data():
+    from contextlib import redirect_stderr
+    from io import StringIO
+    from unittest.mock import Mock, patch
+
+    for args in (["--manual"], ["--dry-run", "--collect-local-only"]):
+        client, snapshot = Mock(), Mock()
+        with patch.multiple(mur, get_service_client=client, _dump_local_jobs=snapshot,
+                            INCLUDE_LOCAL_SOURCES=False), redirect_stderr(StringIO()):
+            try:
+                mur.main(args)
+            except SystemExit as exc:
+                assert exc.code == 2
+            else:
+                raise AssertionError(f"Expected invalid flags to fail: {args}")
+        client.assert_not_called()
+        snapshot.assert_not_called()
+
+
+def test_exhausted_daily_budget_keeps_original_morning_slot():
+    from unittest.mock import Mock, patch
+
+    reset = datetime(2026, 12, 19, 22, tzinfo=timezone.utc)
+    user = dict(user_id="u1", frequency_hours=24, next_run_at="2026-12-19T07:00:00+00:00")
+    client, schedule = Mock(), Mock()
+    with patch.multiple(mur, _runs_used_today=Mock(return_value=2),
+                        _next_budget_day_start_utc=Mock(return_value=reset), _set_next_run=schedule):
+        mur._run_for_user(user, client, Mock(), dry_run=False)
+    schedule.assert_called_once_with(client, "u1", datetime(2026, 12, 20, 7, tzinfo=timezone.utc))

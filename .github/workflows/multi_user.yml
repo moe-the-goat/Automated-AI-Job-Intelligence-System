@@ -8,12 +8,10 @@ name: Multi-User Job Alerts
 #
 # DEPLOYMENT NOTES
 # ----------------
-# 1. The workflow is committed with `cron` enabled but should be DISABLED in
-#    the GitHub Actions UI until B10 (the 7-day dual-run) starts. Use
-#    `workflow_dispatch` for ad-hoc smoke tests in the meantime.
-# 2. Defaults to `--dry-run` so the first live ticks persist runs + job_results
-#    into Supabase but do NOT send email. Flip the repo Variable
-#    MULTI_USER_DRY_RUN to "false" when ready to actually deliver mail.
+# 1. External dispatch defaults to live. The backup schedule uses the repo
+#    variable MULTI_USER_DRY_RUN, falling back to a preview if unset.
+# 2. Previews use a single ephemeral worker and do not publish caches,
+#    artifacts, database updates or mail. Provider requests still use quota.
 # 3. Required repo secrets (Settings → Secrets and variables → Actions):
 #      SUPABASE_URL                 https://<ref>.supabase.co
 #      SUPABASE_SERVICE_ROLE_KEY    server-side key from the Supabase dashboard
@@ -47,10 +45,8 @@ on:
         # that dispatches with empty inputs:{}, and GitHub then fills THIS default
         # in for github.event.inputs.dry_run. If this defaulted to "true", every
         # cron-driven run would silently be a dry-run and NO emails would ever
-        # send (results still persist, so it looks "successful" + shows in the
-        # dashboard — exactly the bug we hit). Keep it "false"; set "true"
-        # explicitly only for a manual smoke test.
-        description: "Skip email sending. Leave false for live runs; set true only for smoke tests."
+        # send. Set "true" explicitly only for a manual smoke test.
+        description: "Preview without saving results, changing schedules or sending email. May use provider quota."
         required: false
         type: choice
         default: "false"
@@ -75,7 +71,7 @@ on:
           - "true"
           - "false"
       manual:
-        description: "Mark as a user 'Run now' dispatch (stamps run_trigger=manual, cancels today's scheduled tick). Use with user_id."
+        description: "Run now for user_id. Counts toward the daily limit and leaves the scheduled time unchanged."
         required: false
         type: choice
         default: "false"
@@ -146,11 +142,15 @@ jobs:
       contents: read
     outputs:
       proceed: ${{ steps.due.outputs.proceed }}
+      dry_run: ${{ (github.event.inputs.dry_run || vars.MULTI_USER_DRY_RUN || 'true') == 'false' && 'false' || 'true' }}
     steps:
       - name: Check for due users
         id: due
+        env:
+          TARGET_USER: ${{ github.event.inputs.user_id }}
+          SKIP_DUE: ${{ github.event.inputs.skip_due_check }}
         run: |
-          if [ -n "${{ github.event.inputs.user_id }}" ] || [ "${{ github.event.inputs.skip_due_check }}" = "true" ]; then
+          if [ -n "$TARGET_USER" ] || [ "$SKIP_DUE" = "true" ]; then
             echo "Targeted/forced dispatch — proceeding."
             echo "proceed=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -183,7 +183,7 @@ jobs:
     permissions:
       contents: read
     concurrency:
-      group: multi-user-collect
+      group: multi-user-collect${{ needs.gate.outputs.dry_run != 'false' && '-preview' || '' }}
       cancel-in-progress: false
     steps:
       - name: Checkout repository
@@ -196,6 +196,7 @@ jobs:
       # is the only stage that scrapes careers pages). run_id key is unique →
       # always saves; restore-keys pulls the latest prior cache.
       - name: Restore detection / extraction caches
+        if: needs.gate.outputs.dry_run == 'false'
         uses: actions/cache@v4
         with:
           path: |
@@ -213,6 +214,7 @@ jobs:
       - name: QA gate
         run: python QA/run_all.py
       - name: Collect local-market jobs (once)
+        if: needs.gate.outputs.dry_run == 'false'
         env:
           SKIP_LOCAL_COLLECTION: ${{ inputs.skip_local_collection }}
         run: |
@@ -227,6 +229,7 @@ jobs:
             echo "::warning::Local collection ended with status $code. Continuing with the last safe local snapshot and global feeds."
           fi
       - name: Upload local jobs for the shards
+        if: needs.gate.outputs.dry_run == 'false'
         uses: actions/upload-artifact@v4
         with:
           name: local-jobs
@@ -250,9 +253,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1]
+        # A preview gathers local jobs once in memory without a shared artifact.
+        shard: ${{ fromJSON(needs.gate.outputs.dry_run == 'false' && '[0, 1]' || '[0]') }}
     concurrency:
-      group: multi-user-shard-${{ matrix.shard }}
+      group: multi-user-shard-${{ matrix.shard }}${{ needs.gate.outputs.dry_run != 'false' && '-preview' || '' }}
       cancel-in-progress: false
     steps:
       - name: Checkout repository
@@ -266,6 +270,7 @@ jobs:
       # re-embedded every tick (relieves the Gemini embedding RPD bottleneck).
       # Per-shard key — each shard handles disjoint users; no cross-shard collision.
       - name: Restore embedding caches
+        if: needs.gate.outputs.dry_run == 'false'
         uses: actions/cache@v4
         with:
           path: |
@@ -280,45 +285,42 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
       - name: Download shared local jobs
+        if: needs.gate.outputs.dry_run == 'false'
         uses: actions/download-artifact@v4
         with:
           name: local-jobs
           path: data
-      # Resolve the dispatch flags (dry-run / targeted user / manual / override).
-      # Manual-dispatch input wins; else the repo Variable; else dry-run (safe).
-      - name: Resolve runtime flags
-        id: flags
-        run: |
-          DRY="${{ github.event.inputs.dry_run }}"
-          if [ -z "$DRY" ]; then
-            DRY="${{ vars.MULTI_USER_DRY_RUN }}"
-          fi
-          if [ -z "$DRY" ]; then
-            DRY="true"
-          fi
-
-          FLAGS=""
-          if [ "$DRY" = "true" ]; then
-            FLAGS="$FLAGS --dry-run"
-          fi
-          if [ -n "${{ github.event.inputs.user_id }}" ]; then
-            FLAGS="$FLAGS --user-id ${{ github.event.inputs.user_id }}"
-          fi
-          if [ "${{ github.event.inputs.skip_due_check }}" = "true" ]; then
-            FLAGS="$FLAGS --skip-due-check"
-          fi
-          if [ "${{ github.event.inputs.manual }}" = "true" ]; then
-            FLAGS="$FLAGS --manual"
-          fi
-          if [ "${{ github.event.inputs.admin_override }}" = "true" ]; then
-            FLAGS="$FLAGS --admin-override"
-          fi
-
-          echo "Resolved flags: '$FLAGS' (dry_run=$DRY)"
-          echo "flags=$FLAGS" >> "$GITHUB_OUTPUT"
       - name: Run shard
+        env:
+          DRY_RUN: ${{ needs.gate.outputs.dry_run }}
+          SKIP_LOCAL_COLLECTION: ${{ inputs.skip_local_collection }}
+          TARGET_USER: ${{ github.event.inputs.user_id }}
+          SKIP_DUE: ${{ github.event.inputs.skip_due_check }}
+          MANUAL: ${{ github.event.inputs.manual }}
+          ADMIN_OVERRIDE: ${{ github.event.inputs.admin_override }}
         run: |
-          python multi_user_runner.py ${{ steps.flags.outputs.flags }} \
+          flags=()
+          if [ "$DRY_RUN" = "false" ]; then
+            flags+=(--local-jobs-file data/local_jobs.json)
+          else
+            flags+=(--dry-run)
+            if [ "$SKIP_LOCAL_COLLECTION" = "true" ]; then
+              printf '[]\n' > "$RUNNER_TEMP/no-local-jobs.json"
+              flags+=(--local-jobs-file "$RUNNER_TEMP/no-local-jobs.json")
+            fi
+          fi
+          if [ -n "$TARGET_USER" ]; then
+            flags+=(--user-id "$TARGET_USER")
+          fi
+          if [ "$SKIP_DUE" = "true" ]; then
+            flags+=(--skip-due-check)
+          fi
+          if [ "$MANUAL" = "true" ]; then
+            flags+=(--manual)
+          fi
+          if [ "$ADMIN_OVERRIDE" = "true" ]; then
+            flags+=(--admin-override)
+          fi
+          python multi_user_runner.py "${flags[@]}" \
             --shard-index ${{ matrix.shard }} \
-            --shard-count ${{ strategy.job-total }} \
-            --local-jobs-file data/local_jobs.json
+            --shard-count ${{ strategy.job-total }}
