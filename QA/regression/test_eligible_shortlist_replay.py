@@ -77,6 +77,9 @@ def replay():
         "attach_similarity": Mock(side_effect=embed),
         "load_job_embedding_history": Mock(return_value={}),
         "_persist_job_results": persist,
+        "save_job_embedding_history": Mock(),
+        "create_feedback_token": Mock(return_value="fixture-token"),
+        "send_email_transport": Mock(return_value=(True, None)),
         "_finalize_run": Mock(),
         "_flush_llm_usage": Mock(),
         "SupabaseJobTracker": Mock(return_value=tracker),
@@ -92,7 +95,8 @@ def replay():
         stack.enter_context(patch.object(worker, "_discover_keys", side_effect=lambda name, *_: "mock" if name == "CEREBRAS_API_KEY" else ""))
         stack.enter_context(patch("pipeline.core_posting.fetch_posting_description", feed_reader))
         stack.enter_context(patch("pipeline.core_llm.call_llm_with_fallback", verdict))
-        worker._run_for_user(user, Mock(), worker._ApiCache(), dry_run=True)
+        # Exercise the persistence boundary with all writes and delivery stubbed.
+        worker._run_for_user(user, Mock(), worker._ApiCache(), dry_run=False)
 
     assert configs["_finalize_run"].call_args.kwargs["status"] == "success"
     confirmed, leads = persist.call_args.args[3:]

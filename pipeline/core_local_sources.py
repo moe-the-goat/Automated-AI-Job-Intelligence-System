@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 import pandas as pd
 
 from pipeline.logging_setup import get_logger
+from pipeline.run_mode import preview
 from pipeline.core_match import text
 from pipeline.core_ats import (
     extract_linkedin_handle,
@@ -467,10 +468,9 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
                 if not jobspy_res.empty:
                     save_progress()
 
-        ats_cache.save()
-        # Persist the careers-extraction cache too, so later ticks in the day
-        # reuse extractions instead of re-calling Gemini (see core_ats).
-        save_careers_cache()
+        if not preview.get():
+            ats_cache.save()
+            save_careers_cache()
 
     # Drop stale ATS listings (still 200 in the API but long abandoned) and
     # dead DDG URLs (404/410) before the AI sees them.

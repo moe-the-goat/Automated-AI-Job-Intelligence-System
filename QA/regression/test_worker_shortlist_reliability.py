@@ -154,8 +154,8 @@ def test_feedback_lookup_uses_the_checked_posting_and_skips_unreadable_jobs():
     preferences.assert_not_called()
 
 
-def run_worker_with_model_outage(recovery, *, dry_run=True, location=ROW["location"], persisted=7,
-                                 embed=None, history=None):
+def run_worker_with_model_outage(recovery, *, dry_run=False, location=ROW["location"], persisted=7,
+                                 embed=None, history=None, trigger="scheduled", used=0, empty=False):
     jobs = pd.DataFrame([
         {**ROW, "title": f"Backend Engineer {index}", "job_url": f"https://example.org/jobs/{index}",
          "location": location, "description": BODY, "description_completeness": "full"}
@@ -165,14 +165,15 @@ def run_worker_with_model_outage(recovery, *, dry_run=True, location=ROW["locati
     tracker.is_seen.return_value = False
     preferences = Mock(return_value="")
     config = {
-        "_runs_used_today": Mock(return_value=0),
+        "_runs_used_today": Mock(return_value=used),
         "_insert_run": Mock(return_value=1),
         "_set_next_run": Mock(),
         "_build_preferences_provider": Mock(return_value=(preferences, "digest")),
-        "_scrape_for_user": Mock(return_value=jobs),
+        "_scrape_for_user": Mock(return_value=jobs.iloc[:0] if empty else jobs),
         "load_blocked_companies": Mock(return_value=set()),
         "attach_similarity": Mock(side_effect=embed or (lambda frame, *_, **__: (frame, {}))),
         "load_job_embedding_history": Mock(return_value=history or {}),
+        "save_job_embedding_history": Mock(),
         "_persist_job_results": Mock(return_value=persisted),
         "_finalize_run": Mock(),
         "_flush_llm_usage": Mock(),
@@ -180,15 +181,69 @@ def run_worker_with_model_outage(recovery, *, dry_run=True, location=ROW["locati
         "send_email_transport": Mock(return_value=(True, None)),
         "SupabaseJobTracker": Mock(return_value=tracker),
     }
-    user = {"user_id": "test", "notification_email": "candidate@example.org", "cv_text": CV, "frequency_hours": 24}
+    user = {"user_id": "test", "notification_email": "candidate@example.org", "cv_text": CV,
+            "frequency_hours": 24, "next_run_at": "2026-12-20T07:00:00Z"}
     with patch.multiple(worker, **config):
         with patch.dict("os.environ", {
             "CEREBRAS_API_KEY": "fake", "GEMINI_API_KEY": "fake", "APP_BASE_URL": "https://app.example.org",
         }):
             with patch("pipeline.core_llm.call_llm_with_fallback", side_effect=RuntimeError("quota exhausted")):
                 with patch("pipeline.core_llm.call_gemini_verdict", side_effect=recovery) as gemini:
-                    worker._run_for_user(user, Mock(), worker._ApiCache(), dry_run=dry_run)
+                    worker._run_for_user(user, Mock(), worker._ApiCache(), dry_run=dry_run, trigger=trigger)
     return config, gemini.call_count, preferences.call_count
+
+
+def _assert_no_writes(config):
+    for name in ("_insert_run", "_set_next_run", "_persist_job_results", "_finalize_run",
+                 "save_job_embedding_history", "_flush_llm_usage", "create_feedback_token",
+                 "send_email_transport"):
+        config[name].assert_not_called()
+    tracker = config["SupabaseJobTracker"].return_value
+    tracker.mark_seen.assert_not_called()
+    tracker.save.assert_not_called()
+
+
+def test_dry_run_reaches_real_scoring_without_writing_or_sending():
+    for trigger in ("scheduled", "manual"):
+        config, recovered, _ = run_worker_with_model_outage(
+            lambda *_, **__: json.dumps(VERDICT), dry_run=True, trigger=trigger,
+            embed=lambda frame, *_, **__: (frame, dict.fromkeys(frame["job_url"], [1.0, 0.0])),
+        )
+        assert recovered == 7
+        _assert_no_writes(config)
+
+
+def test_dry_run_preserves_state_on_empty_or_failed_search():
+    for empty in (True, False):
+        config, attempted, _ = run_worker_with_model_outage(
+            RuntimeError("Gemini unavailable"), dry_run=True, empty=empty,
+        )
+        assert attempted == (0 if empty else 7)
+        _assert_no_writes(config)
+
+
+def test_manual_run_records_quota_and_delivery_but_preserves_schedule_even_on_failure():
+    for failed in (False, True):
+        recovery = RuntimeError("Gemini unavailable") if failed else lambda *_, **__: json.dumps(VERDICT)
+        config, attempted, _ = run_worker_with_model_outage(recovery, trigger="manual", used=1)
+        assert attempted == 7
+        config["_runs_used_today"].assert_called_once()
+        config["_insert_run"].assert_called_once()
+        assert config["_insert_run"].call_args.kwargs["trigger"] == "manual"
+        final = config["_finalize_run"].call_args.kwargs
+        assert final["status"] == ("failed" if failed else "success")
+        assert config["send_email_transport"].call_count == (0 if failed else 1)
+        config["_set_next_run"].assert_not_called()
+
+
+def test_exhausted_manual_and_preview_runs_neither_consume_slots_nor_change_due_time():
+    for trigger, dry_run in (("manual", False), ("manual", True), ("scheduled", True)):
+        config, _, _ = run_worker_with_model_outage(
+            None, trigger=trigger, dry_run=dry_run, used=worker.MAX_RUNS_PER_DAY,
+        )
+        config["_runs_used_today"].assert_called_once()
+        config["_scrape_for_user"].assert_not_called()
+        _assert_no_writes(config)
 
 
 def test_gemini_can_use_its_existing_budget_to_recover_the_best_failed_jobs():

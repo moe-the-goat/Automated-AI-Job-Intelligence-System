@@ -17,14 +17,13 @@ local_companies.py) rather than refactoring scraper.run_pipeline() so:
 
 CLI:
     python multi_user_runner.py                      # process all due users
-    python multi_user_runner.py --dry-run            # persist runs+results, no email
+    python multi_user_runner.py --dry-run            # preview only, no writes or email
     python multi_user_runner.py --user-id <uuid>     # process one specific user
     python multi_user_runner.py --skip-due-check     # ignore next_run_at gating
                                                        (use with --user-id for forced replays)
     python multi_user_runner.py --user-id <uuid> --skip-due-check --manual
                                                      # user "Run now": stamps the run
-                                                       manual + cancels today's scheduled
-                                                       tick (still bounded by the 2/day budget)
+                                                       manual and keeps the schedule (still bounded by the 2/day budget)
 
 Env (in addition to the scraper's existing secrets):
     SUPABASE_URL
@@ -90,7 +89,9 @@ from pipeline.core_supabase import (
     load_job_embedding_history,
     save_job_embedding_history,
 )
+from pipeline.run_mode import preview, search_mode
 from pipeline.core_feedback_supabase import (
+    count_feedback_entries,
     RAG_FEEDBACK_THRESHOLD,
     RAG_TOP_K,
     count_feedback_entries,
@@ -592,7 +593,8 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
 
 def _build_preferences_provider(user_id: str, feedback_embed_key: str):
     """Decide RAG vs digest for one user, return (preferences_for_callable, mode_label)."""
-    entry_count = ensure_feedback_embeddings(user_id, feedback_embed_key, min_entries=RAG_FEEDBACK_THRESHOLD)
+    entry_count = (count_feedback_entries(user_id) if preview.get() else
+                   ensure_feedback_embeddings(user_id, feedback_embed_key, min_entries=RAG_FEEDBACK_THRESHOLD))
 
     if entry_count >= RAG_FEEDBACK_THRESHOLD:
         embeddings = load_feedback_embeddings(user_id)
@@ -1243,6 +1245,7 @@ def _budget_allows_run(used: int, *, admin_override: bool = False) -> bool:
 
 
 @verdict_provider_run()
+@search_mode
 def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                   local_cache=None, trigger: str = "scheduled",
                   admin_override: bool = False, job_embed_cache=None,
@@ -1286,8 +1289,14 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         # Park a scheduled tick past today so the cron doesn't keep re-selecting
         # this user every hour for the rest of the day. A manual dispatch that
         # hits the cap simply no-ops (the user is told 0 runs left in the UI).
-        if trigger == "scheduled":
-            _set_next_run(client, user_id, _next_budget_day_start_utc())
+        if not dry_run and trigger == "scheduled":
+            # Resume at the first regular slot on or after the reset.
+            reset = _next_budget_day_start_utc()
+            anchor = user.get("next_run_at")
+            next_slot = _compute_next_run_anchored(
+                anchor, user["frequency_hours"], now=reset - timedelta(microseconds=1),
+            ) if _parse_iso(anchor) else reset
+            _set_next_run(client, user_id, next_slot)
         return
     if admin_override and used is not None and used >= MAX_RUNS_PER_DAY:
         logger.info(
@@ -1295,28 +1304,16 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             user_id, used, MAX_RUNS_PER_DAY,
         )
 
-    run_id = _insert_run(client, user_id, trigger=trigger)
-    if run_id is None:
-        logger.error("Could not create run row for %s — skipping.", user_id)
-        return False
+    run_id = None
+    if not dry_run:
+        run_id = _insert_run(client, user_id, trigger=trigger)
+        if run_id is None:
+            logger.error("Could not create run row for %s — skipping.", user_id)
+            return False
 
-    # Claim the user up front: push next_run_at to now + cadence BEFORE the slow
-    # pipeline runs, so a cron tick that overlaps this run won't re-select this
-    # user mid-flight (the workflow `concurrency` guard is the first line of
-    # defense; this is the data-layer backstop, e.g. for a manual dispatch that
-    # overlaps the schedule). On failure we pull it back to a short retry below.
-    #
-    # On a MANUAL run we additionally cancel today's still-pending scheduled
-    # tick: a manual run consumes one of the 2 daily slots, so if the user's
-    # next scheduled run is still later TODAY we push it past local midnight.
-    # This is what makes "manual now → today's scheduled one is cancelled"
-    # hold exactly, instead of the user getting an extra run. (If their cadence
-    # already lands tomorrow, next_run_at is left at the normal claim value.)
-    if trigger == "manual":
-        scheduled_next = _compute_next_run(user["frequency_hours"])
-        next_budget_day = _next_budget_day_start_utc()
-        _set_next_run(client, user_id, max(scheduled_next, next_budget_day))
-    else:
+    # Only the scheduled worker owns the cadence and failure retry time.
+    owns_schedule = not dry_run and trigger == "scheduled"
+    if owns_schedule:
         # Anchor the next run to the user's SCHEDULED time, not when this tick
         # actually fired — so a late fire (e.g. scheduled 10:00, fired 11:00)
         # keeps the next run at 10:00, instead of drifting it to 11:00.
@@ -1373,8 +1370,9 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         stats["scraped"] = int(len(global_jobs) + len(local_jobs))
         if global_jobs.empty and local_jobs.empty:
             logger.info("User %s: no jobs scraped this tick.", user_id)
-            _finalize_run(client, run_id, status="success", **stats)
-            tracker.save()
+            if not dry_run:
+                _finalize_run(client, run_id, status="success", **stats)
+                tracker.save()
             return
 
         # 3. Deterministic filters (tracker drops seen URLs first). Global jobs
@@ -1398,8 +1396,9 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
 
         if not filtered_parts:
             logger.info("User %s: 0 jobs survived the pre-filters.", user_id)
-            _finalize_run(client, run_id, status="success", **stats)
-            tracker.save()
+            if not dry_run:
+                _finalize_run(client, run_id, status="success", **stats)
+                tracker.save()
             return
         combined = _prepare_candidates(
             pd.concat(filtered_parts, ignore_index=True), user, experience_level,
@@ -1413,7 +1412,8 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             logger.info("Skipped %d cached missing descriptions before ranking.", before - len(combined))
         stats["filtered"] = int(len(combined))
         if combined.empty:
-            _finalize_run(client, run_id, status="success", **stats)
+            if not dry_run:
+                _finalize_run(client, run_id, status="success", **stats)
             return
 
         # 4. CV embedding pre-rank
@@ -1471,7 +1471,8 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
 
         # 5. Split into AI-eval set + lower-ranked
         if combined.empty:
-            _finalize_run(client, run_id, status="success", **stats)
+            if not dry_run:
+                _finalize_run(client, run_id, status="success", **stats)
             return
         top_n = max(1, int(user.get("ai_eval_top_n") or AI_EVAL_TOP_N))
         ai_set, lower_ranked = split_shortlist(combined, top_n, WILDCARD_COUNT, paths)
@@ -1526,6 +1527,10 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         # Attribute a duplicate to its winning copy, matching the saved order.
         unique = pd.concat([valid_top, lower_ranked, scored]).drop_duplicates("display_key")
         logger.info("Unique shortlist outcomes by source: %s", _source_yield(unique))
+        if dry_run:
+            logger.info("Preview only: %d confirmed, %d review leads. No results saved or emails sent.",
+                        len(valid_top), len(lower_ranked))
+            return
         # Published counts and email must reflect the durable result set.
         persisted = _persist_job_results(client, run_id, user_id, valid_top, lower_ranked)
         if persisted != len(valid_top) + len(lower_ranked):
@@ -1547,7 +1552,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 user_id, min_match, len(email_top), len(valid_top),
                 len(email_lower), len(lower_ranked),
             )
-        if not dry_run and (not email_top.empty or not email_lower.empty):
+        if not email_top.empty or not email_lower.empty:
             # W2: mint the tokenized feedback-page link for this (user, run).
             # APP_BASE_URL unset or token insert failing (e.g. migration 0012
             # not applied) degrades to the same email without a link — the
@@ -1583,9 +1588,6 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 email_error = str(_info)[:1000] if _info else "send returned not-ok"
                 logger.warning("User %s: email send failed — run success, email FAILED: %s",
                                user_id, email_error)
-        elif dry_run:
-            email_status = "skipped"
-            logger.info("User %s: --dry-run, email not sent.", user_id)
 
         kept_keys = set(valid_top.loc[~valid_top["posting_key"].isin(email_top["posting_key"]), "display_key"])
         if email_status == "sent":
@@ -1606,6 +1608,8 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
 
     except Exception as e:
         logger.error("User %s: pipeline crashed: %s\n%s", user_id, e, traceback.format_exc())
+        if dry_run:
+            return False
         _finalize_run(
             client, run_id, status="failed",
             error=f"{type(e).__name__}: {e}",
@@ -1613,7 +1617,8 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         )
         # Pull the claim back to a short retry so a transient failure recovers
         # well before the full cadence would have allowed.
-        _set_next_run(client, user_id, _compute_retry())
+        if owns_schedule:
+            _set_next_run(client, user_id, _compute_retry())
         tracker.save()
         return False
 
@@ -1621,7 +1626,11 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         # Flush this user's LLM/embedding usage tally to Supabase, attributed to
         # them, and reset for the next user. Runs on success AND failure so even
         # a crashed run's spent calls are counted. Never raises into the loop.
-        _flush_llm_usage(client, user_id, run_id)
+        if dry_run:
+            from pipeline.core_llm_usage import get_tracker
+            get_tracker().snapshot_and_reset()
+        else:
+            _flush_llm_usage(client, user_id, run_id)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1631,15 +1640,13 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
 def main(argv: Optional[list] = None) -> int:
     parser = argparse.ArgumentParser(description="Multi-user job-alerts worker (B7).")
     parser.add_argument("--dry-run", action="store_true",
-                        help="Persist runs+results to Supabase but do NOT send email.")
+                        help="Preview without saving data or sending email. Provider calls still consume quota.")
     parser.add_argument("--user-id", default=None,
                         help="Process only this user (UUID). Useful for onboarding / replays.")
     parser.add_argument("--skip-due-check", action="store_true",
                         help="Ignore preferences.next_run_at gating (use with --user-id).")
     parser.add_argument("--manual", action="store_true",
-                        help="Mark this run as a user-initiated manual dispatch "
-                             "(stamps run_trigger='manual' and cancels today's "
-                             "pending scheduled run). Use with --user-id.")
+                        help="Run now without altering the schedule. Requires --user-id.")
     parser.add_argument("--admin-override", action="store_true",
                         help="Admin forced run: bypass the 2/day budget cap. "
                              "Use with --user-id (ignored otherwise).")
@@ -1657,6 +1664,12 @@ def main(argv: Optional[list] = None) -> int:
                         help="Path to the shared local-jobs JSON. With --collect-local-only "
                              "it's the OUTPUT; otherwise it's READ instead of re-scraping.")
     args = parser.parse_args(argv)
+    if args.manual and not args.user_id:
+        parser.error("--manual requires --user-id")
+    if args.dry_run and args.collect_local_only:
+        parser.error("--collect-local-only writes a snapshot and cannot be used with --dry-run")
+    if args.manual:
+        args.skip_due_check = True
 
     configure_logging()
 
@@ -1725,12 +1738,7 @@ def main(argv: Optional[list] = None) -> int:
     if job_embed_cache:
         logger.info("Job-embedding cache: seeded %d entr%s from disk.",
                     len(job_embed_cache), "y" if len(job_embed_cache) == 1 else "ies")
-    # A manual dispatch targets exactly one user (--user-id); guard against
-    # --manual being passed for a whole-batch run, which would mis-stamp every
-    # scheduled tick as manual.
-    trigger = "manual" if (args.manual and args.user_id) else "scheduled"
-    if args.manual and not args.user_id:
-        logger.warning("--manual ignored: it requires --user-id. Treating as scheduled.")
+    trigger = "manual" if args.skip_due_check and args.user_id else "scheduled"
     # Admin override only makes sense for a single targeted user; a batch override
     # would let the whole cohort blow past the budget, which is never intended.
     admin_override = bool(args.admin_override and args.user_id)
@@ -1754,7 +1762,8 @@ def main(argv: Optional[list] = None) -> int:
 
     # Persist this tick's embeddings (seeded + newly computed) so the next tick
     # reuses them instead of re-embedding the same slowly-churning feed jobs.
-    save_job_embedding_cache(job_embed_cache)
+    if not args.dry_run:
+        save_job_embedding_cache(job_embed_cache)
 
     logger.info(
         "Multi-user runner: %d user(s), %d failed, %.1fs elapsed.",

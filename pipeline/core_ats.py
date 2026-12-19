@@ -44,6 +44,7 @@ import time
 from datetime import datetime, timezone
 
 from pipeline.logging_setup import get_logger
+from pipeline.run_mode import preview
 
 logger = get_logger(__name__)
 
@@ -875,7 +876,7 @@ def _gemini_structure_jobs(text_content, careers_url, company_name, gemini_api_k
     finally:
         # This stage can be killed at the collection deadline. Store each
         # completed extraction now, without billing it to the first job seeker.
-        if os.environ.get("JOB_ALERTS_SHARED_COLLECTION") == "1":
+        if not preview.get() and os.environ.get("JOB_ALERTS_SHARED_COLLECTION") == "1":
             try:
                 from pipeline.core_supabase import get_service_client
                 from pipeline.usage_store import flush_usage

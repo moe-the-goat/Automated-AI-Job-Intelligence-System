@@ -47,6 +47,7 @@ import math
 from datetime import datetime, timezone, timedelta
 
 from pipeline.logging_setup import get_logger
+from pipeline.run_mode import preview
 
 logger = get_logger(__name__)
 
@@ -207,7 +208,8 @@ def get_cv_embedding(cv_text, api_key):
     for key in keys:
         vec = _embed_text(genai.Client(api_key=key), cv_text)
         if vec is not None:
-            _write_cached_embedding(cv_text, vec)
+            if not preview.get():
+                _write_cached_embedding(cv_text, vec)
             return vec
     return None
 
