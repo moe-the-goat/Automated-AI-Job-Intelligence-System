@@ -108,6 +108,10 @@ _GEMINI_VERDICT_MODEL = "gemini-3.1-flash-lite"
 # a fallback. 1.5s gives the failing provider a moment to settle without
 # blocking the pipeline for minutes.
 _INTER_ATTEMPT_BACKOFF_SECONDS = 1.5
+# A single token-window reset can be worth waiting for. A stalled account
+# must not turn every candidate into a new unbounded delay.
+_MAX_GROQ_WAIT_SECONDS = 20.0
+_GROQ_WAIT_BUDGET_SECONDS = 60.0
 
 # Retry markers that justify trying the OTHER provider. Includes 5xx server
 # errors, rate limits, timeouts, and connection drops — all of which are
@@ -128,6 +132,9 @@ class _VerdictRun:
     blocked: set = field(default_factory=set)
     skipped_attempts: int = 0
     skipped_backoff: float = 0.0
+    groq_ready_at: dict = field(default_factory=dict, repr=False)
+    groq_waited: float = 0.0
+    groq_deferred: int = 0
 
     def skip(self, provider, key, backoff):
         if (provider, key) not in self.blocked:
@@ -139,6 +146,24 @@ class _VerdictRun:
     def block(self, provider, key):
         self.blocked.add((provider, key))
         logger.warning("[LLM %s] billing or hard quota rejected an account; skipping it for this run", provider)
+
+    def groq_wait(self, key, remaining):
+        """Return seconds to wait, or None to defer this throttled account."""
+        now = time.monotonic()
+        delay = self.groq_ready_at.get(key, 0) - now
+        if delay <= 0:
+            return 0.0
+        # Prefer a ready account in the existing plan. Never add attempts.
+        alternative = any(
+            (name, other) not in self.blocked and
+            (name != "Groq" or self.groq_ready_at.get(other, 0) <= now)
+            for name, _, other in remaining
+        )
+        if alternative or delay > min(_MAX_GROQ_WAIT_SECONDS, _GROQ_WAIT_BUDGET_SECONDS - self.groq_waited):
+            self.groq_deferred += 1
+            return None
+        self.groq_waited += delay
+        return delay
 
 
 _VERDICT_RUN = ContextVar("verdict_run", default=None)
@@ -154,6 +179,9 @@ def verdict_provider_run():
         yield scope
     finally:
         _VERDICT_RUN.reset(token)
+        if scope.groq_ready_at:
+            logger.info("Groq rate limits: %.1fs waited, %d planned calls deferred.",
+                        scope.groq_waited, scope.groq_deferred)
         if scope.blocked:
             logger.info(
                 "Verdict provider cooldown: %d blocked account(s), %d planned attempts skipped, "
@@ -176,6 +204,23 @@ def _is_hard_quota_error(exc):
         "daily quota", "daily limit", "daily rate limit", "monthly quota", "monthly limit",
         "_per_day", "perday",
     )) and (429 in statuses or bool(re.search(r"\b429\b|quota|exhausted", message)))
+
+
+def _groq_retry_delay(exc):
+    """Read a transient 429's explicit delay without treating token counts as seconds."""
+    response = getattr(exc, "response", None)
+    status = getattr(exc, "status_code", None) or getattr(response, "status_code", None)
+    message = str(exc).lower()
+    if str(status) != "429" and (status is not None or not re.search(r"(?:^|error code: |http )429\b", message)):
+        return 0.0
+    headers = getattr(response, "headers", None) or {}
+    header = str(headers.get("retry-after") or headers.get("Retry-After") or "").strip()
+    delay = float(header) if re.fullmatch(r"\d+(?:\.\d+)?", header) else 0.0
+    match = re.search(r"try again in (?:(\d+)m)?(\d+(?:\.\d+)?)(ms|s|m)\b", message)
+    if match:
+        seconds = float(match[1] or 0) * 60 + float(match[2]) * {"ms": .001, "s": 1, "m": 60}[match[3]]
+        delay = max(delay, seconds)
+    return delay
 
 
 def _is_retryable_error(exc):
@@ -521,14 +566,18 @@ def call_llm_with_fallback(prompt, cerebras_key, groq_key, max_attempts=4, label
         backoff = _INTER_ATTEMPT_BACKOFF_SECONDS if idx else 0
         if scope.skip(name, key, backoff):
             continue
+        cooldown = scope.groq_wait(key, providers[idx + 1:]) if name == "Groq" else 0.0
+        if cooldown is None:
+            continue
+        wait = max(cooldown, backoff if needs_backoff else 0)
         try:
-            if needs_backoff:
+            if wait:
                 logger.warning(
-                    "[LLM RETRY %d/%d] switching to %s after %.1fs for %s",
-                    idx + 1, max_attempts, name, _INTER_ATTEMPT_BACKOFF_SECONDS,
+                    "[LLM RETRY %d/%d] using %s after %.1fs for %s",
+                    idx + 1, max_attempts, name, wait,
                     label[:55],
                 )
-                time.sleep(_INTER_ATTEMPT_BACKOFF_SECONDS)
+                time.sleep(wait)
             else:
                 scope.skipped_backoff += backoff
             return fn(prompt, key)
@@ -553,6 +602,10 @@ def call_llm_with_fallback(prompt, cerebras_key, groq_key, max_attempts=4, label
                     "skipping Groq for this job; Cerebras will handle it: %s",
                     err_str,
                 )
+            elif name == "Groq" and (delay := _groq_retry_delay(e)):
+                scope.groq_ready_at[key] = time.monotonic() + delay
+                needs_backoff = False
+                logger.warning("[LLM Groq] HTTP 429 on attempt %d, account cooldown %.2fs", idx + 1, delay)
             elif _is_retryable_error(e):
                 logger.warning("[LLM %s] retryable error attempt %d: %s", name, idx + 1, err_str)
             else:

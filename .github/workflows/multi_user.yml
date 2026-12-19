@@ -53,6 +53,10 @@ on:
         options:
           - "true"
           - "false"
+      preview_public_key:
+        description: "Optional public key for a private, single-user dry-run report. Never enter a private key."
+        required: false
+        type: string
       skip_local_collection:
         description: "Run with global feeds if the shared local collector is unavailable."
         required: false
@@ -292,6 +296,7 @@ jobs:
           path: data
       - name: Run shard
         env:
+          PREVIEW_PUBLIC_KEY: ${{ github.event.inputs.user_id && github.event.inputs.preview_public_key || '' }}
           DRY_RUN: ${{ needs.gate.outputs.dry_run }}
           SKIP_LOCAL_COLLECTION: ${{ inputs.skip_local_collection }}
           TARGET_USER: ${{ github.event.inputs.user_id }}

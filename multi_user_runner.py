@@ -360,6 +360,7 @@ def _run_ai_loop(df, cv_text, *,
     leads, descriptions, eligibility_notes, match_notes, gap_notes, evidence = [], [], [], [], [], []
     description_qualities, locations, posting_urls = [], [], []
     failed_calls, verdicts_received, review_priorities, path_fits = [], [], [], []
+    explanations = []
     skip_categories = []
     prescreen_skipped = 0
 
@@ -384,6 +385,21 @@ def _run_ai_loop(df, cv_text, *,
                     description_cache=description_cache,
                 )
 
+        if not evaluated:
+            # Never copy exception messages, credentials or request bodies to the report.
+            detail = str(result.get("verdict", "")).lower()
+            reason = next((label for token, label in (
+                ("429", "Rate limit"), ("402", "Provider credit exhausted"),
+                ("quota", "Provider quota"), ("unavailable", "Provider accounts unavailable"),
+                ("timeout", "Provider timeout"), ("timed out", "Provider timeout"),
+                ("json", "Invalid model response"),
+            ) if token in detail), "Provider or evaluation error")
+            reasons = (reason + " before a verdict",)
+        elif not result.get("verdict_received"):
+            reasons = (result["verdict"],)
+        else:
+            reasons = result.get("blockers", ())
+        explanations.append(reasons)
         skip_categories.append(result.get("skip_category", "") if is_viable else "pre_screen")
         path_fits.append(result.get("path_fit", row.get("path_fit", True)))
         verdicts.append(result["verdict"])
@@ -414,6 +430,8 @@ def _run_ai_loop(df, cv_text, *,
                 provider, prescreen_skipped, len(df))
     logger.info("Posting descriptions (%s): %s", provider, dict(Counter(description_qualities)))
     out = df.copy()
+    out["blockers"] = explanations
+    out["review_provider"] = provider
     out['skip_category'] = skip_categories
     out['ai_verdict'] = verdicts
     out['match_percentage'] = match_pcts
@@ -479,7 +497,7 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
                 logger.warning("Indeed country unsupported for '%s'. Other boards: %s", term, remaining)
                 if not remaining:
                     continue
-                jobs = scrape_jobs(**{**options, "site_name": remaining})
+                jobs = scrape_jobs(**{**options, "site_name": remaining, "country_indeed": "USA"})
             if not jobs.empty and "site" in jobs.columns:
                 jobs = jobs.copy()
                 # Indeed returns the inline description attached to each job key.
@@ -1409,7 +1427,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             combined = enrich_shortlist_candidates(combined, paths, user["cv_text"], description_cache)
             before = len(combined)
             combined = evaluable_candidates(combined)
-            logger.info("Skipped %d cached missing descriptions before ranking.", before - len(combined))
+            logger.info("Skipped %d missing or non-English descriptions before ranking.", before - len(combined))
         stats["filtered"] = int(len(combined))
         if combined.empty:
             if not dry_run:
@@ -1487,7 +1505,9 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             description_cache=description_cache,
         )
         # 7. Lower-ranked — Gemini Flash Lite
-        retry_limit = 5 if ai_set["verdict_received"].any() else LOWER_RANKED_EVAL_LIMIT
+        # Recover failed higher-ranked roles before spending the remaining
+        # secondary budget on new candidates. Never increase the request cap.
+        retry_limit = LOWER_RANKED_EVAL_LIMIT
         retries = ai_set[ai_set["evaluation_failed"]].head(retry_limit)
         eval_slice = pd.concat([retries, lower_ranked], ignore_index=True).head(LOWER_RANKED_EVAL_LIMIT)
         if gemini_key and not eval_slice.empty:
@@ -1512,8 +1532,6 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             int((~scored["verdict_received"] & ~scored["evaluation_failed"]).sum()),
             int(scored["is_valid"].sum()), int(scored["review_lead"].sum()),
         )
-        if not stats["ai_evaluated"] and scored["evaluation_failed"].any():
-            raise RuntimeError("No AI provider returned a verdict for the shortlisted jobs.")
         scored["display_key"] = scored["verified_posting_url"].map(posting_key).replace("", pd.NA).fillna(scored["posting_key"])
         valid_top = (
             scored[scored["is_valid"]].sort_values("match_percentage", ascending=False, kind="stable")
@@ -1527,6 +1545,11 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         # Attribute a duplicate to its winning copy, matching the saved order.
         unique = pd.concat([valid_top, lower_ranked, scored]).drop_duplicates("display_key")
         logger.info("Unique shortlist outcomes by source: %s", _source_yield(unique))
+        if dry_run:
+            from pipeline.preview_report import show_report
+            show_report(scored, unique)
+        if not stats["ai_evaluated"] and scored["evaluation_failed"].any():
+            raise RuntimeError("No AI provider returned a verdict for the shortlisted jobs.")
         if dry_run:
             logger.info("Preview only: %d confirmed, %d review leads. No results saved or emails sent.",
                         len(valid_top), len(lower_ranked))
@@ -1672,6 +1695,11 @@ def main(argv: Optional[list] = None) -> int:
         args.skip_due_check = True
 
     configure_logging()
+    if args.dry_run and os.getenv("GITHUB_ACTIONS") == "true":
+        # Keep title/score pairs and provider exceptions out of public preview logs.
+        import logging
+        for module in ("pipeline.core_ai", "pipeline.core_llm"):
+            logging.getLogger(module).disabled = True
 
     # Normalize shard params defensively (a bad matrix value shouldn't crash).
     shard_count = args.shard_count if args.shard_count and args.shard_count > 0 else 1

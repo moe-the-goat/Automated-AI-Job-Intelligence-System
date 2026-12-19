@@ -446,3 +446,21 @@ Building it alone meant every silent bug was mine to find, every architecture ca
 If you are an engineer reading this and want to understand how the pipeline works, every module is documented inline and every shipped bug has a regression test pinning it down. If you are a recruiter or hiring manager looking for evidence of how I think about architecture, trade-offs, quality, and maintaining production software, this repository, together with its [web-app companion](https://github.com/moe-the-goat/job-alerts-app), is the most honest portfolio I can offer.
 
 Thank you for reading.
+
+### Inspect a search without saving it
+
+A local targeted preview prints the shortlisted roles, links, component scores and every failed confirmation check. Run it in a private terminal. It uses real provider quota. It does not write results or send mail.
+
+```sh
+python multi_user_runner.py --user-id USER_UUID --manual --dry-run
+```
+
+For GitHub Actions use a fresh key outside the checkout. Only the public key printed by the first command goes into the workflow. Keep the local key private. A targeted preview without a public key omits the detailed report.
+
+```sh
+python -m pipeline.preview_report keygen ~/job-preview.key
+gh workflow run multi_user.yml -f user_id=USER_UUID -f manual=true -f dry_run=true -f preview_public_key=PUBLIC_HEX
+gh run view RUN_ID --log | python -m pipeline.preview_report read ~/job-preview.key
+```
+
+The encrypted report travels in Actions logs. It covers shortlisted postings after retries, including skipped jobs and duplicates. Provider failures have no fit score. The report excludes CV excerpts and raw model responses. Earlier filters and jobs outside the review budget are not scored.

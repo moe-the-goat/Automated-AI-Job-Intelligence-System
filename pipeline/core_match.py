@@ -476,11 +476,30 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     result["review_priority"] = 0 if clearance else (
         1 + 2 * bool(route) + int(evidence) - int(bool(result["gap_note"]))
     )
-    result["is_valid"] = bool(
-        safe and has_link and plausible and state in {"eligible", "international"} and evidence
-        and row.get("path_fit", True) and row.get("type_fit", True)
-        and not result["gap_note"] and result["experience_fit"] >= 55
-    )
+    # The decision and the explanation share the same gates. Record every
+    # failing gate before path/type fallback text overwrites an empty gap.
+    gates = [
+        (safe, "Safety or employer reputation flag"),
+        (has_link, "No usable listing URL"),
+        (result["is_valid"], "Model declined technical or experience fit"),
+        (score >= 55, f"Combined fit {score} below 55"),
+        (result["tech_fit"] >= 55, f"Technical fit {result['tech_fit']} below 55"),
+        (result["experience_fit"] >= 55, f"Experience fit {result['experience_fit']} below 55"),
+        (state in {"eligible", "international"}, location_note),
+        (row.get("path_fit", True), "Selected career path not established"),
+        (row.get("type_fit", True), "Employment type unconfirmed"),
+        (not result["gap_note"], result["gap_note"]),
+    ]
+    if not complete:
+        gates.append((False, "Full description unavailable for evidence verification"))
+    elif not evidence:
+        gates.extend([
+            (role_quote, "Missing or unverifiable posting excerpt"),
+            (cv_quote, "Missing or unverifiable CV excerpt"),
+            (not (role_quote and cv_quote), "Verified excerpts lack specific common skills"),
+        ])
+    result["blockers"] = tuple(reason for passed, reason in gates if not passed)
+    result["is_valid"] = not result["blockers"]
     result["review_lead"] = bool(safe and has_link and plausible and state != "excluded" and not result["is_valid"])
     if not result["match_note"]:
         result["match_note"] = "The CV fit needs a closer look." if complete else "Full job description unavailable."

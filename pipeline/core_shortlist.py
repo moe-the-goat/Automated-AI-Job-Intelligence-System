@@ -3,6 +3,7 @@ import re
 
 import pandas as pd
 
+from pipeline.core_filter import _is_english_description
 from pipeline.core_match import classify_posting_location, mandatory_mismatch, text
 from pipeline.core_posting import posting_context, resolve_posting_description
 from pipeline.region_weighting import PATH_LABELS, matches_career_path
@@ -44,7 +45,7 @@ def shortlist_metadata(row, paths, body):
     }
 
 
-def _choose_coverage(pool, paths, budget):
+def _choose_coverage(pool, paths, budget, *, ready=None):
     """Reserve one result per route and path from a bounded share of slots."""
     chosen = []
     covered_paths = set()
@@ -53,7 +54,10 @@ def _choose_coverage(pool, paths, budget):
             return chosen
         candidates = [(index, paths) for index, hiring_route, paths in pool if hiring_route == route]
         if candidates:
-            index, matches = max(candidates, key=lambda item: len(set(item[1]) - covered_paths))
+            index, matches = max(candidates, key=lambda item: (
+                ready[item[0]] if ready is not None else False,
+                len(set(item[1]) - covered_paths),
+            ))
             chosen.append(index)
             covered_paths.update(matches)
     for path in paths:
@@ -119,10 +123,19 @@ def enrich_shortlist_candidates(frame, paths, cv_text, cache, *, limit=PREFETCH_
 
 
 def evaluable_candidates(frame):
-    """Keep unprobed roles and partial leads, skipping only known misses."""
-    if "_missing_body" not in frame:
-        return frame
-    return frame.loc[~frame["_missing_body"].eq(True)].reset_index(drop=True)
+    """Screen complete global bodies before embeddings, keeping unresolved roles."""
+    if "_missing_body" in frame:
+        frame = frame.loc[~frame["_missing_body"].eq(True)]
+    if {"origin", "_complete_source", "description"} <= set(frame.columns):
+        known = frame["origin"].eq("global") & frame["_complete_source"].eq(True)
+        if "job_url_direct" in frame:
+            # An employer page may supersede an aggregator's translation.
+            known &= ~frame["job_url_direct"].map(text).astype(bool)
+        if known.any():
+            keep = ~known
+            keep.loc[known] = frame.loc[known, "description"].map(_is_english_description)
+            frame = frame.loc[keep]
+    return frame.reset_index(drop=True)
 
 
 def split_shortlist(frame, top_n, wildcard_count, paths):
@@ -144,7 +157,10 @@ def split_shortlist(frame, top_n, wildcard_count, paths):
     # Leave the majority of the primary budget to overall ranking. Very small
     # budgets still have space to cover the routes represented in the pool.
     reserve_budget = min(top_n, max(min(top_n, len(_ROUTES)), top_n // 3))
-    reserved = _choose_coverage(pool, paths, reserve_budget)
+    # Covering multiple paths is only a tie-breaker within an evidence tier.
+    # A teaser cannot be approved until verified, even if its title fits twice.
+    ready = frame["_complete_source"].eq(True).tolist() if "_complete_source" in frame else None
+    reserved = _choose_coverage(pool, paths, reserve_budget, ready=ready)
     reserved_set = set(reserved)
     primary = reserved + [index for index in frame.index if index not in reserved_set][:top_n - len(reserved)]
     primary.sort()

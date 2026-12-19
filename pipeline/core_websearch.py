@@ -108,6 +108,11 @@ _ddg_failures = 0
 _ddg_resume_at = 0.0
 
 
+def search_paused() -> bool:
+    """Avoid sleeping for search requests skipped during a DDG outage."""
+    return not google_search_configured() and time.monotonic() < _ddg_resume_at
+
+
 def _ddg_search(query: str, max_results: int, timelimit: str = "w") -> List[Dict]:
     """Fallback: DuckDuckGo via `ddgs`. Normalized to the same shape. [] on failure."""
     global _ddg_failures, _ddg_resume_at
@@ -126,9 +131,11 @@ def _ddg_search(query: str, max_results: int, timelimit: str = "w") -> List[Dict
             return []
         _ddg_failures += 1
         if _ddg_failures >= _DDG_FAILURE_LIMIT:
-            _ddg_resume_at = time.monotonic() + _DDG_PAUSE_SECONDS
+            # Space out failed recovery probes. A successful one resets the backoff.
+            pause = _DDG_PAUSE_SECONDS * 2 ** min(3, _ddg_failures - _DDG_FAILURE_LIMIT)
+            _ddg_resume_at = time.monotonic() + pause
             logger.warning("Pausing DDG for %ds after %d failures. Other sources continue.",
-                           _DDG_PAUSE_SECONDS, _ddg_failures)
+                           pause, _ddg_failures)
         logger.warning("DDG search failed: %s", e)
         return []
     _ddg_failures = 0

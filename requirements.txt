@@ -10,3 +10,4 @@ openpyxl
 langdetect
 feedparser
 supabase
+PyNaCl>=1.5

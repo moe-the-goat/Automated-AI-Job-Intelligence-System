@@ -27,10 +27,12 @@ from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
 
 import pandas as pd
+import requests
 
 from pipeline.logging_setup import get_logger
 from pipeline.run_mode import preview
-from pipeline.core_match import text
+from pipeline.core_match import posting_key, text
+from pipeline.core_posting import clean_description, source_description
 from pipeline.core_ats import (
     extract_linkedin_handle,
     get_jobs_for_company as get_ats_jobs,
@@ -81,7 +83,7 @@ def extract_domain(url):
 # sequence bits and yields a millisecond timestamp.
 # Verified: 7397959444342575104 >> 22 = 1763830509824 ms -> 2025-11-22 UTC.
 _LINKEDIN_ACTIVITY_RE = re.compile(r"activity-(\d+)")
-_LINKEDIN_HANDLE_RE = re.compile(r"linkedin\.com/posts/([a-z0-9\-]+?)(?:_|/)")
+_LINKEDIN_HANDLE_RE = re.compile(r"^https://(?:[a-z0-9-]+\.)*linkedin\.com/posts/([a-z0-9-]+)(?:_|/)")
 
 
 def linkedin_post_date(url):
@@ -133,21 +135,22 @@ def ddg_search_for_jobs(company_name, domain, linkedin_handle=None):
 
     Uses `web_search` (Google Programmable Search when configured, else
     DuckDuckGo) so the local pipeline isn't reliant on IP-blockable scraping.
-    When `linkedin_handle` is provided, the LinkedIn query is the precise
-    site:linkedin.com/company/{handle}/posts form.
+    Search individual posts, then check their author against the known handle.
 
     Moved here from local_companies.py (2026-06-14 cleanup) so the multi-user
     path no longer reaches into the legacy single-user entry point.
     """
-    from pipeline.core_websearch import web_search
+    from pipeline.core_websearch import web_search, search_paused
     jobs_found = []
+    if search_paused():
+        return jobs_found
 
     short_name = company_name.split()[0] if len(company_name.split()) > 0 else company_name
 
     # 1. LinkedIn Posts (handle-precise when available, else name search).
     try:
         if linkedin_handle:
-            q1 = f'site:linkedin.com/company/{linkedin_handle}/posts (hiring OR vacancy OR "looking for" OR job)'
+            q1 = f'site:linkedin.com/posts "{company_name}" (hiring OR vacancy OR "looking for" OR job)'
             logger.info("Searching LinkedIn Posts (handle '%s') for: %s...", linkedin_handle, company_name)
         else:
             q1 = f'site:linkedin.com/posts {short_name} (hiring OR vacancy OR "looking for" OR job)'
@@ -168,7 +171,11 @@ def ddg_search_for_jobs(company_name, domain, linkedin_handle=None):
             if post_date < cutoff:
                 logger.info("Skipping old post for %s: posted %s", company_name, post_date.date())
                 continue
-            if not linkedin_handle_matches(link, company_name):
+            author = _LINKEDIN_HANDLE_RE.match(link.lower())
+            matches = (author and author[1] == linkedin_handle.lower()) if linkedin_handle else (
+                linkedin_handle_matches(link, company_name)
+            )
+            if not matches:
                 logger.info("Skipping unrelated post for %s: handle mismatch (%s)", company_name, link[:80])
                 continue
 
@@ -314,6 +321,79 @@ def _local_company_matches(expected, actual):
     return shorter == longer or (len(shorter) >= 4 and longer.startswith(shorter + " "))
 
 
+_NVIDIA_HOST = "https://nvidia.wd5.myworkdayjobs.com"
+_NVIDIA_SITE = "NVIDIAExternalCareerSite"
+_NVIDIA_API = f"{_NVIDIA_HOST}/wday/cxs/nvidia/{_NVIDIA_SITE}"
+
+
+def _nvidia_posting(info, path):
+    """Workday summaries can say '3 Locations'. Trust only verified details."""
+    url = f"{_NVIDIA_HOST}/{_NVIDIA_SITE}{path}"
+    if not isinstance(info, dict) or info.get("posted") is not True or info.get("canApply") is not True:
+        return None
+    req = text(info.get("jobReqId"))
+    if (not re.fullmatch(r"JR[0-9]+", req) or not re.search(rf"_{req}(?:-[0-9]+)?$", path)
+            or posting_key(info.get("externalUrl")) != url):
+        return None
+    country = info.get("country")
+    location = text(info.get("location"))
+    if (not isinstance(country, dict) or country.get("descriptor") != "Palestine"
+            or not location.startswith("Palestine, ")):
+        return None
+    date = _parse_job_date(info.get("startDate"))
+    now = datetime.now(timezone.utc)
+    if not date or not now - timedelta(days=ATS_MAX_AGE_DAYS) <= date <= now:
+        return None
+    row = {
+        "company": "NVIDIA", "title": text(info.get("title")), "job_url": url,
+        "location": location, "source": "ats_nvidia", "date_posted": date.isoformat(),
+        "description": clean_description(info.get("jobDescription")), "description_completeness": "full",
+        "job_type": {"Full time": "fulltime", "Part time": "parttime"}.get(info.get("timeType"), ""),
+    }
+    return row if row["title"] and source_description(row).quality == "source" else None
+
+
+def _nvidia_palestine_jobs():
+    """One public country search and at most ten first-party requisitions."""
+    deadline = time.monotonic() + 20
+    try:
+        response = requests.post(
+            _NVIDIA_API + "/jobs", timeout=(3, 5), allow_redirects=False,
+            json={"appliedFacets": {}, "offset": 0, "limit": 10, "searchText": "Palestine"},
+        )
+        if response.status_code != 200:
+            logger.warning("NVIDIA listings: HTTP %d", response.status_code)
+            return []
+        data = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("NVIDIA search failed: %s", type(exc).__name__)
+        return []
+    if not isinstance(data, dict) or not isinstance(data.get("jobPostings"), list):
+        return []
+    jobs, seen = [], set()
+    for listing in data["jobPostings"][:10]:
+        if time.monotonic() >= deadline:
+            break
+        path = text(listing.get("externalPath")) if isinstance(listing, dict) else ""
+        if path in seen or not re.fullmatch(r"/job/[\w-]+/[\w-]+_JR[0-9]+(?:-[0-9]+)?", path):
+            continue
+        seen.add(path)
+        try:
+            detail = requests.get(_NVIDIA_API + path, timeout=(3, 5), allow_redirects=False)
+            if detail.status_code in {401, 403, 429}:
+                logger.warning("NVIDIA detail: HTTP %d, stopping.", detail.status_code)
+                break
+            if detail.status_code != 200:
+                continue
+            payload = detail.json()
+            row = _nvidia_posting(payload.get("jobPostingInfo"), path) if isinstance(payload, dict) else None
+            if row:
+                jobs.append(row)
+        except (requests.RequestException, ValueError, TypeError) as exc:
+            logger.warning("NVIDIA detail failed: %s", type(exc).__name__)
+    return jobs
+
+
 _LOCAL_AREA = re.compile(
     r"(?:^|,\s*)(?:west bank|gaza strip|palestinian territories|state of palestine|palestine)$"
     r"|^(?:ramallah|nablus|rawabi|gaza city)$", re.I,
@@ -382,6 +462,17 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
             save_progress()
     except Exception as e:
         logger.warning("jobs.ps sweep failed: %s", e)
+
+    # Independent employer coverage remains available during board outages.
+    try:
+        direct = _nvidia_palestine_jobs()
+        logger.info("NVIDIA contributed %d verified Palestinian posting(s).", len(direct))
+        if direct:
+            stats["ats_jobs"] += len(direct)
+            raw_jobs.extend(direct)
+            save_progress()
+    except Exception as exc:
+        logger.warning("NVIDIA feed unavailable: %s", type(exc).__name__)
 
     regional_urls = set()
     try:

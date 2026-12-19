@@ -197,6 +197,7 @@ NEUTRAL_TRUST_MULTIPLIER = 1.00
 #    not negative, just unboosted. Those roles still ride the region weight.
 _AI_ROLE_PATTERNS = (
     r"\bai\s+(?:engineer|developer|scientist|intern|researcher|architect|lead)\b",
+    r"\b(?:ai|ml)\s+(?:platform|infrastructure)\s+engineer\b",
     r"\bartificial\s+intelligence\b",
     r"\bml\s+(?:engineer|ops|intern|developer|researcher|scientist)\b",
     r"\bmlops\b",
@@ -281,7 +282,7 @@ PATH_MATCH_WEIGHT = 1.20
 PATH_ROLE_PATTERNS = {
     "backend": (r"\bback[\s\-]?end\b", r"\bserver[\s\-]?side\b", r"\bapis?\b",
                 r"\bmicroservices?\b", r"\bnode(?:\.js)?\b", r"\bdjango\b",
-                r"\bfastapi\b", r"\bspring\b", r"\bpython\s+developer\b",
+                r"\bfastapi\b", r"\bspring\b", r"\bpython\s+developer\b", r"\bruby on rails\b",
                 r"\bsoftware\s+engineers?\b"),
     "frontend": (r"\bfront[\s\-]?end\b", r"\breact\b", r"\bvue\b", r"\bangular\b",
                  r"\bnext\.?js\b", r"\bui\s+(?:developer|engineer)\b",
@@ -304,7 +305,7 @@ PATH_ROLE_PATTERNS = {
            r"\bsdet\b", r"\bautomation\s+engineer\b"),
     "security": (r"\bsecurity\s+(?:engineer|analyst)\b", r"\bappsec\b", r"\binfosec\b",
                  r"\bpenetration\s+tester\b", r"\bcyber\s*security\b"),
-    "embedded": (r"\bembedded\b", r"\bfirmware\b", r"\brtos\b", r"\biot\b",
+    "embedded": (r"\bembedded\b", r"\bfirmware\b", r"\brtos\b", r"\biot\b", r"\blinux kernel engineer\b",
                  r"\bhardware\s+engineer\b"),
     "game": (r"\bgame\s+(?:developer|engineer|programmer)\b", r"\bunity\b",
              r"\bunreal\b", r"\bgameplay\b"),

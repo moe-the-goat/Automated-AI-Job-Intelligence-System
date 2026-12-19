@@ -174,6 +174,7 @@ def test_indeed_country_error_does_not_discard_other_configured_boards():
                 out = _scrape_for_user(user, _ApiCache())
     assert len(out) == 1
     assert jobspy.call_args.kwargs["site_name"] == ["linkedin"]
+    assert jobspy.call_args.kwargs["country_indeed"] == "USA"
 
 
 def test_worker_sends_leads_after_primary_outage_without_claiming_matches():
