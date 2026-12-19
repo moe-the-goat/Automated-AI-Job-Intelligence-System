@@ -7,8 +7,7 @@ Google Jobs consumes). That's the gold-standard source: stable, machine-readable
 title/company/location/description/dates, no fragile HTML scraping.
 
 Flow:
-  1. Fetch the listings page (https://www.jobs.ps/en/jobs) and pull the
-     /en/jobs/<slug>-<id> detail URLs.
+  1. Read the IT category and recent jobs, deduplicating by listing ID.
   2. Fetch each detail page, parse its <script type="application/ld+json">
      JobPosting block into a normalized job dict.
 
@@ -25,12 +24,15 @@ logged and skipped so one bad listing can't stop the run.
 """
 
 import re
+import time
+from urllib.parse import unquote, urlsplit
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Optional
 
 import requests
 from bs4 import BeautifulSoup
 from pipeline.core_match import is_internship
+from pipeline.region_weighting import matches_career_path
 from pipeline.core_posting import clean_description, job_postings, posting_expired, posting_records_for_url
 
 from pipeline.logging_setup import get_logger
@@ -39,20 +41,38 @@ logger = get_logger(__name__)
 
 
 BASE = "https://www.jobs.ps"
-LISTINGS_URL = f"{BASE}/en/jobs"
+LISTINGS_URL = f"{BASE}/en/categories/it-jobs"
+LATEST_URL = f"{BASE}/en/jobs/latest"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
-HTTP_TIMEOUT = 20
+HTTP_TIMEOUT = 8
+BOARD_SECONDS = 60
 
-_DETAIL_RE = re.compile(r'href="(https?://www\.jobs\.ps/en/jobs/[a-z0-9\-]+-\d+)"', re.IGNORECASE)
+_DETAIL_RE = re.compile(r"/en/jobs/[\w-]+-([0-9]+)/?")
 
 
 def extract_detail_urls(listings_html: str) -> List[str]:
     """Return the unique /en/jobs/<slug>-<id> detail URLs from a listings page."""
-    seen = []
-    for m in _DETAIL_RE.findall(listings_html or ""):
-        if m not in seen:
-            seen.append(m)
-    return seen
+    seen = {}
+    for link in BeautifulSoup(listings_html or "", "html.parser").select("a[href]"):
+        try:
+            parts = urlsplit(link["href"])
+        except ValueError:
+            continue
+        if parts.scheme not in {"", "http", "https"} or parts.netloc.lower() not in {"", "www.jobs.ps", "jobs.ps"}:
+            continue
+        path = unquote(parts.path)
+        match = _DETAIL_RE.fullmatch(path)
+        if match:
+            seen.setdefault(match[1], BASE + path.rstrip("/"))
+    return list(seen.values())
+
+
+def _tech_slug(url):
+    title = url.rsplit("/", 1)[-1].rsplit("-", 1)[0].replace("-", " ")
+    return matches_career_path(title) or re.search(
+        r"\b(?:ict|cybersecurity|it support|software|devops|مطور|مبرمج|برمجيات|تكنولوجيا معلومات)\b",
+        title, re.I,
+    ) is not None
 
 
 def _location_str(job_location) -> str:
@@ -65,6 +85,13 @@ def _location_str(job_location) -> str:
         if isinstance(addr, dict):
             parts = [addr.get("addressLocality"), addr.get("addressRegion"),
                      addr.get("addressCountry")]
+            # Jobs.ps puts the telephone code in the region field and adds
+            # its country to the generic "Remote Jobs" category. Neither
+            # identifies where an employer accepts remote applicants.
+            if parts[1] == "00970":
+                parts[1] = ""
+            if str(parts[0]).strip().casefold() == "remote jobs":
+                return "Remote"
             joined = ", ".join(p for p in parts if p and isinstance(p, str))
             if joined:
                 return joined
@@ -125,11 +152,12 @@ def parse_jobposting_ld(detail_html: str, url: str, lookback_days: int,
     else:
         job_type = "fulltime"
 
+    location = _location_str(posting.get("jobLocation"))
     return {
         "title": title,
         "company": company,
-        "location": _location_str(posting.get("jobLocation")),
-        "location_is_inferred": not posting.get("jobLocation"),
+        "location": location,
+        "location_is_inferred": location.casefold() in {"palestine", "remote"},
         "job_url": url,
         "description": description,
         "description_completeness": "full",
@@ -143,30 +171,44 @@ def parse_jobposting_ld(detail_html: str, url: str, lookback_days: int,
 def fetch_jobsps_jobs(lookback_days: int = 7, max_jobs: int = 40) -> List[Dict]:
     """Fetch recent jobs from jobs.ps. Never raises — returns [] on failure.
 
-    Pulls the listings page, then up to `max_jobs` detail pages, parsing each
-    one's JSON-LD JobPosting. The board is general (NGO-heavy), so `max_jobs`
-    is generous to ensure enough tech roles reach the AI after filtering.
+    The IT category misses some engineering roles listed on Latest Jobs.
+    Prioritize tech slugs from both, retaining ambiguous IT-category posts.
+    Stop starting new requests after the board budget or an access denial.
     """
     headers = {"User-Agent": USER_AGENT}
-    try:
-        resp = requests.get(LISTINGS_URL, headers=headers, timeout=HTTP_TIMEOUT)
-    except requests.RequestException as e:
-        logger.warning("jobs.ps listings fetch failed: %s", e)
-        return []
-    if resp.status_code != 200:
-        logger.warning("jobs.ps listings: HTTP %d", resp.status_code)
-        return []
-
-    urls = extract_detail_urls(resp.text)[:max_jobs]
+    deadline = time.monotonic() + BOARD_SECONDS
+    listings = {}
+    for index in (LISTINGS_URL, LATEST_URL):
+        try:
+            resp = requests.get(index, headers=headers, timeout=HTTP_TIMEOUT)
+        except requests.RequestException as e:
+            logger.warning("jobs.ps listings fetch failed: %s", e)
+            continue
+        if resp.status_code in (401, 403, 429):
+            logger.warning("jobs.ps listings: HTTP %d, stopping board collection.", resp.status_code)
+            return []
+        if resp.status_code != 200:
+            logger.warning("jobs.ps listings: HTTP %d", resp.status_code)
+            continue
+        for url in extract_detail_urls(resp.text):
+            if index == LISTINGS_URL or _tech_slug(url):
+                listings.setdefault(url.rsplit("-", 1)[1], url)
+    urls = sorted(listings.values(), key=lambda url: not _tech_slug(url))[:max_jobs]
     logger.info("jobs.ps: %d detail page(s) to fetch.", len(urls))
 
     jobs: List[Dict] = []
     for url in urls:
+        if time.monotonic() >= deadline:
+            logger.warning("jobs.ps time budget reached, preserving parsed listings.")
+            break
         try:
             d = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
         except requests.RequestException as e:
             logger.warning("jobs.ps detail fetch failed (%s): %s", url[:60], e)
             continue
+        if d.status_code in (401, 403, 429):
+            logger.warning("jobs.ps detail: HTTP %d, preserving parsed listings.", d.status_code)
+            break
         if d.status_code != 200:
             continue
         job = parse_jobposting_ld(d.text, url, lookback_days)

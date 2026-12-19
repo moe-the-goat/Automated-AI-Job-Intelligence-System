@@ -723,6 +723,10 @@ def _build_verdict_prompt(row, cv_text, description, learned_preferences="",
         )
 
     home_country = text(row.get("home_country")) or "Palestine"
+    area = text(row.get("hiring_scope"))
+    if len(area) > 250:
+        # Eligibility uses the full country list outside the model.
+        area = "Long country list; assessed separately from skill fit."
     cv = _prompt_excerpt(cv_text, 3400, 2100)
     job = description_for_prompt(description)
     posting_label = "Posting"
@@ -740,7 +744,7 @@ JOB:
 Title: {title}
 Company: {company}
 Listed workplace: {text(row.get("location")) or "Unspecified"}
-Published remote hiring area: {text(row.get("hiring_scope")) or "Unspecified"}
+Published remote hiring area: {area or "Unspecified"}
 Internship: {internship}
 {posting_label}:
 {job}
@@ -789,6 +793,11 @@ def _apply_india_scam_check(result, row, company):
     return result
 
 
+def _posting_skip(reason, category):
+    """Internal posting metadata, separate from the shared verdict schema."""
+    return dict(skipped_result(reason), skip_category=category)
+
+
 def _senior_requirement_skip(description, experience_level, title=""):
     """Post-fetch guard for entry-level users. The cheap pre-screen only sees the
     excerpt a source shipped; the full body is fetched here (URL-fetch fallback),
@@ -806,7 +815,7 @@ def _senior_requirement_skip(description, experience_level, title=""):
         "[SKIP] %-55s -> senior experience requirement in full description (%s)",
         str(title)[:55], phrase,
     )
-    return skipped_result(f"senior experience requirement in full description ({phrase})"), True
+    return _posting_skip(f"senior experience requirement in full description ({phrase})", "seniority"), True
 
 
 def _prepare_posting(row, experience_level, description_cache, cv_text=""):
@@ -818,17 +827,17 @@ def _prepare_posting(row, experience_level, description_cache, cv_text=""):
 
     if posting.quality in {"closed", "missing"}:
         reason = "The posting has expired." if posting.quality == "closed" else "Job description unavailable."
-        return row, posting.body, skipped_result(reason)
+        return row, posting.body, _posting_skip(reason, posting.quality)
     body = posting.body if posting.quality in {"verified", "source"} else ""
     if blocker := mandatory_mismatch(row, body, cv_text):
-        return row, posting.body, skipped_result(blocker)
+        return row, posting.body, _posting_skip(blocker, "mandatory")
     if body and row.get("origin") == "global" and not _is_english_description(body):
-        return row, posting.body, skipped_result("The job description is non-English.")
+        return row, posting.body, _posting_skip("The job description is non-English.", "language")
     skip = _senior_requirement_skip(body, experience_level, row.get("title", ""))
     if skip is not None:
         return row, posting.body, skip[0]
     state, evidence = posting_eligibility(row, body, text(row.get("home_country")) or "Palestine")
-    return row, posting.body, skipped_result(evidence) if state == "excluded" else None
+    return row, posting.body, _posting_skip(evidence, "location") if state == "excluded" else None
 
 
 def _attach_posting(result, row, description):

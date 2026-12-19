@@ -10,7 +10,7 @@ to both at once).
 raw job dicts (un-filtered, un-AI'd) tagged with `source`:
     * Per-company ATS  (Greenhouse/Lever/Ashby/Workable/Workday + Jina fallback)
     * Per-company DDG  (LinkedIn posts + careers pages, via core_websearch)
-    * Per-company JobSpy (LinkedIn, name-matched)
+    * Regional and per-company JobSpy (LinkedIn)
     * Public Telegram channels  (t.me/s web preview)
     * jobs.ps  (JSON-LD JobPosting)
 Then runs the ghost-listing HEAD-probe to drop dead DDG URLs.
@@ -313,6 +313,31 @@ def _local_company_matches(expected, actual):
     return shorter == longer or (len(shorter) >= 4 and longer.startswith(shorter + " "))
 
 
+_LOCAL_AREA = re.compile(
+    r"(?:^|,\s*)(?:west bank|gaza strip|palestinian territories|state of palestine|palestine)$"
+    r"|^(?:ramallah|nablus|rawabi|gaza city)$", re.I,
+)
+
+
+def _regional_linkedin_jobs(search, lookback_days):
+    """Discover employers outside the spreadsheets. LinkedIn sometimes resolves
+    'State of Palestine' to Iowa, so always verify the result's actual area."""
+    jobs = {}
+    for location, term in (("Ramallah", "software"), ("Ramallah", "data"), ("Gaza Strip", "software")):
+        try:
+            results = search(
+                site_name=["linkedin"], search_term=term, location=location,
+                distance=100, results_wanted=10, hours_old=lookback_days * 24,
+            )
+            for row in results.to_dict("records"):
+                url = text(row.get("job_url"))
+                if url and _LOCAL_AREA.search(text(row.get("location"))):
+                    jobs.setdefault(url, {**row, "source": "linkedin_regional"})
+        except Exception as exc:
+            logger.warning("Regional LinkedIn search failed for %s: %s", location, type(exc).__name__)
+    return list(jobs.values())
+
+
 def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS, checkpoint=None):
     """Gather raw local-market jobs from every local source. Returns a list of dicts.
 
@@ -356,6 +381,19 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
             save_progress()
     except Exception as e:
         logger.warning("jobs.ps sweep failed: %s", e)
+
+    regional_urls = set()
+    try:
+        from jobspy import scrape_jobs
+        regional = _regional_linkedin_jobs(scrape_jobs, lookback_days)
+        regional_urls = {job["job_url"] for job in regional}
+        logger.info("Regional LinkedIn contributed %d distinct listing(s).", len(regional))
+        if regional:
+            stats["jobspy_jobs"] += len(regional)
+            raw_jobs.extend(regional)
+            save_progress()
+    except Exception as exc:
+        logger.warning("Regional LinkedIn unavailable: %s", type(exc).__name__)
 
     companies_df = load_local_companies()
     if companies_df.empty:
@@ -415,11 +453,12 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
                 from jobspy import scrape_jobs  # lazy import
                 jobspy_res = scrape_jobs(
                     site_name=["linkedin"], search_term=company_name,
-                    location="State of Palestine", distance=100, results_wanted=5,
+                    location="Ramallah", distance=100, results_wanted=5,
                     hours_old=lookback_days * 24,
                 )
                 for _, j_row in jobspy_res.iterrows():
-                    if _local_company_matches(company_name, j_row.get("company")):
+                    if (text(j_row.get("job_url")) not in regional_urls
+                            and _local_company_matches(company_name, j_row.get("company"))):
                         raw_jobs.append(j_row.to_dict())
                         stats["jobspy_jobs"] += 1
             except Exception as e:

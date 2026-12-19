@@ -174,6 +174,18 @@ def fetch_careers_page(url):
 #      {title, company, location, job_url, description, job_type, date_posted}
 # ---------------------------------------------------------------------------
 
+def advertised_job_type(value):
+    """Map only explicit, unambiguous feed values to supported search preferences."""
+    if isinstance(value, list):
+        value = value[0] if len(value) == 1 else None
+    kind = re.sub(r"[-_ ]", "", str(value or "").casefold())
+    return {
+        "fulltime": "fulltime", "parttime": "parttime",
+        "intern": "internship", "internship": "internship",
+        "contract": "contract", "contractor": "contract",
+    }.get(kind)
+
+
 def _normalize_job(title, company, location, job_url, description, date_posted, job_type=None,
                    description_completeness="partial"):
     return {
@@ -216,9 +228,14 @@ def parse_greenhouse_payload(payload, company_name):
     """
     out = []
     for j in (payload or {}).get("jobs", []) or []:
+        if not isinstance(j, dict):
+            continue
         loc = ""
         if isinstance(j.get("location"), dict):
             loc = j["location"].get("name", "") or ""
+        employment = next((field.get("value") for field in j.get("metadata") or []
+                           if isinstance(field, dict) and field.get("name") in
+                           {"Employment Length", "Employment Type", "Job Type"}), None)
         out.append(_normalize_job(
             title=j.get("title", ""),
             company=company_name,
@@ -226,6 +243,7 @@ def parse_greenhouse_payload(payload, company_name):
             job_url=j.get("absolute_url", ""),
             description=_clean_greenhouse_content(j.get("content", "")),
             description_completeness="full",
+            job_type=advertised_job_type(employment),
             date_posted=j.get("updated_at", "") or j.get("first_published", ""),
         ))
     return out
@@ -357,14 +375,12 @@ def parse_ashby_payload(payload, company_name):
     """
     out = []
     for j in (payload or {}).get("jobs", []) or []:
-        if not isinstance(j, dict):
+        if not isinstance(j, dict) or j.get("isListed") is False:
             continue
         # Ashby usually exposes a plain string `location` but sometimes nests it.
         loc = j.get("location", "")
         if isinstance(loc, dict):
             loc = loc.get("name", "") or ""
-        emp_type = (j.get("employmentType", "") or "").lower()
-        job_type = "internship" if "intern" in emp_type else "fulltime"
         out.append(_normalize_job(
             title=j.get("title", ""),
             company=company_name,
@@ -373,7 +389,7 @@ def parse_ashby_payload(payload, company_name):
             description=j.get("descriptionPlain", "") or j.get("descriptionHtml", "") or "",
             description_completeness="full",
             date_posted=j.get("publishedAt", "") or j.get("updatedAt", ""),
-            job_type=job_type,
+            job_type=advertised_job_type(j.get("employmentType")),
         ))
     return out
 
@@ -886,6 +902,62 @@ def extract_jobs_via_jina(careers_url, company_name, gemini_api_key,
                                   source_label="Jina", model=model)
 
 
+def _attach_careers_evidence(html, careers_url, jobs):
+    """Recover employer links discarded by plain-text extraction, without more HTTP."""
+    from bs4 import BeautifulSoup
+    from urllib.parse import urljoin, urlsplit
+
+    soup = BeautifulSoup(html, "html.parser")
+    links = {}
+    for anchor in soup.select("a[href]"):
+        href = anchor["href"].strip()
+        if not href or href.startswith(("#", "?")):
+            continue
+        try:
+            url = urljoin(careers_url, href)
+            target = urlsplit(url)
+            if (target.scheme != "https" or target.netloc != urlsplit(careers_url).netloc
+                    or not re.search(r"/(?:careers|jobs|o|vacancies)/[^/]+", target.path, re.I)
+                    or target.path.rstrip("/") == urlsplit(careers_url).path.rstrip("/")):
+                continue
+        except ValueError:
+            continue
+        for label in [anchor.get_text(" ", strip=True), *anchor.stripped_strings]:
+            links.setdefault(" ".join(label.casefold().split()), set()).add(url)
+    for job in jobs:
+        title = " ".join(job["title"].casefold().split())
+        urls = links.get(title, set())
+        if len(urls) == 1 and len(title) >= 8:
+            job["job_url"] = next(iter(urls))
+            job["source"] = "careers_summary"
+
+
+def _itg_openings(html, careers_url, company):
+    """Match each ITG listing to its own dialog, never the surrounding board."""
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(html, "html.parser")
+    jobs = []
+    for card in soup.select("a[data-target^='#']"):
+        title = card.select_one("h3")
+        location = card.select_one(".location p")
+        dialogs = soup.find_all(id=card["data-target"][1:])
+        if not title or not location or len(dialogs) != 1:
+            continue
+        heading = dialogs[0].select_one(".modal-title")
+        body = dialogs[0].select_one(".modal-body")
+        name = title.get_text(" ", strip=True)
+        if not body or not heading or heading.get_text(" ", strip=True) != name:
+            continue
+        description = body.get_text("\n", strip=True)
+        if len(description.split()) < 12:
+            continue
+        job = _normalize_job(name, company, location.get_text(" ", strip=True),
+                             careers_url, description, "", description_completeness="full")
+        job.update(source="careers_page", employer_dialog=True)
+        jobs.append(job)
+    return jobs
+
+
 def extract_jobs_from_careers_page(careers_url, company_name, gemini_api_key,
                                    html=None, model="gemini-3.1-flash-lite"):
     """Two-tier fallback for careers pages with no detectable ATS.
@@ -917,10 +989,17 @@ def extract_jobs_from_careers_page(careers_url, company_name, gemini_api_key,
         html = fetch_careers_page(careers_url)
 
     jobs = []
+    if html and careers_url.rstrip("/") == "https://www.itgsoftware.com/careers":
+        jobs = _itg_openings(html, careers_url, company_name)
+        if jobs:
+            careers_cache_set(careers_url, jobs)
+            return jobs
     bs_text = extract_text_from_html(html)
     if len(bs_text) >= BS_MIN_USEFUL_CHARS:
         jobs = _gemini_structure_jobs(bs_text, careers_url, company_name, gemini_api_key,
                                       source_label="BS4", model=model)
+        if jobs and html:
+            _attach_careers_evidence(html, careers_url, jobs)
         page_text = " ".join(bs_text.casefold().split())
         for job in jobs:
             title = " ".join(job["title"].casefold().split())
@@ -944,6 +1023,56 @@ def extract_jobs_from_careers_page(careers_url, company_name, gemini_api_key,
 # 6. Public entry point — used by local_companies.py
 # ---------------------------------------------------------------------------
 
+def _asal_openings(company):
+    """Use the employer's public Recruitee feed before summarizing its board."""
+    from datetime import datetime, timezone
+    import requests
+    from pipeline.core_posting import clean_description
+
+    try:
+        response = requests.get("https://careers.asaltech.com/api/offers/", timeout=6)
+        response.raise_for_status()
+        offers = response.json()["offers"]
+        if not isinstance(offers, list):
+            return None
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        logger.warning("ASAL feed unavailable; using careers page fallback")
+        return None
+
+    jobs = []
+    for offer in offers:
+        if not isinstance(offer, dict) or offer.get("status") != "published":
+            continue
+        url = str(offer.get("careers_url") or "")
+        if not re.fullmatch(r"https://careers[.]asaltech[.]com/o/[a-zA-Z0-9_-]+/?", url):
+            continue
+        if offer.get("close_at"):
+            try:
+                close = datetime.fromisoformat(str(offer["close_at"]).replace(" UTC", "+00:00"))
+                if close <= datetime.now(timezone.utc):
+                    continue
+            except (TypeError, ValueError):
+                continue
+        title = offer.get("title")
+        if not title:
+            continue
+        body = clean_description(offer.get("description"))
+        requirements = clean_description(offer.get("requirements"))
+        kind = str(offer.get("employment_type_code") or "").split("_")[0]
+        job = _normalize_job(
+            title, company, offer.get("location"), url,
+            "\n".join(filter(None, [body, requirements])),
+            str(offer.get("published_at") or "")[:10],
+            kind if kind in {"fulltime", "parttime", "internship", "contract"} else None,
+            "full" if body and requirements else "partial",
+        )
+        job.update(source="ats_asal", is_remote=bool(offer.get("remote")))
+        if job["is_remote"] and offer.get("country"):
+            job["hiring_scope"] = offer["country"]
+        jobs.append(job)
+    return jobs
+
+
 def get_jobs_for_company(company_name, careers_url, cache=None,
                          gemini_api_key=None, jina_fallback=False):
     """Detect (if needed) the ATS for one company and return its current jobs.
@@ -959,6 +1088,10 @@ def get_jobs_for_company(company_name, careers_url, cache=None,
     Side effect: when this triggers a fresh detection, the cache is updated
     in memory. Callers should `cache.save()` once at the end of the run.
     """
+    if str(careers_url).rstrip("/") == "https://careers.asaltech.com":
+        openings = _asal_openings(company_name)
+        if openings is not None:
+            return openings
     cache = cache if cache is not None else AtsCache()
     cached = cache.get(company_name)
 
