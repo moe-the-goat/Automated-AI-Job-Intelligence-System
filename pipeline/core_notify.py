@@ -670,14 +670,22 @@ def format_match_digest(matches, leads, feedback_url=None, today=None, *, saved_
 
     # Preserve ranking within each group. Review leads never become matches
     # solely because their listed workplace is compatible.
+    from pipeline.retrieval import still_hiring_label
+    fresh = [r for r in matches if not still_hiring_label(r)]
+    open_matches = [r for r in matches if still_hiring_label(r)]
+    open_leads = [r for r in leads if still_hiring_label(r)]
     located, uncertain = [], []
     for lead in leads:
+        if still_hiring_label(lead):
+            continue
         bucket = located if lead.get("logistics_fit") in (75, 100) else uncertain
         bucket.append(lead)
     sections = (
-        ("Internships", [r for r in matches if is_internship(r)]),
-        ("Jobs", [r for r in matches if not is_internship(r)]),
+        ("Internships", [r for r in fresh if is_internship(r)]),
+        ("Jobs", [r for r in fresh if not is_internship(r)]),
+        ("Still hiring · Matches", open_matches),
         ("Worth checking · Workplace identified", located),
+        ("Still hiring · Worth checking", open_leads),
         ("Worth checking · Verify hiring location", uncertain),
     )
     count = len(matches)
@@ -712,6 +720,7 @@ def format_match_digest(matches, leads, feedback_url=None, today=None, *, saved_
             if note == "The CV fit needs a closer look.":
                 note = "No direct CV overlap verified."
             details = [
+                still_hiring_label(row),
                 text(row.get("eligibility_note")),
                 f"From the posting · {excerpt}" if excerpt else "",
                 text(row.get("gap_note")),
@@ -724,7 +733,7 @@ def format_match_digest(matches, leads, feedback_url=None, today=None, *, saved_
             badge = _fit_badge(row)
             if jobs is uncertain:
                 badge = "Location unconfirmed · " + badge
-            elif jobs is located:
+            elif jobs is located or jobs is open_leads:
                 badge = "Review requirements · " + badge
             action = "Employer careers page" if row.get("source") == "careers_page" else "View posting"
             plain.extend((f"\n{title} · {badge}", line, *details))

@@ -9,6 +9,7 @@ _SUMMARY = re.compile(
     r"Shortlist: \d+ candidates, \d+ verdicts, \d+ provider failures, \d+ skipped, "
     r"\d+ matches, \d+ review leads before deduplication\."
     r"|Preview only: \d+ confirmed, \d+ review leads\. No results saved or emails sent\."
+    r"|Unusable postings removed before selection: \d+"
     r"|(?:Primary|Secondary) missing descriptions replaced: \d+"
     r"|Multi-user runner: \d+ user\(s\), \d+ failed, [\d.]+s elapsed\."
 )

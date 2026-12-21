@@ -79,7 +79,7 @@ from pipeline.core_llm import verdict_provider_run
 from pipeline.core_match import is_internship, listing_key, mandatory_mismatch, posting_key, text as posting_text
 from pipeline.core_posting import clean_description, source_description
 from pipeline.core_shortlist import (
-    enrich_shortlist_candidates, evaluable_candidates, shortlist_metadata, split_shortlist, refill_missing,
+    enrich_shortlist_candidates, evaluable_candidates, shortlist_metadata, split_shortlist, refill_missing, prepare_reserve,
 )
 # Transport: Gmail SMTP (sends to any recipient, no domain needed). Replaced
 # Resend, which required a verified custom domain to reach arbitrary addresses.
@@ -92,6 +92,7 @@ from pipeline.core_supabase import (
     save_job_embedding_history,
 )
 from pipeline.run_mode import preview, search_mode, sample_preview
+from pipeline.retrieval import employer_windows, select_open_roles, hybrid_rank, still_hiring_label
 from pipeline.core_feedback_supabase import (
     count_feedback_entries,
     RAG_FEEDBACK_THRESHOLD,
@@ -405,7 +406,8 @@ def _run_ai_loop(df, cv_text, *,
         explanations.append(reasons)
         skip_categories.append(result.get("skip_category", "") if is_viable else "pre_screen")
         path_fits.append(result.get("path_fit", row.get("path_fit", True)))
-        verdicts.append(result["verdict"])
+        label = still_hiring_label(row)
+        verdicts.append("\n".join(filter(None, (label, result["verdict"]))))
         valid_mask.append(result["is_valid"])
         match_pcts.append(result["match_percentage"])
         tech_fits.append(result["tech_fit"])
@@ -489,7 +491,7 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
             is_remote=bool(search.get("is_remote", True)),
             results_wanted=int(search.get("results_wanted", 30)),
             hours_old=int(search.get("hours_old", 24)),
-            country_indeed=search.get("country_indeed", "USA"),
+            country_indeed=(search.get("country_indeed") or "USA") if "indeed" in sites else "USA",
         )
         try:
             try:
@@ -526,7 +528,8 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
         raw = api_cache.get(name, fetch_fn)
         if raw.empty:
             continue
-        filtered = filter_api_jobs(raw, hours_old=api_hours_old)
+        filtered = (employer_windows(raw, api_hours_old, filter_api_jobs) if name == "Employer ATS"
+                    else filter_api_jobs(raw, hours_old=api_hours_old))
         if not filtered.empty:
             all_dfs.append(filtered)
 
@@ -940,6 +943,7 @@ def _jobs_to_rows(df: pd.DataFrame, run_id: int, user_id: str, *, ai_evaluated: 
     for _, row in df.iterrows():
         description = str(row.get("description", "") or "")
         review_notes = "\n".join(filter(None, (
+            still_hiring_label(row),
             posting_text(row.get("eligibility_note")),
             posting_text(row.get("gap_note")),
             posting_text(row.get("match_note")),
@@ -1252,6 +1256,12 @@ def _apply_similarity_floor(df, job_embeddings, floor):
         drop_mask &= df["origin"].astype(str).str.lower() != "local"
     if "_complete_source" in df.columns and "path_fit" in df.columns:
         drop_mask &= df["_complete_source"] | ~df["path_fit"]
+    # A small, bounded rescue for strong lexical matches with verified
+    # workplace evidence. Never weaken the threshold for unsupported rows.
+    if {"_lexical", "has_location_evidence", "_complete_source", "path_fit"} <= set(df):
+        rescue = df.loc[drop_mask & df["_complete_source"] & df["path_fit"]
+                        & df["has_location_evidence"] & df["_lexical"].gt(0)]
+        drop_mask.loc[rescue.nlargest(3, "_lexical").index] = False
     if not drop_mask.any():
         return df
     return df[~drop_mask].reset_index(drop=True)
@@ -1426,6 +1436,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             pd.concat(filtered_parts, ignore_index=True), user, experience_level,
             blocked_companies=load_blocked_companies(user_id, client),
         )
+        combined = select_open_roles(combined, user["cv_text"], experience_level)
         description_cache = {}
         if not combined.empty:
             combined = enrich_shortlist_candidates(combined, paths, user["cv_text"], description_cache)
@@ -1469,6 +1480,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             combined, user["cv_text"], gemini_embed_key,
             job_embed_cache=job_embed_cache, paths=paths,
         )
+        combined = hybrid_rank(combined, user["cv_text"])
         complete_urls = set(combined.loc[combined["_complete_source"], "job_url"])
         trusted_embeddings = {url: vector for url, vector in job_embeddings.items() if url in complete_urls}
 
@@ -1497,6 +1509,11 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                     "User %s: similarity floor %.2f — sim [%.3f..%.3f] median %.3f; dropped %d/%d.",
                     user_id, SIMILARITY_FLOOR, sims.min(), sims.max(), sims.median(), dropped, before,
                 )
+
+        # Resolve absent bodies before truncation, including on thin days.
+        before = len(combined)
+        combined = prepare_reserve(combined, paths, user["cv_text"], description_cache)
+        logger.info("Unusable postings removed before selection: %d", before - len(combined))
 
         # 5. Split into AI-eval set + lower-ranked
         if combined.empty:

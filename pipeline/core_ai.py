@@ -762,7 +762,9 @@ Flag genuine scam or pay-to-apply signals as suspicious. Missing text alone is n
 Copy a literal phrase from the posting into role_evidence and a literal phrase demonstrating
 that same skill or work from the CV into cv_evidence. Copy the most relevant missing
 mandatory requirement into gap_evidence. A company's range of work, a team description,
-or an optional skill is not a mandatory qualification. Choose a specific skill or task
+routine background screening, or an optional skill is not a mandatory qualification.
+Quote the applicant's own work and a concrete duty. Preserve negations and numeric
+requirements, including written numbers. Choose a specific skill or task
 that occurs in BOTH documents. Copy the original words on each side without paraphrasing,
 joining fragments, or adding ellipses. Each must be contiguous and 8–170 characters.
 Use an empty string when evidence is unavailable. Compensation must be copied from the posting

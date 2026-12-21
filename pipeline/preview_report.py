@@ -10,6 +10,7 @@ import zlib
 from nacl.public import PrivateKey, PublicKey, SealedBox
 
 from pipeline.core_match import text, posting_key
+from pipeline.retrieval import still_hiring_label
 
 MARK = "JOB_PREVIEW_V1 "
 
@@ -29,6 +30,7 @@ def report_rows(scored, unique, *, min_match=0):
                 ("title", "company", "location", "source", "site", "review_provider", "description_quality", "evidence_source")}
         url = text(job.get("verified_posting_url")) or text(job.get("job_url"))
         info.update(status=status, url=url if posting_key(url) else "", blockers=reasons)
+        info["window"] = still_hiring_label(job) or "Current search"
         if scored_ok:
             info.update({k: int(job[k]) for k in ("match_percentage", "tech_fit", "experience_fit")})
             if status in {"confirmed", "review"}:
@@ -46,6 +48,8 @@ def render(rows):
         source = job["source"] or job["site"]
         heading = f"{job['status'].upper()} | {job['title']} | {job['company']} | {job['location']} | {source}"
         lines = [heading, job["url"]]
+        if job.get("window"):
+            lines.append(job["window"])
         if "match_percentage" in job:
             lines.append(f"Fit {job['match_percentage']}%, technical {job['tech_fit']}, experience {job['experience_fit']}")
             if job.get("delivery"):

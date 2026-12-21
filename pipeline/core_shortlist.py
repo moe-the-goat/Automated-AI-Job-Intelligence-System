@@ -142,6 +142,34 @@ def evaluable_candidates(frame):
     return frame.reset_index(drop=True)
 
 
+def prepare_reserve(frame, paths, cv, cache, *, limit=12):
+    """Resolve missing bodies before truncation, so the next candidate can compete.
+
+    Spend the existing refill probe budget on ranked rows even when there is
+    no overflow yet. Resolution uses the same cache as both evaluators.
+    """
+    if frame.empty or cache is None or not limit:
+        return frame
+    missing = [i for i, row in enumerate(frame.to_dict("records"))
+               if not row.get("_complete_source") and source_description(row).quality == "missing"]
+    if not missing:
+        return frame
+    # Prefer rows with an employer link. Stable ties follow hybrid rank.
+    subset = frame.iloc[missing].copy()
+    subset["_reserve_pos"] = missing
+    if "job_url_direct" in subset:
+        subset = subset.sort_values("job_url_direct", key=lambda s: s.map(lambda x: bool(text(x))),
+                                    ascending=False, kind="stable")
+    batch = subset.head(limit)
+    checked = enrich_shortlist_candidates(batch, paths, cv, cache, limit=limit)
+    checked = evaluable_candidates(checked)
+    replacements = {int(row.pop("_reserve_pos")): row for row in checked.to_dict("records")}
+    probed = set(batch["_reserve_pos"])
+    rows = [replacements.get(i, row) for i, row in enumerate(frame.to_dict("records"))
+            if i not in probed or i in replacements]
+    return pd.DataFrame(rows) if rows else frame.iloc[0:0]
+
+
 def refill_missing(selected, remaining, cache, limit=12):
     """Try exact listing and employer first. Replace misses only with full bodies.
 
@@ -190,7 +218,7 @@ def split_shortlist(frame, top_n, wildcard_count, paths):
     # country evidence. Keep the guaranteed route slots for verified routes.
     frame = frame.assign(_regional=frame["hiring_route"].eq("regional"))
     order = ["path_fit", "has_location_evidence", "_regional"]
-    order.extend(key for key in ("type_fit", "_complete_source") if key in frame)
+    order.extend(key for key in ("type_fit", "_complete_source", "_early") if key in frame)
     frame = frame.sort_values(order, ascending=False, kind="stable").drop(columns="_regional").reset_index(drop=True)
     if len(frame) <= top_n:
         return frame, frame.iloc[0:0]

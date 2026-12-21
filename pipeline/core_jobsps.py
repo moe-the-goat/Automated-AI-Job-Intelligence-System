@@ -25,6 +25,7 @@ logged and skipped so one bad listing can't stop the run.
 
 import re
 import time
+import xml.etree.ElementTree as ET
 from urllib.parse import unquote, urlsplit
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Optional
@@ -43,19 +44,19 @@ logger = get_logger(__name__)
 BASE = "https://www.jobs.ps"
 LISTINGS_URL = f"{BASE}/en/categories/it-jobs"
 LATEST_URL = f"{BASE}/en/jobs/latest"
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
+RSS_FEEDS = tuple(f"{BASE}/en/rss/jobs/{slug}-jobs" for slug in ("ramallah", "nablus", "AI-Big-Data"))
+USER_AGENT = "JobAlerts/1.0"
 HTTP_TIMEOUT = 8
 BOARD_SECONDS = 60
 
 _DETAIL_RE = re.compile(r"/en/jobs/[\w-]+-([0-9]+)/?")
 
 
-def extract_detail_urls(listings_html: str) -> List[str]:
-    """Return the unique /en/jobs/<slug>-<id> detail URLs from a listings page."""
+def _detail_links(links):
     seen = {}
-    for link in BeautifulSoup(listings_html or "", "html.parser").select("a[href]"):
+    for link in links:
         try:
-            parts = urlsplit(link["href"])
+            parts = urlsplit(link)
         except ValueError:
             continue
         if parts.scheme not in {"", "http", "https"} or parts.netloc.lower() not in {"", "www.jobs.ps", "jobs.ps"}:
@@ -65,6 +66,22 @@ def extract_detail_urls(listings_html: str) -> List[str]:
         if match:
             seen.setdefault(match[1], BASE + path.rstrip("/"))
     return list(seen.values())
+
+
+def extract_detail_urls(listings_html: str) -> List[str]:
+    anchors = BeautifulSoup(listings_html or "", "html.parser").select("a[href]")
+    return _detail_links(link["href"] for link in anchors)
+
+
+def extract_feed_urls(xml):
+    """RSS snippets are discovery only. Detail pages establish dates and fit."""
+    if len(xml) > 2_000_000 or "<!DOCTYPE" in xml:
+        return []
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return []
+    return _detail_links((item.findtext("link") or "").strip() for item in root.findall("./channel/item"))
 
 
 def _tech_slug(url):
@@ -177,7 +194,7 @@ def parse_jobposting_ld(detail_html: str, url: str, lookback_days: int,
     return job
 
 
-def fetch_jobsps_jobs(lookback_days: int = 7, max_jobs: int = 40) -> List[Dict]:
+def fetch_jobsps_jobs(lookback_days: int = 7, max_jobs: int = 40, *, include_rss=False) -> List[Dict]:
     """Fetch recent jobs from jobs.ps. Never raises — returns [] on failure.
 
     The IT category misses some engineering roles listed on Latest Jobs.
@@ -187,9 +204,12 @@ def fetch_jobsps_jobs(lookback_days: int = 7, max_jobs: int = 40) -> List[Dict]:
     headers = {"User-Agent": USER_AGENT}
     deadline = time.monotonic() + BOARD_SECONDS
     listings = {}
-    for index in (LISTINGS_URL, LATEST_URL):
+    indexes = (*RSS_FEEDS, LISTINGS_URL, LATEST_URL) if include_rss else (LISTINGS_URL, LATEST_URL)
+    for index in indexes:
+        if time.monotonic() >= deadline:
+            break
         try:
-            resp = requests.get(index, headers=headers, timeout=HTTP_TIMEOUT)
+            resp = requests.get(index, headers=headers, timeout=HTTP_TIMEOUT, allow_redirects=False)
         except requests.RequestException as e:
             logger.warning("jobs.ps listings fetch failed: %s", e)
             continue
@@ -199,7 +219,12 @@ def fetch_jobsps_jobs(lookback_days: int = 7, max_jobs: int = 40) -> List[Dict]:
         if resp.status_code != 200:
             logger.warning("jobs.ps listings: HTTP %d", resp.status_code)
             continue
-        for url in extract_detail_urls(resp.text):
+        if index in RSS_FEEDS:
+            urls = extract_feed_urls(resp.text)
+            logger.info("jobs.ps RSS %s: %d listing links.", index.rsplit("/", 1)[-1], len(urls))
+        else:
+            urls = extract_detail_urls(resp.text)
+        for url in urls:
             if index == LISTINGS_URL or _tech_slug(url):
                 listings.setdefault(url.rsplit("-", 1)[1], url)
     urls = sorted(listings.values(), key=lambda url: not _tech_slug(url))[:max_jobs]
@@ -211,7 +236,7 @@ def fetch_jobsps_jobs(lookback_days: int = 7, max_jobs: int = 40) -> List[Dict]:
             logger.warning("jobs.ps time budget reached, preserving parsed listings.")
             break
         try:
-            d = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
+            d = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT, allow_redirects=False)
         except requests.RequestException as e:
             logger.warning("jobs.ps detail fetch failed (%s): %s", url[:60], e)
             continue

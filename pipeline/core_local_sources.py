@@ -457,10 +457,10 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
         except Exception as e:
             logger.warning("Telegram sweep failed: %s", e)
 
-    # jobs.ps (JSON-LD).
+    # Jobs.ps RSS and listing indexes share a single JSON-LD detail budget.
     try:
         from pipeline.core_jobsps import fetch_jobsps_jobs
-        jobsps = fetch_jobsps_jobs(lookback_days=lookback_days)
+        jobsps = fetch_jobsps_jobs(lookback_days=lookback_days, include_rss=True)
         if jobsps:
             logger.info("jobs.ps contributed %d job(s).", len(jobsps))
             stats["jobsps_jobs"] = len(jobsps)

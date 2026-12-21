@@ -50,6 +50,7 @@ def skills(s):
 
 _INDIRECT = re.compile(
     r"\b(?:(?:our |my )?(?:clients?|customers?|partners?) (?:requires?|uses?|needs?|wanted|asked|used)|"
+    r"(?:our team|the team|my colleagues?|my teammates?) (?:built|developed|used|implemented)|"
     r"seeking|training in|want to learn|optional|nice to have|preferred)\b", re.I)
 _SKILLS_LIST = re.compile(r"^(?:technical )?(?:skills|technologies|languages|tools|stack)\s*:", re.I)
 
@@ -61,10 +62,12 @@ def positive(quote, source):
     # Preserve section boundaries when an excerpt lies on a single line.
     phrase = " ".join(quote.casefold().split())
     lines = [" ".join(line.casefold().split()) for line in source.splitlines()]
-    body = next((line for line in lines if phrase in line), " ".join(source.casefold().split()))
-    i = body.find(phrase)
-    if i < 0:
+    literal = re.compile(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)")
+    body = next((line for line in lines if literal.search(line)), " ".join(lines))
+    occurrence = literal.search(body)
+    if not occurrence:
         return False
+    i = occurrence.start()
     left = re.split(r"[.!?;]\s+", body[:i])[-1]
     right = re.split(r"[.!?;](?:\s+|$)", body[i + len(phrase):])[0]
     context = left + phrase + ("" if phrase.endswith((".", "!", "?")) else right)

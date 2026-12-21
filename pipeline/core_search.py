@@ -264,12 +264,25 @@ def fetch_international_employer_jobs():
         (fetch_ashby_jobs, "supabase", "Supabase"),
         (fetch_ashby_jobs, "trust-wallet", "Trust Wallet"),
         (fetch_lever_jobs, "coinmarketcap", "CoinMarketCap"),
+        (fetch_ashby_jobs, "ElevenLabs", "ElevenLabs"),
+        (fetch_ashby_jobs, "cohere", "Cohere"),
     ]
 
     def read_board(spec):
         fetch, token, company = spec
         try:
             rows = fetch(token, company)
+            if token in {"ElevenLabs", "cohere"}:
+                # Ashby uses primary "Remote" or "Middle East" labels alongside
+                # narrower secondary locations. Preserve both for eligibility.
+                rows = [
+                    row for row in rows
+                    if row.get("is_remote") is True
+                    and re.fullmatch(r"Remote|Middle East|MENA|EMEA|Palestine|Worldwide",
+                                     (row.get("location") or "").strip(), re.I)
+                    and row.get("title") and row.get("job_url")
+                    and not re.search(r"\btalent (?:network|pool|community)\b", row["title"], re.I)
+                ]
             global_remote_only = token in {"trust-wallet", "coinmarketcap"}
             if global_remote_only:
                 # Require both a global location and a remote work mode on
@@ -281,7 +294,7 @@ def fetch_international_employer_jobs():
                     and not re.search(r"\btalent (?:network|pool|community)\b", row.get("title") or "", re.I)
                 ]
             for row in rows:
-                row["source"] = f"ats_{token}"
+                row["source"] = f"ats_{token.lower()}"
                 # Only exact requisition labels count. EMEA or company-wide
                 # distributed work policies never imply worldwide eligibility.
                 if global_remote_only or re.fullmatch(
@@ -294,7 +307,7 @@ def fetch_international_employer_jobs():
             logger.warning("Unable to parse %s board: %s", company, exc)
             return []
 
-    # Two bounded waves instead of sequential requests. Preserve source order.
+    # Bound simultaneous requests and preserve source order.
     with ThreadPoolExecutor(max_workers=4) as pool:
         jobs = [job for rows in pool.map(read_board, boards) for job in rows]
     return pd.DataFrame(jobs)

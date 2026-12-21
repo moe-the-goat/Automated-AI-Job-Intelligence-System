@@ -245,7 +245,7 @@ def parse_greenhouse_payload(payload, company_name):
             description=_clean_greenhouse_content(j.get("content", "")),
             description_completeness="full",
             job_type=advertised_job_type(employment),
-            date_posted=j.get("updated_at", "") or j.get("first_published", ""),
+            date_posted=j.get("first_published") or j.get("updated_at", ""),
         ))
     return out
 
@@ -395,6 +395,13 @@ def parse_ashby_payload(payload, company_name):
             date_posted=j.get("publishedAt", "") or j.get("updatedAt", ""),
             job_type=advertised_job_type(j.get("employmentType")),
         ))
+        places = []
+        for item in j.get("secondaryLocations") or []:
+            place = item.get("location") or item.get("name") if isinstance(item, dict) else item
+            if isinstance(place, str) and place.strip():
+                places.append(place.strip())
+        if places:
+            out[-1]["secondary_locations"] = places
         if j.get("isRemote") is True and j.get("workplaceType") in ("Remote", None):
             out[-1]["is_remote"] = True
     return out

@@ -1,0 +1,60 @@
+from unittest.mock import patch
+import pandas as pd
+
+from pipeline.retrieval import employer_windows, select_open_roles, hybrid_rank
+from pipeline.core_filter import filter_api_jobs
+from pipeline.core_shortlist import prepare_reserve
+from pipeline.core_posting import PostingDescription
+from pipeline.core_notify import format_match_digest
+from pipeline.core_ats import parse_greenhouse_payload, parse_ashby_payload
+
+
+def job(i, body="Develop Python services with PostgreSQL"):
+    return dict(title="Junior Backend Developer", company="Example", posting_key=str(i),
+                job_url=f"https://example.org/jobs/{i}", home_country="Palestine",
+                source="ats_example", location="Remote", hiring_route="remote", path_matches=("backend",),
+                path_fit=True, type_fit=True, description=body, description_completeness="full",
+                _complete_source=bool(body), has_location_evidence=True)
+
+
+def test_open_window_uses_first_publication_and_requires_live_evidence():
+    now = pd.Timestamp.now(tz="UTC")
+    old = (now - pd.Timedelta(days=8)).isoformat()
+    parsed = parse_greenhouse_payload({"jobs": [{"first_published":old, "updated_at":now.isoformat()}]}, "Example")
+    assert parsed[0]["date_posted"] == old
+    raw = pd.DataFrame([dict(job(1), date_posted=old), dict(job(2), date_posted=now.isoformat()),
+                        dict(job(3), date_posted=old, has_location_evidence=False),
+                        dict(job(4), date_posted=old, path_fit=False),
+                        dict(job(5), date_posted=old, source="other")])
+    tagged = employer_windows(raw, 72, filter_api_jobs)
+    assert "still_hiring" not in raw
+    selected = select_open_roles(tagged, "Built Python systems", "entry")
+    assert selected.posting_key.tolist() == ["2","1"]
+    assert selected.still_hiring.tolist() == [False,True]
+    html, plain, _ = format_match_digest(selected.to_dict("records"), [])
+    assert "Still hiring" in html and "STILL HIRING" in plain
+    assert old[:10] in html and old[:10] in plain
+    assert plain.count("Junior Backend Developer") == 2
+
+
+def test_ashby_location_labels_retained():
+    rows = parse_ashby_payload({"jobs":[{"location":"Remote","secondaryLocations":[
+        {"location":"London"}, {"name":"Paris"}, "Berlin", None]}]}, "Example")
+    assert rows[0]["secondary_locations"] == ["London","Paris","Berlin"]
+
+
+def test_rank_fusion_only_uses_supported_terms_and_preserves_input():
+    raw = pd.DataFrame([job(1,"Build Java applications"), job(2), job(3,"Work with Ruby")])
+    assert hybrid_rank(raw, "Built Python and PostgreSQL systems").iloc[0].posting_key == "2"
+    assert hybrid_rank(raw, "Git").equals(raw)
+    assert "_lexical" not in raw
+    result = hybrid_rank(raw, "Built Java applications")
+    assert result.iloc[0].posting_key == "1"
+
+
+def test_thin_day_missing_body_resolved_before_selection_without_replacement():
+    rows = pd.DataFrame([job(1, ""), job(2), job(3, "")])
+    with patch("pipeline.core_shortlist.resolve_posting_description",
+               side_effect=[PostingDescription("", "missing"), PostingDescription("", "closed")]) as resolver:
+        ready = prepare_reserve(rows, ["backend"], "Python", {})
+    assert ready.posting_key.tolist() == ["2"] and resolver.call_count == 2
