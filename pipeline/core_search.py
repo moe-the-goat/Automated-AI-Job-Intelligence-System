@@ -197,8 +197,23 @@ def fetch_himalayas_jobs(limit=100):
             f"{base}/search?country=PS&sort=recent&q=engineer&seniority=Entry-level",
             f"{base}/search?country=PS&q=engineer&sort=recent",
             f"{base}?limit={min(limit, 20)}",
+            f"{base}/search?country=PS&q=developer&sort=recent&seniority=Entry-level",
+            f"{base}/search?country=PS&q=data&sort=recent&seniority=Entry-level",
+            f"{base}/search?country=PS&q=junior&sort=recent",
         ]))
-    merged = pd.concat(pages, ignore_index=True)
+    # Preserve the original feed order. Supplemental keyword searches return
+    # unrelated sales and operations jobs, so screen them before embedding.
+    from pipeline.core_posting import source_description
+    from pipeline.core_shortlist import candidate_path_matches
+    from pipeline.region_weighting import PATH_LABELS
+
+    def relevant(row):
+        description = source_description(row)
+        body = description.body if description.quality == "source" else ""
+        return bool(candidate_path_matches(row.get("title"), body, PATH_LABELS))
+
+    expanded = [row for page in pages[3:] for row in page.to_dict("records") if relevant(row)]
+    merged = pd.concat([*pages[:3], pd.DataFrame(expanded)], ignore_index=True)
     if merged.empty:
         return merged
     unique = merged.drop_duplicates("job_url").head(limit)

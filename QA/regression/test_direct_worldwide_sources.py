@@ -24,7 +24,9 @@ def test_palestine_search_preserves_general_feed_and_deduplicates_without_invent
 
     with patch("pipeline.core_search.requests.get", side_effect=get) as read:
         rows = fetch_himalayas_jobs().to_dict("records")
-    assert read.call_count == 3
+    assert read.call_count == 6
+    for query in ("q=developer", "q=data", "q=junior"):
+        assert any(query in call.args[0] for call in read.call_args_list)
     assert any("seniority=Entry-level" in call.args[0] for call in read.call_args_list)
     assert [r["job_url"] for r in rows] == [common["applicationLink"], "https://himalayas.app/jobs/3"]
     assert all(classify_posting_location(r)[0] == "unknown" for r in rows)
@@ -80,3 +82,18 @@ def test_direct_boards_use_requisition_level_evidence_and_isolate_outages():
     assert classify_posting_location(emea)[0] == "unknown" and emea["job_type_is_inferred"]
     assert global_job["job_type"] == "parttime" and global_job["source"] == "ats_supabase"
     assert classify_posting_location(global_job)[0] == "eligible"
+
+
+def test_extra_pages_keep_observability_but_not_unrelated_sales():
+    def get(url, **kwargs):
+        jobs = [
+            {"title": "Junior Software Developer - Observability", "applicationLink": "https://example.org/jobs/1"},
+            {"title": "Business Development Representative", "applicationLink": "https://example.org/jobs/2"},
+        ] if "q=developer" in url else []
+        response = Mock()
+        response.json.return_value = {"jobs": jobs}
+        return response
+
+    with patch("pipeline.core_search.requests.get", side_effect=get):
+        frame = fetch_himalayas_jobs()
+    assert list(frame.job_url) == ["https://example.org/jobs/1"]

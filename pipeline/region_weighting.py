@@ -299,7 +299,7 @@ PATH_ROLE_PATTERNS = {
                       r"\bbusiness\s+(?:intelligence|analyst)\b", r"\bbi\s+(?:analyst|developer)\b"),
     "data_engineering": (r"مهندس بيانات", r"\bdata\s+engineer\b", r"\betl\b", r"\bdata\s+pipelines?\b",
                          r"\b(?:data\s+)?warehouse\b", r"\bspark\b", r"\banalytics\s+engineer\b"),
-    "devops": (r"\bdevops\b", r"\bsre\b", r"\bsite\s+reliability\b",
+    "devops": (r"\bobservability\b", r"\bdevops\b", r"\bsre\b", r"\bsite\s+reliability\b",
                r"\bplatform\s+engineer\b", r"\bcloud\s+engineer\b",
                r"\binfrastructure\s+engineer\b", r"\bkubernetes\b"),
     "qa": (r"\bqa\b", r"\bquality\s+assurance\b", r"\btest\s+(?:engineer|automation)\b",

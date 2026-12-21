@@ -14,7 +14,7 @@ from pipeline.core_match import text, posting_key
 MARK = "JOB_PREVIEW_V1 "
 
 
-def report_rows(scored, unique):
+def report_rows(scored, unique, *, min_match=0):
     winners = set(unique["posting_key"])
     rows = []
     for job in scored.to_dict("records"):
@@ -31,6 +31,9 @@ def report_rows(scored, unique):
         info.update(status=status, url=url if posting_key(url) else "", blockers=reasons)
         if scored_ok:
             info.update({k: int(job[k]) for k in ("match_percentage", "tech_fit", "experience_fit")})
+            if status in {"confirmed", "review"}:
+                info["delivery"] = ("Included in digest" if info["match_percentage"] >= min_match
+                                    else f"Dashboard only (email minimum {min_match}%)")
             info["eligibility"] = text(job.get("eligibility_note"))
             if "Another listing" in info["eligibility"]:
                 info["related_listing"] = text(job.get("palestine_board_reference"))
@@ -45,6 +48,8 @@ def render(rows):
         lines = [heading, job["url"]]
         if "match_percentage" in job:
             lines.append(f"Fit {job['match_percentage']}%, technical {job['tech_fit']}, experience {job['experience_fit']}")
+            if job.get("delivery"):
+                lines.append(job["delivery"])
             if job.get("evidence_source"):
                 lines.append("CV evidence: " + job["evidence_source"])
             if job["eligibility"] and job["eligibility"] not in job["blockers"]:
@@ -55,8 +60,8 @@ def render(rows):
         print("\n".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", line) for line in lines), end="\n\n")
 
 
-def show_report(scored, unique):
-    rows = report_rows(scored, unique)
+def show_report(scored, unique, *, min_match=0):
+    rows = report_rows(scored, unique, min_match=min_match)
     if os.getenv("GITHUB_ACTIONS") != "true":
         if not os.getenv("CI"):
             render(rows)

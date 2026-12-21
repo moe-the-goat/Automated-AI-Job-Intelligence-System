@@ -668,10 +668,17 @@ def format_match_digest(matches, leads, feedback_url=None, today=None, *, saved_
     from html import escape
     from pipeline.core_match import is_internship, posting_key, text
 
+    # Preserve ranking within each group. Review leads never become matches
+    # solely because their listed workplace is compatible.
+    located, uncertain = [], []
+    for lead in leads:
+        bucket = located if lead.get("logistics_fit") in (75, 100) else uncertain
+        bucket.append(lead)
     sections = (
         ("Internships", [r for r in matches if is_internship(r)]),
         ("Jobs", [r for r in matches if not is_internship(r)]),
-        ("Worth checking", leads),
+        ("Worth checking · Workplace identified", located),
+        ("Worth checking · Verify hiring location", uncertain),
     )
     count = len(matches)
     stamp = (today or datetime.now(ZoneInfo("Asia/Jerusalem")).date()).strftime("%b %d")
@@ -705,8 +712,8 @@ def format_match_digest(matches, leads, feedback_url=None, today=None, *, saved_
             if note == "The CV fit needs a closer look.":
                 note = "No direct CV overlap verified."
             details = [
-                f"From the posting · {excerpt}" if excerpt else "",
                 text(row.get("eligibility_note")),
+                f"From the posting · {excerpt}" if excerpt else "",
                 text(row.get("gap_note")),
                 note,
                 text(row.get("compensation")) if row.get("compensation") != "Not stated" else "",
@@ -715,6 +722,10 @@ def format_match_digest(matches, leads, feedback_url=None, today=None, *, saved_
             url = text(row.get("verified_posting_url")) or text(row.get("job_url"))
             actionable = bool(posting_key(url))
             badge = _fit_badge(row)
+            if jobs is uncertain:
+                badge = "Location unconfirmed · " + badge
+            elif jobs is located:
+                badge = "Review requirements · " + badge
             action = "Employer careers page" if row.get("source") == "careers_page" else "View posting"
             plain.extend((f"\n{title} · {badge}", line, *details))
             if actionable:

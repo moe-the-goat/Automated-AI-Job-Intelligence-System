@@ -59,3 +59,28 @@ def test_graduate_replay_requires_real_evidence_and_preserves_uncertainty():
     assert not score(cv, role, row=dict(ROW, location="Remote, EMEA"),
                      experience_fit=30)["is_valid"]
     assert not score(cv, role + " You must live in Canada.", row=dict(ROW, location="Remote, EMEA"))["review_lead"]
+
+
+def test_attribute_skills_to_the_candidate_and_check_both_sides_of_quotes():
+    for extra in ("Our client requires PostgreSQL.", "Seeking PostgreSQL training."):
+        assert not score("Built a Python app. " + extra)["is_valid"]
+    assert not score("Built Power BI dashboards with PowerBI.", "Build Power BI and PowerBI reports.")["is_valid"]
+    assert not score("Python and PostgreSQL were never used.", cv_evidence="Python and PostgreSQL",
+                     role_evidence=BODY)["is_valid"]
+    assert not score("Used Git.", "Use Git.", cv_evidence="Used Git", role_evidence="Use Git")["is_valid"]
+    assert not score(body="Our customers use Python and PostgreSQL.",
+                     cv_evidence=CV, role_evidence="Python and PostgreSQL")["is_valid"]
+
+
+def test_active_work_and_optional_experience_are_not_false_blockers():
+    gap = "Experience in Go is optional"
+    assert score("I build Python and PostgreSQL applications.", BODY + " " + gap + ".", gap_evidence=gap)["is_valid"]
+    assert not score(body=BODY + " You must know Rust.", gap_evidence="You must know Rust")["is_valid"]
+
+
+def test_mixed_requirements_and_separate_skills_header():
+    gap = "Rust is required and Go is optional"
+    assert not score(body=BODY + " " + gap, gap_evidence=gap)["is_valid"]
+    cv = "Built APIs with Python"
+    role = "Develop APIs with Python"
+    assert score("Skills: Excel\n" + cv, role, cv_evidence=cv, role_evidence=role)["is_valid"]

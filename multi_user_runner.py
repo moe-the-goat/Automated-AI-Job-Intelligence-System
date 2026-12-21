@@ -78,7 +78,9 @@ from pipeline.core_notify import MATCH_DISPLAY_THRESHOLD, format_match_digest
 from pipeline.core_llm import verdict_provider_run
 from pipeline.core_match import is_internship, listing_key, mandatory_mismatch, posting_key, text as posting_text
 from pipeline.core_posting import clean_description, source_description
-from pipeline.core_shortlist import enrich_shortlist_candidates, evaluable_candidates, shortlist_metadata, split_shortlist
+from pipeline.core_shortlist import (
+    enrich_shortlist_candidates, evaluable_candidates, shortlist_metadata, split_shortlist, refill_missing,
+)
 # Transport: Gmail SMTP (sends to any recipient, no domain needed). Replaced
 # Resend, which required a verified custom domain to reach arbitrary addresses.
 from pipeline.core_email_smtp import send_email as send_email_transport
@@ -369,7 +371,6 @@ def _run_ai_loop(df, cv_text, *,
         is_viable, reason = quick_viability_check(row, experience_level=experience_level, legacy_geo=False)
         if not is_viable:
             prescreen_skipped += 1
-            logger.info("[SKIP] %-55s -> %s", str(row.get('title', ''))[:55], reason)
             result = skipped_result(reason)
             evaluated = True
         else:
@@ -390,7 +391,7 @@ def _run_ai_loop(df, cv_text, *,
             # Never copy exception messages, credentials or request bodies to the report.
             detail = str(result.get("verdict", "")).lower()
             reason = next((label for token, label in (
-                ("429", "Rate limit"), ("402", "Provider credit exhausted"),
+                ("429", "Rate limit"), ("402", "Provider billing or quota issue"),
                 ("quota", "Provider quota"), ("unavailable", "Provider accounts unavailable"),
                 ("timeout", "Provider timeout"), ("timed out", "Provider timeout"),
                 ("json", "Invalid model response"),
@@ -1453,6 +1454,8 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             _discover_keys("CEREBRAS_API_KEY", "MULTI_CEREBRAS_API_KEY"), shard_index, shard_count)
         groq_key = _shard_slice(
             _discover_keys("GROQ_API_KEY", "MULTI_GROQ_API_KEY"), shard_index, shard_count)
+        if os.getenv("VERDICT_GROQ_PRIMARY") == "true" and groq_key:
+            cerebras_key = ""
         # Gemini Flash Lite (lower-ranked verdicts) — rotated across accounts.
         gemini_key = _shard_slice(_discover_keys("GEMINI_API_KEY"), shard_index, shard_count)
         # Gemini embeddings (CV + job pre-rank) — its own account pool; the
@@ -1503,6 +1506,10 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         top_n = max(1, int(user.get("ai_eval_top_n") or AI_EVAL_TOP_N))
         ai_set, lower_ranked = split_shortlist(combined, top_n, WILDCARD_COUNT, paths)
 
+        before_refill = len(lower_ranked)
+        ai_set, lower_ranked = refill_missing(ai_set, lower_ranked, description_cache)
+        logger.info("Primary missing descriptions replaced: %d", before_refill - len(lower_ranked))
+
         # 6. Top section, reusing descriptions already checked before ranking.
         ai_set = _run_ai_loop(
             ai_set, user["cv_text"],
@@ -1519,6 +1526,13 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         retries = ai_set[ai_set["evaluation_failed"]].head(retry_limit)
         eval_slice = pd.concat([retries, lower_ranked], ignore_index=True).head(LOWER_RANKED_EVAL_LIMIT)
         if gemini_key and not eval_slice.empty:
+            # Keep failed primary retries in place. Fill secondary discovery
+            # slots only from candidates outside the existing secondary set.
+            new_count = len(eval_slice) - len(retries)
+            discovery, reserve = lower_ranked.iloc[:new_count], lower_ranked.iloc[new_count:]
+            discovery, unused = refill_missing(discovery, reserve, description_cache)
+            logger.info("Secondary missing descriptions replaced: %d", len(reserve) - len(unused))
+            eval_slice = pd.concat([retries, discovery], ignore_index=True)
             eval_slice = _run_ai_loop(
                 eval_slice, user["cv_text"],
                 provider="gemini",
@@ -1548,14 +1562,16 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         lower_ranked = scored[
             scored["review_lead"] & ~scored["display_key"].isin(valid_top["display_key"])
         ].sort_values(
-            ["path_fit", "review_priority", "match_percentage"], ascending=False, kind="stable"
+            ["path_fit", "logistics_fit", "review_priority", "has_cv_evidence", "match_percentage"], ascending=False, kind="stable"
         ).drop_duplicates("display_key")
         # Attribute a duplicate to its winning copy, matching the saved order.
         unique = pd.concat([valid_top, lower_ranked, scored]).drop_duplicates("display_key")
         logger.info("Unique shortlist outcomes by source: %s", _source_yield(unique))
+        configured_floor = user.get("min_match_percentage")
+        min_match = MATCH_DISPLAY_THRESHOLD if configured_floor is None else int(configured_floor)
         if dry_run:
             from pipeline.preview_report import show_report
-            show_report(scored, unique)
+            show_report(scored, unique, min_match=min_match)
         if not stats["ai_evaluated"] and scored["evaluation_failed"].any():
             raise RuntimeError("No AI provider returned a verdict for the shortlisted jobs.")
         if dry_run:
@@ -1573,8 +1589,6 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         # 9. Send email (skipped on --dry-run). Honor the user's min-match floor
         # for the EMAIL ONLY — every result is still persisted above, so the
         # dashboard shows the full set for review/feedback; the digest is curated.
-        configured_floor = user.get("min_match_percentage")
-        min_match = MATCH_DISPLAY_THRESHOLD if configured_floor is None else int(configured_floor)
         email_top = _filter_by_min_match(valid_top, min_match)
         email_lower = _filter_by_min_match(lower_ranked, min_match)
         if min_match > 0:

@@ -281,6 +281,10 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
     # A company headquarters or general preference isn't a location requirement.
     # A publisher's finite remote list, or a location label consisting solely of
     # recognized countries, is stronger evidence than a search query's country.
+    # Geographic qualifiers override generic "anywhere" language.
+    boundary = re.search(
+        r"\bwork(?:ing)? (?:remotely )?from anywhere (?:within|in) (?:the )?"
+        r"(United States|USA|U\.S\.A?|United Kingdom|Canada|Australia|India|Germany)\b", body, re.I)
     sponsorship = _sponsor_evidence(body) and not _NO_SPONSOR.search(body)
     restrictions = list(_REMOTE_REQUIREMENT.finditer(re.sub(r"[.!?]\s+", "\n", body)))
     restrictions.extend(
@@ -336,6 +340,15 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
             if (required := _scope_names(place)) and required <= _NAMED_SCOPES:
                 return "excluded", f"The posting says this role is based in {place}.", ""
             return "unknown", f"The posting says this role is based in {place}. Check the workplace requirement.", ""
+    if boundary and home not in _scope_names(boundary[1]):
+        return "unknown", f"Remote work is described within {boundary[1]}. Verify hiring from {home_country}.", ""
+    if (home == "palestine" and re.search(r"[-|–(]\s*(?:Europe|EU|North America|US only)\)?$", title, re.I)
+            and (home in scopes or _WORLDWIDE.search(f"{scope} {location} {body}"))):
+        return "unknown", "The title and advertised hiring area conflict. Verify the eligible countries.", ""
+    if not local and re.search(r"\b(?:must|will) (?:be|work) in (?:the )?office (?:\d|one|two|three|four|five)", body, re.I):
+        return "unknown", "Office attendance is required. Check the workplace and relocation terms.", ""
+    if not local and re.search(r"\bcannot sponsor (?:or facilitate )?(?:immigration|visas?)", body, re.I):
+        return "unknown", "The employer cannot sponsor immigration. Verify your work authorization.", ""
     if local and not office and scope and home not in scopes and not _WORLDWIDE.search(scope):
         return "unknown", "The location and remote hiring area need confirmation.", ""
     if local and not scope and not location.lower().endswith("/remote"):
@@ -479,6 +492,13 @@ def grounded_excerpt(quote, source):
     return ""
 
 
+def _optional_only(quote):
+    """Mixed requirements still need review even if one skill is optional."""
+    remainder, count = re.subn(r"\b(?:is optional|not required|nice to have)\b", "", quote, flags=re.I)
+    mandatory = r"\b(?:must|mandatory|essential|but|however|and|or|required)\b"
+    return count > 0 and not re.search(mandatory, remainder, re.I)
+
+
 def _team_scope_only(quote, description):
     """Discard a gap only when the entire cited context describes the employer."""
     body, phrase = _normalized(description), _normalized(quote)
@@ -508,7 +528,7 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     role_quote = grounded_excerpt(result.get("role_evidence"), posting_excerpt)
     cv_quote = grounded_excerpt(result.get("cv_evidence"), cv_excerpt)
     gap_quote = grounded_excerpt(result.get("gap_evidence"), posting_excerpt)
-    if gap_quote and _team_scope_only(gap_quote, body):
+    if gap_quote and (_team_scope_only(gap_quote, body) or _optional_only(gap_quote)):
         gap_quote = ""
     score = (3 * result["tech_fit"] + 2 * result["experience_fit"] + 2) // 5
     result["match_percentage"] = score
@@ -522,9 +542,8 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
         "The posting requires security clearance or national security vetting. Confirm that you can meet it."
         if clearance else gap or (f'Check this requirement: "{gap_quote}"' if gap_quote else "")
     )
-    from pipeline.cv_evidence import positive, recover, skills
-    evidence = bool(positive(cv_quote, cv_text) and positive(role_quote, body)
-                    and skills(cv_quote) & skills(role_quote))
+    from pipeline.cv_evidence import direct_support, recover
+    evidence = direct_support(cv_quote, role_quote, cv_text, body)
     result["evidence_source"] = "model excerpts" if evidence else "unverified"
     if complete and not evidence:
         found_cv, found_role = recover(cv_text, body, text(result.get("cv_evidence")),

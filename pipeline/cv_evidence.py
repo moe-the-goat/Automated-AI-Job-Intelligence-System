@@ -2,6 +2,7 @@
 import re
 
 _ALIASES = {
+    "powerbi": "power bi", "reactnative": "react native", "springboot": "spring boot",
     "postgresql": "postgres", "node.js": "nodejs", "react.js": "react",
     "vue.js": "vue", "next.js": "nextjs", "k8s": "kubernetes",
     "c sharp": "c#", "golang": "go",
@@ -31,7 +32,7 @@ _DENIAL = re.compile(
     r"planning to|plan to|want to|learning to|hope to|interested in learning|aspiring|"
     r"desired|wanted|not yet|will learn|looking to learn|would like to learn|intend to learn)\b", re.I)
 _ACTION = re.compile(
-    r"\b(?:built|implemented|created|developed|deployed|maintained|tested|trained|integrated|"
+    r"\b(?:I build|I develop|built|implemented|created|developed|deployed|maintained|tested|trained|integrated|"
     r"designed|automated|wrote|optimized|shipped|debugged|delivered|migrated|engineered|"
     r"programmed|using|utilized|used)\b", re.I)
 _ROLE = re.compile(
@@ -47,23 +48,40 @@ def skills(s):
     return {_ALIASES.get(term, term) for term in hits}
 
 
+_INDIRECT = re.compile(
+    r"\b(?:(?:our |my )?(?:clients?|customers?|partners?) (?:requires?|uses?|needs?|wanted|asked|used)|"
+    r"seeking|training in|want to learn|optional|nice to have|preferred)\b", re.I)
+_SKILLS_LIST = re.compile(r"^(?:technical )?(?:skills|technologies|languages|tools|stack)\s*:", re.I)
+
+
 def positive(quote, source):
     # A literal substring can silently drop "never" at the start of a clause.
     if not quote or _DENIAL.search(quote):
         return False
-    body = " ".join(source.casefold().split())
+    # Preserve section boundaries when an excerpt lies on a single line.
     phrase = " ".join(quote.casefold().split())
+    lines = [" ".join(line.casefold().split()) for line in source.splitlines()]
+    body = next((line for line in lines if phrase in line), " ".join(source.casefold().split()))
     i = body.find(phrase)
     if i < 0:
         return False
-    before = re.split(r"[.;!?]", body[max(0, i-50):i])[-1]
-    return not _DENIAL.search(before)
+    left = re.split(r"[.!?;]\s+", body[:i])[-1]
+    right = re.split(r"[.!?;](?:\s+|$)", body[i + len(phrase):])[0]
+    context = left + phrase + ("" if phrase.endswith((".", "!", "?")) else right)
+    return not (_DENIAL.search(context) or _INDIRECT.search(context) or _SKILLS_LIST.match(context))
+
+
+def direct_support(cv_quote, role_quote, cv, body):
+    common = (skills(cv_quote) & skills(role_quote)) - _SUPPORTING
+    return bool(common and not _SKILLS_LIST.match(cv_quote)
+                and positive(cv_quote, cv.partition("=== PUBLIC GITHUB PROJECTS ===")[0])
+                and positive(role_quote, body))
 
 
 def _lines(source, action):
     for raw in re.split(r"\n|(?<=[.!?])\s+", source):
         line = raw.strip(" -*•◦")
-        if not (8 <= len(line) <= 170) or _DENIAL.search(line):
+        if not (8 <= len(line) <= 170) or _DENIAL.search(line) or _INDIRECT.search(line):
             continue
         if re.search(r"https?://|@|\+?\d[\d -]{8,}\d|(?:our (?:customers|clients|partners)|we work |preferred|optional|nice to have)", line, re.I):
             continue
@@ -85,7 +103,7 @@ def recover(cv, body, cv_hint, role_hint):
         return "", ""
     cv_lines = list(_lines(cv, _ACTION))
     roles = [(q, terms) for q, terms, duty in _lines(body, _ROLE) if duty]
-    cv_terms = set().union(*(terms for _, terms, _ in cv_lines))
+    cv_terms = set().union(*(terms for q, terms, action in cv_lines if action or _SKILLS_LIST.match(q)))
     required = set().union(*(terms for _, terms in roles))
     overlap = cv_terms & required
     # Two alternative languages listed in one "one of" requirement are one signal.

@@ -5,7 +5,7 @@ import pandas as pd
 
 from pipeline.core_filter import _is_english_description
 from pipeline.core_match import classify_posting_location, mandatory_mismatch, text
-from pipeline.core_posting import posting_context, resolve_posting_description
+from pipeline.core_posting import posting_context, resolve_posting_description, source_description
 from pipeline.region_weighting import PATH_LABELS, matches_career_path
 
 
@@ -140,6 +140,46 @@ def evaluable_candidates(frame):
             keep.loc[known] = frame.loc[known, "description"].map(_is_english_description)
             frame = frame.loc[keep]
     return frame.reset_index(drop=True)
+
+
+def refill_missing(selected, remaining, cache, limit=12):
+    """Try exact listing and employer first. Replace misses only with full bodies.
+
+    Reuse the same resolver cache in scoring. Unfilled slots stay visible as
+    skips. Never spend a second model call or expand the selected set.
+    """
+    if remaining.empty or selected.empty or cache is None or "_complete_source" not in remaining:
+        return selected, remaining
+    ready = remaining.loc[remaining["_complete_source"].eq(True)]
+    if ready.empty:
+        return selected, remaining
+    swaps = {}
+    probes = 0
+    for pos, row in enumerate(selected.to_dict("records")):
+        if probes >= limit or ready.empty:
+            break
+        if source_description(row).quality != "missing":
+            continue
+        # Do not displace an explicit route with an unverified remote job.
+        eligible = ready
+        if row.get("path_fit"):
+            eligible = eligible.loc[eligible["path_fit"].eq(True)]
+        if row.get("has_location_evidence"):
+            eligible = eligible.loc[eligible["hiring_route"].eq(row["hiring_route"])]
+        if eligible.empty:
+            continue
+        probes += 1
+        posting = resolve_posting_description(row, cache, find_employer=True)
+        if posting.quality in {"missing", "closed"}:
+            idx = eligible.index[0]
+            swaps[pos] = idx
+            ready = ready.drop(idx)
+    if not swaps:
+        return selected, remaining
+    filled = selected.copy()
+    for pos, idx in swaps.items():
+        filled.iloc[pos] = remaining.loc[idx, filled.columns]
+    return filled, remaining.drop(list(swaps.values()))
 
 
 def split_shortlist(frame, top_n, wildcard_count, paths):

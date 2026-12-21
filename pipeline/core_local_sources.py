@@ -404,7 +404,8 @@ def _regional_linkedin_jobs(search, lookback_days, *, nvidia_fallback=False):
     """Discover employers outside the spreadsheets. LinkedIn sometimes resolves
     'State of Palestine' to Iowa, so always verify the result's actual area."""
     jobs = {}
-    queries = [("Ramallah", "software"), ("Ramallah", "data"), ("Gaza Strip", "software")]
+    queries = [("Ramallah", "software"), ("Ramallah", "data"), ("Gaza Strip", "software"),
+               ("Nablus", "software"), ("Ramallah", "internship"), ("Ramallah", "machine learning")]
     if nvidia_fallback:
         queries.append(("Ramallah", "NVIDIA"))
     for location, term in queries:

@@ -29,10 +29,11 @@ def test_report_round_trip_keeps_details_off_actions_logs():
     output = StringIO()
     with patch.dict("os.environ", GITHUB_ACTIONS="true", PREVIEW_PUBLIC_KEY=bytes(private.public_key).hex()):
         with redirect_stdout(output):
-            show_report(frame, frame)
+            show_report(frame, frame, min_match=95)
     log = output.getvalue()
     assert "Private job" not in log and "secret CV quote" not in log
     rows = decode(log.splitlines(), private)
+    assert "Dashboard only" in rows[0]["delivery"]
     assert rows[0]["title"] == "Private job"
     assert rows[0]["blockers"] == ["Missing CV excerpt"]
     assert "secret CV quote" not in str(rows)

@@ -1,21 +1,9 @@
+"""Verdict provider adapters, pacing, bounded retries and usage accounting.
+
+The scheduled worker prefers Groq and reserves Gemini for its secondary
+pass. Legacy callers may supply Cerebras and Groq in alternating order.
 """
-CORE LLM MODULE
----------------
-Cerebras (primary) + Groq (fallback) ping-pong client for the main job-verdict
-generation. Both providers now run gpt-oss-120b for free, so the fallback
-scores on the same scale as the primary.
-
-Fallback order on transient/retryable errors:
-    Cerebras -> Groq -> Cerebras -> Groq (min 4 attempts before giving up)
-
-Why split out from core_ai.py: the verdict prompt, JSON schema, and post-AI
-caps in core_ai.py are stable; only the underlying API client changed. Keeping
-the swap isolated here means a future provider switch touches one file.
-
-Both Cerebras and Groq use OpenAI-compatible APIs. We use their official
-Python SDKs for clean error handling — the SDKs are lazy-imported inside
-the call helpers so unit tests don't need them installed.
-"""
+import os
 import re
 import time
 from contextlib import contextmanager
@@ -47,37 +35,8 @@ def _record_usage(provider, model, response, headers=None):
             logger.warning("LLM usage record failed (first occurrence): %s", str(e)[:200])
 
 
-# Model picks based on the actual free-tier menus on each provider.
-#
-# 2026-05-29 update: Cerebras retired qwen-3-235b-a22b-instruct-2507 from the
-# free tier (calls now 404 "model does not exist or you do not have access").
-# The free menu is gpt-oss-120b (Production) + zai-glm-4.7 (Preview). We move to
-# gpt-oss-120b — Production tier, 1M TPD (10x Groq), 65K context.
-#
-# gpt-oss-120b is a REASONING model, which previously truncated/emptied the JSON
-# (hidden reasoning ate the 2048-token budget). We tame that with two levers:
-#   1. reasoning_effort="low"  — minimise hidden chain-of-thought.
-#   2. a larger Cerebras output budget (below) so reasoning + the ~500-token JSON
-#      verdict both fit.
-# core_ai._parse_ai_response also now extracts the JSON object even if the model
-# wraps it in prose — defence in depth against a stray reasoning preamble.
-#
-# Override per-deployment with the CEREBRAS_MODEL env var (e.g. to try
-# zai-glm-4.7) without a code change.
-#
-# Groq free tier: openai/gpt-oss-120b.
-#
-# 2026-07-03 update: Groq deprecated llama-3.3-70b-versatile (decommission
-# 2026-08-16). Their recommended replacement is gpt-oss-120b — which is also the
-# model our Cerebras primary runs, so primary and fallback now score on the SAME
-# scale (no mixed verdict behavior in one digest). Published org limits:
-#   * 30 RPM, 1K RPD, 8K TPM, 200K TPD — same RPM/RPD as the old llama, double
-#     the TPD; the smaller TPM is handled by the output budget below. Fallback-
-#     only traffic, so the ceilings are comfortable.
-# Override per-deployment with the GROQ_MODEL env var (e.g. qwen/qwen3.6-27b)
-# without a code change — same escape hatch as CEREBRAS_MODEL.
-import os
-
+# Model selection is independent of billing. Credential count does not
+# establish renewable capacity or organization-level headroom.
 _CEREBRAS_MODEL = os.environ.get("CEREBRAS_MODEL", "gpt-oss-120b")
 _GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 
@@ -136,6 +95,7 @@ class _VerdictRun:
     groq_ready_at: dict = field(default_factory=dict, repr=False)
     groq_waited: float = 0.0
     groq_deferred: int = 0
+    shared_ready_at: float = 0.0
 
     def skip(self, provider, key, backoff):
         if (provider, key) not in self.blocked:
@@ -161,13 +121,17 @@ class _VerdictRun:
     def groq_wait(self, key, remaining):
         """Return seconds to wait, or None to defer this throttled account."""
         now = time.monotonic()
-        delay = self.groq_ready_at.get(key, 0) - now
+        # Reset headers describe a full refill. Treat them as soft pacing,
+        # never as a reason to skip an otherwise available request.
+        soft = min(8.0, max(0.0, _GROQ_WAIT_BUDGET_SECONDS - self.groq_waited),
+                   max(0.0, self.shared_ready_at - now))
+        delay = max(soft, self.groq_ready_at.get(key, 0) - now)
         if delay <= 0:
             return 0.0
         # Prefer a ready account in the existing plan. Never add attempts.
         alternative = any(
             (name, other) not in self.blocked and
-            (name != "Groq" or self.groq_ready_at.get(other, 0) <= now)
+            (name != "Groq" or max(self.shared_ready_at, self.groq_ready_at.get(other, 0)) <= now)
             for name, _, other in remaining
         )
         if alternative or delay > min(_MAX_GROQ_WAIT_SECONDS, _GROQ_WAIT_BUDGET_SECONDS - self.groq_waited):
@@ -278,26 +242,11 @@ _MAX_OUTPUT_TOKENS = 2048
 # ---------------------------------------------------------------------------
 # Adaptive per-account rate limiting.
 # ---------------------------------------------------------------------------
-# Pacing lives HERE, at the call site, keyed by (provider, account) — not as a
-# fixed sleep in the caller. Why this is better than a flat pre-call sleep:
-#   * Per ACCOUNT: round-robined accounts each get their own RPM budget, so two
-#     accounts genuinely run at 2× the rate (the budget isn't shared away).
-#   * Absorbs call duration: we sleep only until the account's next slot, so the
-#     time the previous call spent on the network counts toward the interval
-#     instead of being added on top — shorter wall-clock when calls aren't free.
-#   * Provider-aware: the Groq fallback (30 RPM) waits far less than Cerebras
-#     (5 RPM), and Gemini (15 RPM) gets its own budget — all from one mechanism.
-# State is module-level so the budget is enforced across every call in the run
-# (and across users in a tick — the RPM ceiling is global per account).
+# Process-local pacing across users. Group Groq keys by default in the
+# scheduled workflow, since an organization can share one request limit.
 import threading
 
-_RPM_PER_ACCOUNT = {"Cerebras": 5, "Groq": 30, "Gemini": 15}
-# Per-provider headroom UNDER the published per-account RPM. Gemini Flash Lite's
-# 15 RPM is by far the tightest tier we hit (its RPD 500 and TPM 250K are roomy),
-# AND two separate paths share that one per-minute budget — the second-pass
-# verdict (core_llm) and the careers-page structuring (core_ats). So Gemini gets
-# extra margin: pacing it more conservatively has no daily-budget cost, and RPM
-# is the only wall it ever hits.
+_RPM_PER_ACCOUNT = {"Cerebras": 5, "Groq": 10, "Gemini": 15}
 _RATE_SAFETY = {"Cerebras": 1.10, "Groq": 1.10, "Gemini": 1.30}
 _DEFAULT_RATE_SAFETY = 1.10
 _RATE_STATE = {}     # (provider, api_key) -> next-allowed monotonic timestamp
@@ -329,7 +278,8 @@ def _throttle(provider, api_key, *, sleeper=time.sleep, clock=time.monotonic):
     if not api_key:
         return
     interval = _min_interval(provider)
-    key = (provider, api_key)
+    shared = provider == "Groq" and os.getenv("GROQ_SHARED_LIMITS") == "true"
+    key = (provider, None if shared else api_key)
     with _RATE_LOCK:
         wait, new_next = _reserve(clock(), _RATE_STATE.get(key, 0.0), interval)
         _RATE_STATE[key] = new_next
@@ -368,6 +318,19 @@ def _call_cerebras(prompt, api_key):
     return content
 
 
+def _observe_groq_capacity(headers):
+    """Respect exhausted minute buckets before issuing another request."""
+    scope = _VERDICT_RUN.get()
+    if not scope or not headers or os.getenv("GROQ_SHARED_LIMITS") != "true":
+        return
+    remaining = str(headers.get("x-ratelimit-remaining-tokens", ""))
+    reset = str(headers.get("x-ratelimit-reset-tokens", ""))
+    duration = re.fullmatch(r"(?:(\d+)m)?(\d+(?:\.\d+)?)(ms|s)", reset)
+    if duration and len(reset) <= 24 and remaining.isascii() and remaining.isdecimal() and len(remaining) < 10 and int(remaining) < _GROQ_MAX_OUTPUT_TOKENS:
+        seconds = int(duration[1] or 0) * 60 + float(duration[2]) / (1000 if duration[3] == "ms" else 1)
+        scope.shared_ready_at = max(scope.shared_ready_at, time.monotonic() + seconds)
+
+
 def _call_groq(prompt, api_key):
     """Single Groq call. Raises on any error (caller decides retry policy)."""
     _throttle("Groq", api_key)
@@ -402,6 +365,7 @@ def _call_groq(prompt, api_key):
     response = response.parse() if raw is not None else response
     content = response.choices[0].message.content
     _record_usage("Groq", _GROQ_MODEL, response, headers)
+    _observe_groq_capacity(headers)
     return content
 
 
@@ -461,7 +425,7 @@ def call_gemini_verdict(prompt, api_key, max_attempts=3, label=""):
                 get_tracker().record("Gemini", _GEMINI_VERDICT_MODEL, ok=False)
             except Exception:
                 pass
-            err_str = str(e)[:200]
+            err_str = type(e).__name__
             needs_backoff = True
             scope.failure("Gemini", e)
             if _is_hard_quota_error(e):
@@ -523,11 +487,8 @@ def call_llm_with_fallback(prompt, cerebras_key, groq_key, max_attempts=4, label
     """Run an LLM completion with Cerebras<->Groq ping-pong fallback.
 
     Sequence (when both providers have keys): Cerebras, Groq, Cerebras, Groq...
-    Each provider's keys are ROUND-ROBINED across calls, so passing two keys for
-    a provider (comma-separated, e.g. "k1,k2" — two accounts) spreads the load
-    evenly and effectively doubles that provider's rate-limit headroom. On a
-    non-retryable error from one provider, still tries the other once in case the
-    failure is provider-specific.
+    Keys rotate across calls. Credentials in the same organization share
+    limits, so the scheduled workflow groups Groq pacing and cooldowns.
 
     Args:
         prompt: full prompt string (the existing verdict prompt from core_ai.py).
@@ -607,11 +568,13 @@ def call_llm_with_fallback(prompt, cerebras_key, groq_key, max_attempts=4, label
                 get_tracker().record(name, model, ok=False)
             except Exception:
                 pass
-            err_str = str(e)[:200]
+            err_str = type(e).__name__
             needs_backoff = True
             scope.failure(name, e)
             if _is_hard_quota_error(e):
-                scope.block(name, key)
+                shared = name == "Groq" and os.getenv("GROQ_SHARED_LIMITS") == "true"
+                for affected in groq_keys if shared else [key]:
+                    scope.block(name, affected)
                 needs_backoff = False
             elif name == "Groq" and _is_request_too_large(e):
                 # Structural, not transient — stop trying Groq for this job.
@@ -622,7 +585,10 @@ def call_llm_with_fallback(prompt, cerebras_key, groq_key, max_attempts=4, label
                     err_str,
                 )
             elif name == "Groq" and (delay := _groq_retry_delay(e)):
-                scope.groq_ready_at[key] = time.monotonic() + delay
+                # Two keys can share a single organization-level token budget.
+                shared = os.getenv("GROQ_SHARED_LIMITS") == "true"
+                for affected in groq_keys if shared else [key]:
+                    scope.groq_ready_at[affected] = time.monotonic() + delay
                 needs_backoff = False
                 logger.warning("[LLM Groq] HTTP 429 on attempt %d, account cooldown %.2fs", idx + 1, delay)
             elif _is_retryable_error(e):

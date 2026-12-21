@@ -33,7 +33,13 @@ def test_shard_shell_uses_preview_only_flags_and_retains_live_flags():
     assert "DRY_RUN: ${{ needs.gate.outputs.dry_run }}" in step
     script = dedent(step.split("run: |", 1)[1])
     script = script.replace("${{ matrix.shard }}", "0").replace("${{ strategy.job-total }}", "1")
-    stub = 'set -eu\npython() { printf "%s\\n" "$@"; }\n'
+    assert "TARGET_USER: " not in WORKFLOW and "jq -r" in script
+    stub = """set -eu
+jq() { printf '%s' 'target user'; }
+python() {
+    if [ "$1" = "-m" ]; then cat; else printf '%s\\n' "$@"; fi
+}
+"""
     for dry, skip, expected in [
         ("true", "", ["--dry-run"]),
         ("", "", ["--dry-run"]),
@@ -42,7 +48,7 @@ def test_shard_shell_uses_preview_only_flags_and_retains_live_flags():
     ]:
         with tempfile.TemporaryDirectory() as tmp:
             env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ}
-            env.update(DRY_RUN=dry, SKIP_LOCAL_COLLECTION=skip, TARGET_USER="target user",
+            env.update(DRY_RUN=dry, SKIP_LOCAL_COLLECTION=skip, GITHUB_EVENT_PATH="event.json",
                        SKIP_DUE="true", MANUAL="true", ADMIN_OVERRIDE="false", RUNNER_TEMP=".")
             result = subprocess.run([shell, "-c", stub + script], cwd=tmp, env=env, text=True,
                                     capture_output=True, timeout=10, check=True)
