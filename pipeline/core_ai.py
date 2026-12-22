@@ -751,7 +751,10 @@ Internship: {internship}
 
 Score tech_fit and experience_fit from 0 to 100. High scores require specific evidence
 for the main work and required qualifications. A generic language in common is weak evidence.
-Distinguish professional years from projects and preferred skills from mandatory requirements.
+Count concrete project and internship work for skill fit, including tools listed with a
+project's deliverables. Never convert projects into professional years. Respect graduate
+alternatives to years of experience. Read section headings: optional tools and team duties
+are not prerequisites. Ignore missing preferences when deciding is_valid and gap_evidence.
 Never infer worldwide eligibility, work authorization, or sponsorship from missing evidence,
 generic remote labels, search terms, or company reputation.
 An unverified preview can support a tentative lead. Unknown requirements remain unknown.

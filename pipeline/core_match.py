@@ -10,7 +10,7 @@ _MISSING = {"", "nan", "none", "null", "<na>", "n/a", "nat"}
 _INTERN = re.compile(r"\bintern(?:ship)?s?\b", re.I)
 _CLOSED = re.compile(
     r"\b(?:no longer accepting applications|this (?:job|position) (?:is closed|has expired|has been filled)|"
-    r"applications (?:are now closed|have closed))\b", re.I
+    r"applications (?:are now closed|have closed)|انتهى موعد التقديم)\b", re.I
 )
 _WORLDWIDE = re.compile(
     r"\b(?:remote\s*(?:[,(:/-]\s*)?(?:worldwide|globally|anywhere(?: in the world)?)|"
@@ -18,6 +18,9 @@ _WORLDWIDE = re.compile(
     r"remote (?:role|position|job) is open to (?:candidates|applicants) (?:from )?anywhere in the world|"
     r"hiring worldwide for this (?:fully )?remote (?:role|position|job)|"
     r"(?:work|hire|hiring)\s+(?:remotely\s+)?from (?:any country|anywhere worldwide)|"
+    # Keep a bare "anywhere" tied to the remote offer, not product marketing or a workcation.
+    r"fully remote(?: and flexible)?\s*[-–—:]\s*(?:set your own (?:hours|schedule) and )?"
+    r"work from anywhere(?=[.!]|\s*(?:\n|$))|"
     r"remote work (?:from|in) any country|no geographic(?:al)? restrictions)"
     r"\b(?!\s+(?:teams?|company|workforce|community|operations|organisation|organization|"
     r"(?:for )?(?:up to|\d+))\b)", re.I
@@ -39,6 +42,9 @@ _RELOCATION = re.compile(
     r"\b(?:(?:work |employment )?visa sponsorship (?:is |may be )?(?:available|offered|provided)|"
     r"we (?:can |will )?(?:offer|provide) (?:work |employment )?visa sponsorship|"
     r"we (?:can|will) sponsor (?:a |your )?(?:work |employment )?visa|"
+    # International applications alone do not imply that a visa is available.
+    r"open to international (?:applicants|candidates) (?:ready|willing) to relocate\b[^.!?]{0,180}[.!]\s*"
+    r"we(?:['’]ll| will) (?:support you with|provide|offer) visa (?:assistance|support)|"
     r"international applicants (?:are welcome|are encouraged to apply|may apply))\b", re.I
 )
 _NO_SPONSOR = re.compile(
@@ -397,6 +403,9 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
         return "unknown", "The employer cannot sponsor immigration. Verify your work authorization.", ""
     if local and not office and scope and home not in scopes and not _WORLDWIDE.search(scope):
         return "unknown", "The location and remote hiring area need confirmation.", ""
+    # A local workplace alone cannot verify residence in a specific governorate.
+    if local and re.search(r"[أا]ن يكون (?:المتقدم(?:/ة)? )?من سكان محافظة\s+\S", body):
+        return "unknown", "The posting requires residence in a specific governorate. Verify your address.", ""
     if local and not scope and not location.lower().endswith("/remote"):
         if not office and _REMOTE.search(location):
             return "eligible", f"Advertised remote workplace: {location}.", "remote"
@@ -569,11 +578,42 @@ def _routine_screening(quote):
     ))
 
 
-def _optional_only(quote):
-    """Mixed requirements still need review even if one skill is optional."""
-    remainder, count = re.subn(r"\b(?:is optional|not required|nice to have)\b", "", quote, flags=re.I)
-    mandatory = r"\b(?:must|mandatory|essential|but|however|and|or|required)\b"
-    return count > 0 and not re.search(mandatory, remainder, re.I)
+# ATS text can flatten list headings and bullet points into one line.
+_OPTIONAL_SECTION = re.compile(
+    r"\b(?:additional skills (?:that )?(?:would be nice to have|you might also bring)|"
+    r"useful experience if you have it|preferred qualifications|nice[- ]to[- ]have skills)\b"
+)
+_SECTION_END = re.compile(
+    r"\b(?:what we (?:are looking for|offer)|what you(?:'ll| will) (?:do|bring)|"
+    r"must[- ]haves?|requirements|(?:required|essential|minimum|basic|mandatory) "
+    r"(?:skills|qualifications|experience)|responsibilities|benefits)\b"
+)
+_OBLIGATION = re.compile(r"\b(?:must|mandatory|essential|required|requires?|need(?:s|ed)?|minimum)\b")
+
+
+def _optional_only(quote, description):
+    """Allow optional evidence only when no occurrence implies a prerequisite."""
+    body, phrase = _normalized(description), _normalized(quote)
+    remainder, count = re.subn(r"\b(?:is optional|not required|nice to have)\b", "", phrase)
+    if count and not re.search(r"\b(?:but|however|and|or)\b", remainder) and not _OBLIGATION.search(remainder):
+        return True
+    if not _OPTIONAL_SECTION.search(body):
+        return False
+
+    optional = False
+    for hit in re.finditer(rf"(?<!\w){re.escape(phrase)}(?!\w)", body):
+        left = body[:hit.start()]
+        right = re.split(r"[.!?;]\s+", body[hit.end():], maxsplit=1)[0]
+        context = re.split(r"[.!?;]\s+", _OPTIONAL_SECTION.split(left)[-1])[-1] + phrase + right
+        if _OBLIGATION.search(context):
+            return False
+        if _OPTIONAL_SECTION.search(_SECTION_END.split(left)[-1]):
+            optional = True
+        # A technology may also occur in the role title, deployment examples
+        # or daily tasks. None of those establish prior experience.
+        elif not re.search(r"\b(?:we are hiring (?:[\w+#.-]+ (?:and |& )?)?|on machines or on |work with (?:both )?)$", left):
+            return False
+    return optional
 
 
 def _team_scope_only(quote, description):
@@ -584,9 +624,13 @@ def _team_scope_only(quote, description):
     start = body.index(phrase)
     left = re.split(r"[.!?;]\s+", body[:start])[-1]
     right = re.split(r"[.!?;]\s+", body[start + len(phrase):])[0]
+    # In a flattened list a new team label starts a separate description.
+    if re.match(r"^the (?:\w+ )?key teams that ship [^.;]{1,50} are\b", left):
+        right = re.split(r"\s+\w+\s*:\s+", right, maxsplit=1)[0]
     context = left + phrase + right
     return bool(
-        re.match(r"^(?:we|our teams?) work (?:from|on|across|with|in) ", context)
+        re.match(r"^(?:(?:we|our teams?) work (?:from|on|across|with|in) |"
+                 r"the (?:\w+ )?key teams that ship [^.;]{1,50} are\b)", context)
         and not re.search(r"\b(?:you|your|applicants?|candidates?|must|need\w*|requir\w*|expect\w*|"
                           r"mandatory|qualifications?|experience|expertise|proficien\w*)\b", context)
     )
@@ -605,7 +649,7 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     role_quote = grounded_excerpt(result.get("role_evidence"), posting_excerpt)
     cv_quote = grounded_excerpt(result.get("cv_evidence"), cv_excerpt)
     gap_quote = grounded_excerpt(result.get("gap_evidence"), posting_excerpt)
-    if gap_quote and (_team_scope_only(gap_quote, body) or _optional_only(gap_quote)
+    if gap_quote and (_team_scope_only(gap_quote, body) or _optional_only(gap_quote, body)
                       or _routine_screening(gap_quote)):
         gap_quote = ""
     score = (3 * result["tech_fit"] + 2 * result["experience_fit"] + 2) // 5

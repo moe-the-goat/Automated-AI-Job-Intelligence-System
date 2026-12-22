@@ -1,5 +1,6 @@
 """Recover literal evidence without treating an inferred skill as a CV fact."""
 import re
+from html import unescape
 
 _ALIASES = {
     "powerbi": "power bi", "reactnative": "react native", "springboot": "spring boot",
@@ -38,7 +39,7 @@ _ACTION = re.compile(
 _ROLE = re.compile(
     r"\b(?:develop|build|implement|create|use|using|maintain|design|deploy|train|knowledge|"
     r"proficiency|experience|familiarity|skills?|requirements?|required|expertise|"
-    r"proficient|working with|deliver|write|strong|hands.on|test|integrate)\b", re.I)
+    r"proficient|software delivery|working with|deliver|write|strong|hands.on|test|integrate)\b", re.I)
 
 
 def skills(s):
@@ -93,6 +94,74 @@ def _lines(source, action):
             yield line, terms, bool(action.search(line))
 
 
+# Some parsers flatten qualification bullets into one long paragraph. Keep
+# the actual words of each requirement so recovered evidence stays quotable.
+_ROLE_BREAK = re.compile(
+    r"(?i:(?<!\bno)(?<!\bnot)(?<!\bwithout))\s+(?=(?:Experience (?:with|in|using)|Professional or academic|Confidence to|"
+    r"Track record of|Proficiency in|Strong|Ability to|Excellent|Knowledge of|"
+    r"Familiarity with|Exceptional|Undergraduate|Personal projects|Passion for|"
+    r"Professional written|Nice[- ]to[- ]have|Additional skills|What we|We offer)\b)")
+# A preferred distribution narrows a preference, not the requirement to use Linux.
+_LINUX_PREFERENCE = re.compile(r"(?<=Linux) \((?:Debian|Ubuntu)(?: or (?:Debian|Ubuntu))? preferred\)", re.I)
+
+
+def _duties(body):
+    from pipeline.core_match import _OPTIONAL_SECTION, _SECTION_END
+
+    # Preserve required sections after a preference list and never combine
+    # excerpts from opposite sides of a removed section.
+    optional = False
+    headings = rf"({_OPTIONAL_SECTION.pattern}|{_SECTION_END.pattern})"
+    for section in re.split(headings, unescape(body), flags=re.I):
+        if _OPTIONAL_SECTION.fullmatch(section.casefold()):
+            optional = True
+        elif _SECTION_END.fullmatch(section.casefold()):
+            optional = False
+        elif not optional:
+            section = re.sub(r"[ \t]+", " ", section)
+            lines = _ROLE_BREAK.sub("\n", _LINUX_PREFERENCE.sub("\n", section))
+            for quote, terms, duty in _lines(lines, _ROLE):
+                if duty:
+                    yield quote, terms
+
+
+_CATEGORY = re.compile(r"^(?:programming|engineering|frameworks|languages|tools|ml|llm apps)\s*:?\s+", re.I)
+
+
+def _cv_lines(cv):
+    """Pair a project's technology line with the adjacent work bullet only."""
+    for quote, terms, action in _lines(cv, _ACTION):
+        if action or _SKILLS_LIST.match(quote):
+            yield quote, terms, action
+    lines = cv.splitlines()
+    in_skills = False
+    for i, line in enumerate(lines):
+        line = line.strip()
+        if line.casefold() in {"technical skills", "skills"}:
+            in_skills = True
+            continue
+        if not line or len(line) > 170 or not skills(line):
+            in_skills = False
+            continue
+        if in_skills and _CATEGORY.match(line) and positive(line, cv):
+            # Secondary evidence only. Never display a skill list as work.
+            yield line, skills(line), False
+            continue
+        in_skills = False
+        if i + 1 == len(lines) or len(skills(line)) < 2:
+            continue
+        if not all(_SKILL.fullmatch(token.strip()) for token in line.split(",")):
+            continue
+        work = lines[i + 1].strip()
+        quote = line + " " + work
+        bullet = re.match(r"^[•◦*-]\s+(.+)", work)
+        if not bullet or len(quote) > 170 or re.search(r"https?://|@|\d{8,}", work):
+            continue
+        describes_work = _ACTION.match(bullet[1]) or re.match(r"(?:Answers|Ranks|Analyzes|Processes|Extracts)\b", bullet[1])
+        if describes_work and positive(quote, cv):
+            yield quote, skills(line), True
+
+
 def recover(cv, body, cv_hint, role_hint):
     """Require two distinct technologies and an action in both documents.
 
@@ -104,15 +173,20 @@ def recover(cv, body, cv_hint, role_hint):
         return "", ""
     if skills(cv_hint) - skills(cv) or skills(role_hint) - skills(body):
         return "", ""
-    cv_lines = list(_lines(cv, _ACTION))
-    roles = [(q, terms) for q, terms, duty in _lines(body, _ROLE) if duty]
-    cv_terms = set().union(*(terms for q, terms, action in cv_lines if action or _SKILLS_LIST.match(q)))
-    required = set().union(*(terms for _, terms in roles))
-    overlap = cv_terms & required
-    # Two alternative languages listed in one "one of" requirement are one signal.
-    if len(overlap - _SUPPORTING) < 2 or all(
-        re.search(r"\b(?:or|one of)\b", q, re.I) for q, terms in roles if terms & overlap
-    ):
+    cv_lines = list(_cv_lines(cv))
+    roles = list(_duties(body))
+    cv_terms = set().union(*(terms for _, terms, _ in cv_lines))
+    # Alternatives within a single clause supply one signal. Two distinct
+    # requirements (e.g. language and operating system) can both offer choices.
+    groups = set()
+    for role, requested in roles:
+        common = (cv_terms & requested) - _SUPPORTING
+        if re.search(r"\b(?:or|one of)\b", role, re.I):
+            if common:
+                groups.add(frozenset(common))
+        else:
+            groups.update(frozenset([term]) for term in common)
+    if not any(a.isdisjoint(b) for a in groups for b in groups):
         return "", ""
     candidates = []
     for snippet, terms, action in cv_lines:
