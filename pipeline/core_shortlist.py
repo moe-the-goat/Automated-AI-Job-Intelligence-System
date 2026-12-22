@@ -170,7 +170,7 @@ def prepare_reserve(frame, paths, cv, cache, *, limit=12):
     return pd.DataFrame(rows) if rows else frame.iloc[0:0]
 
 
-def refill_missing(selected, remaining, cache, limit=12):
+def refill_missing(selected, remaining, cache, limit=12, *, screen=None):
     """Try exact listing and employer first. Replace misses only with full bodies.
 
     Reuse the same resolver cache in scoring. Unfilled slots stay visible as
@@ -183,10 +183,22 @@ def refill_missing(selected, remaining, cache, limit=12):
         return selected, remaining
     swaps = {}
     probes = 0
+    screened = {}
+    spare_checks = 0
+
+    def usable(row):
+        key = row["posting_key"]
+        if key not in screened:
+            screened[key] = screen(row)
+        return screened[key]
+
     for pos, row in enumerate(selected.to_dict("records")):
-        if probes >= limit or ready.empty:
+        if ready.empty or spare_checks >= limit:
             break
-        if source_description(row).quality != "missing":
+        missing = source_description(row).quality == "missing"
+        if not missing and (not screen or not row.get("_complete_source")):
+            continue
+        if missing and probes >= limit:
             continue
         # Do not displace an explicit route with an unverified remote job.
         eligible = ready
@@ -196,12 +208,21 @@ def refill_missing(selected, remaining, cache, limit=12):
             eligible = eligible.loc[eligible["hiring_route"].eq(row["hiring_route"])]
         if eligible.empty:
             continue
-        probes += 1
-        posting = resolve_posting_description(row, cache, find_employer=True)
-        if posting.quality in {"missing", "closed"}:
-            idx = eligible.index[0]
-            swaps[pos] = idx
+        if missing:
+            probes += 1
+            posting = resolve_posting_description(row, cache, find_employer=True)
+            if posting.quality not in {"missing", "closed"} and (not screen or usable(row)):
+                continue
+        elif usable(row):
+            continue
+        for idx, spare in eligible.iterrows():
+            if spare_checks >= limit:
+                break
+            spare_checks += 1
             ready = ready.drop(idx)
+            if not screen or usable(spare.to_dict()):
+                swaps[pos] = idx
+                break
     if not swaps:
         return selected, remaining
     filled = selected.copy()

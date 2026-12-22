@@ -253,12 +253,15 @@ def parse_posting_page(markup, url, row, *, alternate=False, now=None):
     if soup.select_one(".closed-job"):
         return PostingDescription("", "closed", url)
     block = soup.select_one(", ".join(_DESCRIPTION_SELECTORS))
-    if block is None:
-        return None
-    body = clean_description(str(block))
-    return PostingDescription(
-        body, "verified", url, employer_link=_linked_employer_application(soup, url),
-    ) if _usable(body) else None
+    body = clean_description(str(block)) if block is not None else ""
+    employer = _linked_employer_application(soup, url)
+    if _usable(body):
+        return PostingDescription(body, "verified", url, employer_link=employer)
+    # A role-specific apply link can survive a missing description. It is a
+    # pointer only. The employer must independently verify title and company.
+    if employer and company:
+        return PostingDescription("", "missing", url, employer_link=employer)
+    return None
 
 
 def _read_public(url):
@@ -364,8 +367,12 @@ def resolve_posting_description(row, cache=None, *, find_employer=False):
         verified = fetch_posting_description(direct, row, alternate=True)
     if verified is None and original and (source.quality != "source" or can_find_employer):
         verified = fetch_posting_description(original, row)
-        if can_find_employer and verified and verified.employer_link:
-            verified = fetch_posting_description(verified.employer_link, row, alternate=True) or verified
+        if verified and verified.employer_link and (can_find_employer or verified.quality == "missing"):
+            fallback = verified if verified.quality == "verified" and source.quality != "source" else None
+            if read_direct and posting_key(verified.employer_link) == key[1]:
+                verified = fallback
+            else:
+                verified = fetch_posting_description(verified.employer_link, row, alternate=True) or fallback
         elif source.quality == "source" and verified and verified.quality != "closed":
             # Retain complete feed text unless an employer posting was verified.
             verified = None

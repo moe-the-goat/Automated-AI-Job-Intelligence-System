@@ -295,6 +295,20 @@ def throttle_gemini(api_key, **kw):
     _throttle("Gemini", api_key, **kw)
 
 
+class VerdictText(str):
+    """String-compatible response carrying only attribution from the SDK."""
+
+    def __new__(cls, content, provider, requested, response):
+        value = super().__new__(cls, content or "")
+        value.provider = provider
+        reported = getattr(response, "model_version", None) or getattr(response, "model", None)
+        if isinstance(reported, str) and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,120}", reported):
+            value.model, value.model_source = reported, "reported"
+        else:
+            value.model, value.model_source = requested, "requested"
+        return value
+
+
 def _call_cerebras(prompt, api_key):
     """Single Cerebras call. Raises on any error (caller decides retry policy)."""
     _throttle("Cerebras", api_key)
@@ -315,7 +329,7 @@ def _call_cerebras(prompt, api_key):
         response = client.chat.completions.create(**kwargs)
     content = response.choices[0].message.content
     _record_usage("Cerebras", _CEREBRAS_MODEL, response)
-    return content
+    return VerdictText(content, "Cerebras", _CEREBRAS_MODEL, response)
 
 
 def _observe_groq_capacity(headers):
@@ -366,7 +380,7 @@ def _call_groq(prompt, api_key):
     content = response.choices[0].message.content
     _record_usage("Groq", _GROQ_MODEL, response, headers)
     _observe_groq_capacity(headers)
-    return content
+    return VerdictText(content, "Groq", _GROQ_MODEL, response)
 
 
 def _call_gemini(prompt, api_key):
@@ -385,7 +399,7 @@ def _call_gemini(prompt, api_key):
     )
     content = response.text
     _record_usage("Gemini", _GEMINI_VERDICT_MODEL, response)
-    return content
+    return VerdictText(content, "Gemini", _GEMINI_VERDICT_MODEL, response)
 
 
 def call_gemini_verdict(prompt, api_key, max_attempts=3, label=""):

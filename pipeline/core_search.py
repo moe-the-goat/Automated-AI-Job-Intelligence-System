@@ -216,8 +216,33 @@ def fetch_himalayas_jobs(limit=100):
     merged = pd.concat([*pages[:3], pd.DataFrame(expanded)], ignore_index=True)
     if merged.empty:
         return merged
-    unique = merged.drop_duplicates("job_url").head(limit)
-    return _palestine_hiring_signals(unique.to_dict("records"))
+    # An exact listing can appear as an excerpt on the search page and as
+    # full text on the general feed. Never borrow text across hiring scopes.
+    by_url = {}
+    for row in merged.to_dict("records"):
+        key = row["job_url"]
+        first = by_url.setdefault(key, row)
+        if first is row or not key:
+            continue
+        if all(first[field] == row[field] for field in ("title", "company", "hiring_scope", "date_posted")):
+            if source_description(first).quality != "source" and source_description(row).quality == "source":
+                first.update(description=row["description"], description_completeness="full")
+
+    rows = list(by_url.values())
+    if len(rows) > limit:
+        # Supplemental junior results come last. Rescue relevant entry roles
+        # under the cap, keeping the normal order when all candidates fit.
+        def priority(row):
+            if not re.search(r"\b(?:junior|entry[- ]level|graduate|intern(?:ship)?|trainee)\b",
+                             row.get("title") or "", re.I) or not relevant(row):
+                return 2
+            scope = {country.strip().casefold() for country in row["hiring_scope"].split(",")}
+            if scope & {"palestine", "worldwide", "global"}:
+                return 0
+            return 1 if not row["hiring_scope"] else 2
+
+        rows.sort(key=priority)
+    return _palestine_hiring_signals(rows[:limit])
 
 
 def parse_himalayas_payload(payload):

@@ -84,12 +84,27 @@ def extract_feed_urls(xml):
     return _detail_links((item.findtext("link") or "").strip() for item in root.findall("./channel/item"))
 
 
+def _slug_title(url):
+    return url.rsplit("/", 1)[-1].rsplit("-", 1)[0].replace("-", " ")
+
+
 def _tech_slug(url):
-    title = url.rsplit("/", 1)[-1].rsplit("-", 1)[0].replace("-", " ")
+    title = _slug_title(url)
     return matches_career_path(title) or re.search(
-        r"\b(?:ict|cybersecurity|it support|software|devops|مطور|مبرمج|برمجيات|تكنولوجيا معلومات)\b",
+        r"\b(?:ict|cybersecurity|it support|software|devops|مطور|مبرمج|برمجيات|تكنولوجيا معلومات|علم البيانات|تحليل البيانات|تعلم الآلة|الذكاء الاصطناعي|هندسة البرمجيات)\b",
         title, re.I,
     ) is not None
+
+
+def _detail_priority(url):
+    """Spend scarce detail requests on early-career tech first, never sales internships."""
+    if not _tech_slug(url):
+        return 2
+    early = re.search(
+        r"\b(?:junior|entry level|intern(?:ship)?|graduate|trainee|متدرب(?:ة)?|تدريب|مبتدئ|حديث التخرج)\b",
+        _slug_title(url), re.I,
+    )
+    return 0 if early else 1
 
 
 def _location_str(job_location) -> str:
@@ -227,7 +242,7 @@ def fetch_jobsps_jobs(lookback_days: int = 7, max_jobs: int = 40, *, include_rss
         for url in urls:
             if index == LISTINGS_URL or _tech_slug(url):
                 listings.setdefault(url.rsplit("-", 1)[1], url)
-    urls = sorted(listings.values(), key=lambda url: not _tech_slug(url))[:max_jobs]
+    urls = sorted(listings.values(), key=_detail_priority)[:max_jobs]
     logger.info("jobs.ps: %d detail page(s) to fetch.", len(urls))
 
     jobs: List[Dict] = []

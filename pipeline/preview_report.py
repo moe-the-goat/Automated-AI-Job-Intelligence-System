@@ -27,7 +27,8 @@ def report_rows(scored, unique, *, min_match=0):
             reasons.append("Duplicate of another posting in this preview")
             status = "duplicate"
         info = {k: text(job.get(k))[:200] for k in
-                ("title", "company", "location", "source", "site", "review_provider", "description_quality", "evidence_source")}
+                ("title", "company", "location", "source", "site", "review_route", "review_provider",
+                 "review_model", "review_model_source", "description_quality", "evidence_source")}
         url = text(job.get("verified_posting_url")) or text(job.get("job_url"))
         info.update(status=status, url=url if posting_key(url) else "", blockers=reasons)
         info["window"] = still_hiring_label(job) or "Current search"
@@ -50,6 +51,8 @@ def render(rows):
         lines = [heading, job["url"]]
         if job.get("window"):
             lines.append(job["window"])
+        if job.get("review_model"):
+            lines.append(f"Verdict: {job['review_provider']} / {job['review_model']} ({job['review_model_source']})")
         if "match_percentage" in job:
             lines.append(f"Fit {job['match_percentage']}%, technical {job['tech_fit']}, experience {job['experience_fit']}")
             if job.get("delivery"):

@@ -10,7 +10,8 @@ _SUMMARY = re.compile(
     r"\d+ matches, \d+ review leads before deduplication\."
     r"|Preview only: \d+ confirmed, \d+ review leads\. No results saved or emails sent\."
     r"|Unusable postings removed before selection: \d+"
-    r"|(?:Primary|Secondary) missing descriptions replaced: \d+"
+    r"|Reserve before evaluation: \d+ candidates, \d+ complete"
+    r"|(?:Primary|Secondary) (?:missing descriptions|unusable selections) replaced: \d+"
     r"|Multi-user runner: \d+ user\(s\), \d+ failed, [\d.]+s elapsed\."
 )
 _USAGE = re.compile(

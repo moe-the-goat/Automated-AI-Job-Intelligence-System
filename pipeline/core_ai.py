@@ -257,7 +257,13 @@ def _parse_ai_response(text):
         if block is None:
             raise
         raw = json.loads(block)
-    return _normalize_result(raw)
+    result = _normalize_result(raw)
+    # Never trust attribution fields inside the model's generated JSON.
+    from pipeline.core_llm import VerdictText
+    if isinstance(text, VerdictText):
+        result.update(review_provider=text.provider, review_model=text.model,
+                      review_model_source=text.model_source)
+    return result
 
 # ---------------------------------------------------------------------------
 # DDG search helper with exponential backoff

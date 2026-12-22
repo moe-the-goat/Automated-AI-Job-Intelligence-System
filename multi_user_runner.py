@@ -364,6 +364,7 @@ def _run_ai_loop(df, cv_text, *,
     description_qualities, locations, posting_urls = [], [], []
     failed_calls, verdicts_received, review_priorities, path_fits = [], [], [], []
     evidence_sources = []
+    attribution = {key: [] for key in ('review_provider', 'review_model', 'review_model_source')}
     explanations = []
     skip_categories = []
     prescreen_skipped = 0
@@ -402,6 +403,8 @@ def _run_ai_loop(df, cv_text, *,
             reasons = (result["verdict"],)
         else:
             reasons = result.get("blockers", ())
+        for key, values in attribution.items():
+            values.append(result.get(key, "") if evaluated and result.get("verdict_received") else "")
         evidence_sources.append(result.get("evidence_source", ""))
         explanations.append(reasons)
         skip_categories.append(result.get("skip_category", "") if is_viable else "pre_screen")
@@ -437,7 +440,9 @@ def _run_ai_loop(df, cv_text, *,
     out = df.copy()
     out["evidence_source"] = evidence_sources
     out["blockers"] = explanations
-    out["review_provider"] = provider
+    out["review_route"] = provider
+    for key, values in attribution.items():
+        out[key] = values
     out['skip_category'] = skip_categories
     out['ai_verdict'] = verdicts
     out['match_percentage'] = match_pcts
@@ -1523,9 +1528,18 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         top_n = max(1, int(user.get("ai_eval_top_n") or AI_EVAL_TOP_N))
         ai_set, lower_ranked = split_shortlist(combined, top_n, WILDCARD_COUNT, paths)
 
+        # Apply the same deterministic checks as evaluation, without calling
+        # a provider. Resolve once per listing via the per-user description cache.
+        from pipeline.core_ai import _prepare_posting
+
+        def can_evaluate(row):
+            return _prepare_posting(row, experience_level, description_cache, user["cv_text"])[2] is None
+
         before_refill = len(lower_ranked)
-        ai_set, lower_ranked = refill_missing(ai_set, lower_ranked, description_cache)
-        logger.info("Primary missing descriptions replaced: %d", before_refill - len(lower_ranked))
+        logger.info("Reserve before evaluation: %d candidates, %d complete", before_refill,
+                    int(lower_ranked["_complete_source"].eq(True).sum()))
+        ai_set, lower_ranked = refill_missing(ai_set, lower_ranked, description_cache, screen=can_evaluate)
+        logger.info("Primary unusable selections replaced: %d", before_refill - len(lower_ranked))
 
         # 6. Top section, reusing descriptions already checked before ranking.
         ai_set = _run_ai_loop(
@@ -1547,8 +1561,8 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             # slots only from candidates outside the existing secondary set.
             new_count = len(eval_slice) - len(retries)
             discovery, reserve = lower_ranked.iloc[:new_count], lower_ranked.iloc[new_count:]
-            discovery, unused = refill_missing(discovery, reserve, description_cache)
-            logger.info("Secondary missing descriptions replaced: %d", len(reserve) - len(unused))
+            discovery, unused = refill_missing(discovery, reserve, description_cache, screen=can_evaluate)
+            logger.info("Secondary unusable selections replaced: %d", len(reserve) - len(unused))
             eval_slice = pd.concat([retries, discovery], ignore_index=True)
             eval_slice = _run_ai_loop(
                 eval_slice, user["cv_text"],
