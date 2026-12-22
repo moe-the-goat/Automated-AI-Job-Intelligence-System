@@ -41,7 +41,9 @@ _LABELED_WORKPLACE = re.compile(
 _RELOCATION = re.compile(
     r"\b(?:(?:work |employment )?visa sponsorship (?:is |may be )?(?:available|offered|provided)|"
     r"we (?:can |will )?(?:offer|provide) (?:work |employment )?visa sponsorship|"
-    r"we (?:can|will) sponsor (?:a |your )?(?:work |employment )?visa|"
+    r"we (?:can|will) sponsor (?:a |your )?(?:work |employment )?visas?|"
+    r"(?:relocation (?:support|assistance) and visa sponsorship|"
+    r"with (?:UK )?skilled worker visa sponsorship)|"
     # International applications alone do not imply that a visa is available.
     r"open to international (?:applicants|candidates) (?:ready|willing) to relocate\b[^.!?]{0,180}[.!]\s*"
     r"we(?:['’]ll| will) (?:support you with|provide|offer) visa (?:assistance|support)|"
@@ -124,7 +126,8 @@ _YEAR_COUNT = r"(?:\d{1,2}|" + "|".join(_YEAR_WORDS) + ")"
 _MIN_YEARS = re.compile(
     rf"\b(?P<minimum>{_YEAR_COUNT})\s*(?:(?:[-–—]|to)\s*{_YEAR_COUNT})?\s*\+?\s*"
     r"years?\b(?:[’']?\s+(?:of\s+)?(?:(?:post[- ]?graduat(?:e|ion)|after graduation)\s+)?"
-    r"(?:(?:relevant|professional|hands-on|work(?:ing)?|industry|commercial|full[- ]time)\s+){0,3}experience"
+    r"(?:(?:relevant|professional|hands-on|work(?:ing)?|industry|commercial|full[- ]time|practical)\s+){0,3}"
+    r"(?:[\w+#-]+ ){0,2}experience\b"
     r"|\s+(?:in|building|developing|working))", re.I
 )
 _GRAD_REQUIRED = re.compile(
@@ -197,12 +200,15 @@ def _scope_names(value):
 
 def _sponsor_evidence(body):
     for match in _RELOCATION.finditer(body):
-        before = re.split(r"[.!?;\n]", body[max(0, match.start() - 30):match.start()])[-1]
-        after = body[match.end():match.end() + 50]
-        if not re.search(r"\b(?:no|not|whether|if|need|require)\b", before, re.I) and not re.match(
-            r"\s+(?:for|to) (?:other|certain|selected|some)\b", after, re.I
-        ):
-            return match[0]
+        before = re.split(r"[.!?;\n]", body[max(0, match.start() - 75):match.start()])[-1]
+        after = re.split(r"[.!;\n]", body[match.end():match.end() + 90])[0]
+        if re.search(r"\b(?:no|not|without|cannot|whether|if|need|require|unable|ask|wondering|assistance|experience|help)\b", before, re.I):
+            continue
+        if re.search(r"\b(?:only|limited to|except|excluding|unavailable|not|cannot|if|"
+                     r"subject to|depending on|for other|for certain|for selected|for some|"
+                     r"for existing|for current|for specific|for applicants from|for candidates from)\b|\?", after, re.I):
+            continue
+        return match[0]
     return ""
 
 
@@ -522,7 +528,52 @@ def mandatory_mismatch(row, body, cv_text):
     return ""
 
 
-def experience_gap(description, experience_level):
+_PROFESSIONAL = re.compile(r"\b(?:professional|commercial|industry|full[- ]time|work(?:ing)?)\b", re.I)
+_GRADUATE_ALTERNATIVE = re.compile(
+    r"^\s*[,;:]?\s*(?:or (?:a )?(?:recent|new|fresh) graduates?\s*$|(?:or\s+)?(?:recent|new|fresh) graduates?"
+    r"(?: with (?:relevant )?(?:projects|coursework))? (?:are )?(?:also )?(?:welcome|eligible|may apply)\b)", re.I)
+_YEAR_LABEL = re.compile(
+    rf"\b(?:required experience|experience(?: required)?|minimum experience|years of experience)\s*:\s*"
+    rf"(?P<minimum>{_YEAR_COUNT})\s*\+?\s*years?\b", re.I)
+
+
+def _year_count(match):
+    value = match["minimum"].lower()
+    return int(value) if value.isdigit() else _YEAR_WORDS.index(value)
+
+
+def _covers_skills(requirement, available):
+    """Require each named skill, allowing an explicitly offered choice."""
+    from pipeline.cv_evidence import skills
+    required = skills(requirement)
+    if required <= available:
+        return True
+    if re.search(r"\bor\b", requirement, re.I):
+        prefix, _, alternatives = requirement.lower().partition("either ")
+        if alternatives:
+            return skills(prefix) <= available and bool(skills(alternatives) & available)
+        if not re.search(r"\band\b", requirement, re.I):
+            return bool(required & available)
+    return False
+
+
+def _professional_year(cv, requirement):
+    """Only count a positive, explicit duration with the requested tools."""
+    from pipeline.cv_evidence import positive, skills
+    cv = cv.partition("=== PUBLIC GITHUB PROJECTS ===")[0]
+    for line in re.split(r"[;\n]|(?<=[.!?])\s+", cv):
+        if not _PROFESSIONAL.search(line) or not positive(line, cv):
+            continue
+        if re.search(r"\b(?:less than|under|up to|at most|fewer than|internship|coursework)\b", line, re.I):
+            continue
+        if not any(_year_count(m) for m in _MIN_YEARS.finditer(line)):
+            continue
+        if _covers_skills(requirement, skills(line)):
+            return True
+    return False
+
+
+def experience_gap(description, experience_level, cv_text=None):
     if experience_level != "entry":
         return ""
     body = text(description)
@@ -533,10 +584,18 @@ def experience_gap(description, experience_level):
                          before + match[0] + after, re.I):
             return "The posting asks for graduate-level enrollment or a graduate degree."
     # Qualifiers apply to a requirement, not every skill in the sentence.
-    for clause in re.split(r"[.!?;\n,]|\b(?:but|whereas|however)\b", body, flags=re.I):
-        for match in _MIN_YEARS.finditer(clause):
-            before = clause[:match.start()]
-            after = clause[match.end():]
+    for part in re.finditer(r"[^.!?;\n,]+", body):
+        for match in [*_MIN_YEARS.finditer(part[0]), *_YEAR_LABEL.finditer(part[0])]:
+            clause = part[0]
+            before = re.split(r"\b(?:but|whereas|however)\b", clause[:match.start()], flags=re.I)[-1]
+            after = re.split(r"\b(?:but|whereas|however)\b", clause[match.end():], flags=re.I)[0]
+            prefix = body[:part.start() + match.start()].casefold()
+            if _OPTIONAL_SECTION.search(_SECTION_END.split(prefix)[-1]) and not _OBLIGATION.search((before + " " + after).lower()):
+                continue
+            if _GRADUATE_ALTERNATIVE.match(after) or (
+                not after.strip() and _GRADUATE_ALTERNATIVE.match(body[part.end():])
+            ):
+                continue
             if re.search(r"\b(?:up to|at most|no more than|less than|fewer than|maximum of)\s*$", before, re.I):
                 continue
             optional = r"(?:preferred|optional|desirable|a plus|bonus|nice[- ]to[- ]have|not required)"
@@ -545,12 +604,18 @@ def experience_gap(description, experience_level):
                     or re.search(rf"^\s+(?:in|with)\s+[^,;]{{1,40}}?\s+{optional}\b", after, re.I)
                     or re.search(r"\bor equivalent\b", after, re.I)):
                 continue
-            value = match["minimum"].lower()
-            minimum = int(value) if value.isdigit() else _YEAR_WORDS.index(value)
+            minimum = _year_count(match)
             if minimum and re.search(r"\b(?:post[- ]?graduat(?:e|ion)|after graduation)\b", match[0], re.I):
                 return f"Check experience after graduation: {match[0]}."
             if minimum >= 2:
                 return f"The posting asks for {match[0]}."
+            if minimum == 1 and cv_text is not None and (
+                _PROFESSIONAL.search(match[0]) or match.re is _YEAR_LABEL or
+                _OBLIGATION.search(before + " " + after) or re.search(r"\bat least\s*$", before, re.I)
+            ):
+                requirement = (match[0] + after).strip()[:160]
+                if not _professional_year(cv_text, requirement):
+                    return f"Verify the required experience: {requirement}."
     return ""
 
 
@@ -636,6 +701,29 @@ def _team_scope_only(quote, description):
     )
 
 
+_SKILL_REQUIRED = re.compile(
+    r"(?:^|[.!?;\n]\s*)"
+    r"(?:(?:you|applicants?|candidates?) must (?:know|be proficient in|have experience (?:with|in)) "
+    r"(?P<must>[^.!?;\n]{1,90})|experience (?:with|in) (?P<required>[^.!?;\n]{1,90}?) is required)"
+    r"(?=[.!?;\n]|$)", re.I)
+
+
+def _skill_gap(body, cv):
+    """Flag simple, explicit obligations only. Leave mixed logic for review."""
+    from pipeline.cv_evidence import skills, positive
+    for clause in _SKILL_REQUIRED.finditer(body):
+        phrase = clause["must"] or clause["required"]
+        if re.search(r"\b(?:optional|preferred|equivalent|for example|such as|including)\b", phrase, re.I):
+            continue
+        if not skills(phrase):
+            continue
+        source = cv.partition("=== PUBLIC GITHUB PROJECTS ===")[0]
+        available = set().union(*(skills(line) for line in source.splitlines() if positive(line, source)))
+        if not _covers_skills(phrase, available):
+            return f"Check this required skill: {phrase}."
+    return ""
+
+
 def assess_match(row, result, cv_text, description, experience_level, *, posting_excerpt=None, cv_excerpt=None):
     """Use evidence for the recommendation, with skill fit and geography independent."""
     complete = row.get("description_quality") in {None, "source", "verified"}
@@ -643,7 +731,8 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     state, location_note, route = classify_posting_location(row, body, text(row.get("home_country")) or "Palestine")
     blocker = mandatory_mismatch(row, body, cv_text)
     clearance = _CLEARANCE_REQUIRED.search(body)
-    gap = experience_gap(body, experience_level)
+    gap = experience_gap(body, experience_level, cv_text)
+    skill_gap = _skill_gap(body, cv_text)
     posting_excerpt = (description if posting_excerpt is None else posting_excerpt) if complete else ""
     cv_excerpt = cv_text if cv_excerpt is None else cv_excerpt
     role_quote = grounded_excerpt(result.get("role_evidence"), posting_excerpt)
@@ -652,7 +741,19 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     if gap_quote and (_team_scope_only(gap_quote, body) or _optional_only(gap_quote, body)
                       or _routine_screening(gap_quote)):
         gap_quote = ""
-    score = (3 * result["tech_fit"] + 2 * result["experience_fit"] + 2) // 5
+    # Keep promising stretches reviewable but prevent an optimistic raw
+    # score from overriding a concrete qualification gap.
+    def fit_score():
+        return (3 * result["tech_fit"] + 2 * result["experience_fit"] + 2) // 5
+
+    plausible = result["is_valid"] and fit_score() >= 55 and result["tech_fit"] >= 55 and not blocker
+    # A short model quote can identify a minimum in a requirements table.
+    # Retain the literal gap and cap confidence only when the quote is a duration.
+    if gap or (experience_level == "entry" and re.fullmatch(r"[1-9]\d?\+?\s+years?", gap_quote, re.I)):
+        result["experience_fit"] = min(54, result["experience_fit"])
+    if skill_gap:
+        result["tech_fit"] = min(54, result["tech_fit"])
+    score = fit_score()
     result["match_percentage"] = score
     result["logistics_fit"] = {"eligible": 100, "international": 75, "unknown": 0, "excluded": 0}[state]
     result["description"] = description
@@ -662,7 +763,7 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     result["eligibility_note"] = location_note
     result["gap_note"] = blocker or (
         "The posting requires security clearance or national security vetting. Confirm that you can meet it."
-        if clearance else gap or (f'Check this requirement: "{gap_quote}"' if gap_quote else "")
+        if clearance else gap or skill_gap or (f'Check this requirement: "{gap_quote}"' if gap_quote else "")
     )
     from pipeline.cv_evidence import direct_support, recover
     evidence = direct_support(cv_quote, role_quote, cv_text, body)
@@ -678,7 +779,6 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     result["has_cv_evidence"] = evidence
     safe = not (result["suspicious"] or result["scam"] or row.get("pre_flagged_low_quality") is True)
     has_link = bool(posting_key(row.get("job_url")))
-    plausible = result["is_valid"] and score >= 55 and result["tech_fit"] >= 55 and not blocker
     # Requirements and evidence drive lead order before the raw CV percentage.
     result["review_priority"] = 0 if clearance else (
         1 + (1 if route == "regional" else 2 * bool(route)) + int(evidence) - int(bool(result["gap_note"]))

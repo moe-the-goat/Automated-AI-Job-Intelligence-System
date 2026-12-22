@@ -13,12 +13,12 @@ PREFETCH_LIMIT = 8
 _ROUTES = ("local", "remote", "international")
 _GENERAL_ROLE = re.compile(
     r"^(?:(?:junior|graduate|entry[- ]level|associate) )?"
-    r"(?:software (?:engineer|developer|engineering)|engineer|developer|software)"
+    r"(?:software (?:engineer|developer|engineering)|forward deployed engineer|engineer|developer|software)"
     r"(?: (?:intern(?:ship)?|i|graduate))?$", re.I,
 )
 _DUTY = re.compile(
     r"^(?:you(?:'ll| will) (?:help )?(?:to )?)?(?:build|design|develop|implement|train|deploy|"
-    r"maintain|test|work on|research|evaluate|contribute to)\b", re.I,
+    r"ship|maintain|test|work on|research|evaluate|contribute to)\b", re.I,
 )
 
 
@@ -238,8 +238,11 @@ def split_shortlist(frame, top_n, wildcard_count, paths):
     # Regional hiring is a useful lead for both evaluation passes, never
     # country evidence. Keep the guaranteed route slots for verified routes.
     frame = frame.assign(_regional=frame["hiring_route"].eq("regional"))
-    order = ["path_fit", "has_location_evidence", "_regional"]
-    order.extend(key for key in ("type_fit", "_complete_source", "_early") if key in frame)
+    order = ["path_fit"]
+    if "_no_known_gap" in frame:
+        order.append("_no_known_gap")
+    order.extend(["has_location_evidence", "_regional"])
+    order.extend(key for key in ("type_fit", "_complete_source", "_early", "_current_window") if key in frame)
     frame = frame.sort_values(order, ascending=False, kind="stable").drop(columns="_regional").reset_index(drop=True)
     if len(frame) <= top_n:
         return frame, frame.iloc[0:0]

@@ -266,7 +266,7 @@ def test_total_provider_outage_is_recorded_as_a_failed_run_for_retry():
 
 def test_leads_only_email_links_back_to_feedback_for_that_run():
     config, _, _ = run_worker_with_model_outage(
-        lambda *_, **__: json.dumps(VERDICT), dry_run=False, location="Singapore",
+        lambda *_, **__: json.dumps(VERDICT), dry_run=False, location="Remote, EMEA",
     )
     assert config["_persist_job_results"].call_args.args[3].empty
     config["create_feedback_token"].assert_called_once()
@@ -317,3 +317,12 @@ def test_small_preview_caps_embedding_pool_and_retries_without_writes():
     _assert_no_writes(config)
     assert len(config["attach_similarity"].call_args.args[0]) == 12
     assert recovered == reads == 12
+
+
+def test_unverified_workplace_stays_on_dashboard_even_after_provider_recovery():
+    config, _, _ = run_worker_with_model_outage(
+        lambda *_, **__: json.dumps(VERDICT), dry_run=False, location="Singapore",
+    )
+    assert len(config["_persist_job_results"].call_args.args[4]) == 7
+    config["create_feedback_token"].assert_not_called()
+    config["send_email_transport"].assert_not_called()

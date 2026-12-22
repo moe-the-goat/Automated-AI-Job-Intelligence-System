@@ -15,8 +15,8 @@ from pipeline.retrieval import still_hiring_label
 MARK = "JOB_PREVIEW_V1 "
 
 
-def report_rows(scored, unique, *, min_match=0):
-    winners = set(unique["posting_key"])
+def report_rows(scored, unique, *, min_match=0, email_keys=None):
+    winners = set(unique.get("posting_key", []))
     rows = []
     for job in scored.to_dict("records"):
         scored_ok = job["verdict_received"]
@@ -37,6 +37,8 @@ def report_rows(scored, unique, *, min_match=0):
             if status in {"confirmed", "review"}:
                 info["delivery"] = ("Included in digest" if info["match_percentage"] >= min_match
                                     else f"Dashboard only (email minimum {min_match}%)")
+                if email_keys is not None and job["posting_key"] not in email_keys and info["match_percentage"] >= min_match:
+                    info["delivery"] = "Dashboard only (review criteria or lead limit)"
             info["eligibility"] = text(job.get("eligibility_note"))
             if "Another listing" in info["eligibility"]:
                 info["related_listing"] = text(job.get("palestine_board_reference"))
@@ -67,8 +69,8 @@ def render(rows):
         print("\n".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", line) for line in lines), end="\n\n")
 
 
-def show_report(scored, unique, *, min_match=0):
-    rows = report_rows(scored, unique, min_match=min_match)
+def show_report(scored, unique, *, min_match=0, email_keys=None, funnel=None):
+    rows = report_rows(scored, unique, min_match=min_match, email_keys=email_keys)
     if os.getenv("GITHUB_ACTIONS") != "true":
         if not os.getenv("CI"):
             render(rows)
@@ -78,14 +80,15 @@ def show_report(scored, unique, *, min_match=0):
         print("Private report omitted. Supply a public key and user_id for a targeted preview.")
         return
     box = SealedBox(PublicKey(bytes.fromhex(key)))
-    payload = json.dumps(rows, ensure_ascii=False).encode()
+    report = {"rows": rows, "sources": funnel.counts} if funnel is not None else rows
+    payload = json.dumps(report, ensure_ascii=False).encode()
     encrypted = base64.b64encode(box.encrypt(zlib.compress(payload))).decode()
     parts = [encrypted[i:i+2000] for i in range(0, len(encrypted), 2000)]
     for i, part in enumerate(parts):
         print(f"{MARK}{i}/{len(parts)} {part}")
 
 
-def decode(lines, private):
+def decode_report(lines, private):
     parts = {}
     total = 0
     for line in lines:
@@ -101,6 +104,11 @@ def decode(lines, private):
     return json.loads(zlib.decompress(SealedBox(private).decrypt(encrypted)))
 
 
+def decode(lines, private):
+    report = decode_report(lines, private)
+    return report["rows"] if isinstance(report, dict) else report
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("keygen", "read"))
@@ -113,4 +121,8 @@ if __name__ == "__main__":
         print(bytes(private.public_key).hex())
     else:
         with open(args.keyfile, "rb") as f:
-            render(decode(sys.stdin, PrivateKey(f.read())))
+            report = decode_report(sys.stdin, PrivateKey(f.read()))
+            if isinstance(report, dict):
+                print(json.dumps(report["sources"], indent=2))
+                report = report["rows"]
+            render(report)

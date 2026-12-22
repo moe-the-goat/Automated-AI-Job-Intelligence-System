@@ -13,7 +13,7 @@ raw job dicts (un-filtered, un-AI'd) tagged with `source`:
     * Regional and per-company JobSpy (LinkedIn)
     * Public Telegram channels  (t.me/s web preview)
     * jobs.ps  (JSON-LD JobPosting)
-Then runs the ghost-listing HEAD-probe to drop dead DDG URLs.
+Search links are checked before each partial snapshot.
 
 The CALLER is responsible for: pipeline filtering (apply_pipeline_filters with
 local=True), AI evaluation, dedup tracker, and delivery. This module only
@@ -192,7 +192,7 @@ def ddg_search_for_jobs(company_name, domain, linkedin_handle=None):
         logger.warning("DDG LinkedIn search failed for %s: %s", company_name, e)
 
     # 2. Company Website (require a SPECIFIC job-detail URL, not a landing page).
-    if domain:
+    if domain and not search_paused():
         try:
             qualifier = f'"{company_name}" ' if domain in {"jobs.ps", "linkedin.com", "indeed.com", "bayt.com"} else ""
             q2 = f"site:{domain} {qualifier}(hiring OR careers OR jobs OR vacancy)"
@@ -231,7 +231,7 @@ def is_linkedin_only_website(url):
     their jobs website and have no scrapeable careers page. ATS detection fails,
     and the per-company DDG/website dance can then only ever return old or
     non-specific LinkedIn URLs — pure search noise (and captcha/429 hits) with
-    zero usable jobs. We skip that dance for these. ATS + JobSpy still run.
+    zero usable jobs. Regional and company searches still cover these firms.
     """
     s = str(url or "").strip().lower()
     if not s or s == "nan":
@@ -400,7 +400,7 @@ _LOCAL_AREA = re.compile(
 )
 
 
-def _regional_linkedin_jobs(search, lookback_days, *, nvidia_fallback=False):
+def _regional_linkedin_jobs(search, lookback_days, *, nvidia_fallback=False, deadline=None):
     """Discover employers outside the spreadsheets. LinkedIn sometimes resolves
     'State of Palestine' to Iowa, so always verify the result's actual area."""
     jobs = {}
@@ -409,6 +409,8 @@ def _regional_linkedin_jobs(search, lookback_days, *, nvidia_fallback=False):
     if nvidia_fallback:
         queries.append(("Ramallah", "NVIDIA"))
     for location, term in queries:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         try:
             results = search(
                 site_name=["linkedin"], search_term=term, location=location,
@@ -425,6 +427,147 @@ def _regional_linkedin_jobs(search, lookback_days, *, nvidia_fallback=False):
     return list(jobs.values())
 
 
+# Separate launch budgets. A slow third-party search cannot starve the
+# first-party sweep. The outer deadline still applies across all three passes.
+_EMPLOYER_SECONDS = 660
+_COMPANY_SEARCH_SECONDS = 135
+_WEB_SECONDS = 100
+
+
+def _rotate(rows, day):
+    """Move the starting point daily, including when a run times out."""
+    if not rows:
+        return []
+    # A fractional stride spreads consecutive days across either spreadsheet
+    # without requiring shared mutable state or a persistent preview cache.
+    start = int((day * 0.61803398875 % 1) * len(rows))
+    return rows[start:] + rows[:start]
+
+
+def _live_search_hit(job):
+    """Keep only a positive response for the exact link, not a login redirect."""
+    url = text(job.get("job_url"))
+    if not url.startswith("https://") or not posting_key(url):
+        return False
+    try:
+        return 200 <= requests.head(url, timeout=4, allow_redirects=False).status_code < 300
+    except requests.RequestException:
+        return False
+
+
+def _collect_companies(frame, gemini_key, lookback_days, deadline, raw_jobs, stats, save_progress):
+    from pipeline.core_websearch import search_paused
+
+    day = datetime.now(timezone.utc).date().toordinal()
+    companies = []
+    sites = []
+    for item in frame.to_dict("records"):
+        name = text(item.get("company name"))
+        if not name:
+            continue
+        website = text(item.get("jobs website"))
+        domain = extract_domain(website).casefold()
+        # Shared boards are handled at source level. Don't send a blocked
+        # jobs.ps page back through alternate per-company fetch paths.
+        if domain == "jobs.ps" or domain.endswith(".jobs.ps"):
+            domain = ""
+        companies.append((name, domain, text(item.get("linkedin profile"))))
+        if domain and not is_linkedin_only_website(website):
+            sites.append((name, website))
+
+    tried = searches = web = verified = stops = 0
+    ats_cache = AtsCache()
+    stage_end = min(deadline, time.monotonic() + _EMPLOYER_SECONDS)
+    for name, website in _rotate(sites, day):
+        if time.monotonic() >= stage_end:
+            stops += 1
+            break
+        tried += 1
+        try:
+            jobs = get_ats_jobs(name, website, cache=ats_cache, gemini_api_key=gemini_key,
+                                jina_fallback=bool(gemini_key))
+        except Exception as exc:
+            logger.warning("Employer listing failure: %s", type(exc).__name__)
+            continue
+        if jobs:
+            for job in jobs:
+                job.setdefault("source", "ats_api")
+            raw_jobs.extend(jobs)
+            stats["ats_jobs"] += len(jobs)
+            save_progress()
+    if not preview.get():
+        ats_cache.save()
+        save_careers_cache()
+
+    known = {posting_key(job.get("job_url")) for job in raw_jobs}
+    stage_end = min(deadline, time.monotonic() + _COMPANY_SEARCH_SECONDS)
+    # Stop after repeated empty queries, even when the search library
+    # masks provider errors. Every company gets a turn over time.
+    empty = 0
+    ordered = _rotate(companies, day)
+    for name, _, _ in ordered:
+        if time.monotonic() >= stage_end or empty >= 8:
+            stops += 1
+            break
+        searches += 1
+        try:
+            from jobspy import scrape_jobs
+            results = scrape_jobs(site_name=["linkedin"], search_term=name, location="Ramallah",
+                                  distance=100, results_wanted=5, hours_old=lookback_days * 24)
+            additions = []
+            for row in results.to_dict("records"):
+                url = posting_key(row.get("job_url"))
+                if url and url not in known and _local_company_matches(name, row.get("company")):
+                    additions.append(row)
+                    known.add(url)
+        except Exception as exc:
+            logger.warning("Company search failure: %s", type(exc).__name__)
+            empty += 1
+            continue
+        if additions:
+            empty = 0
+            raw_jobs.extend(additions)
+            stats["jobspy_jobs"] += len(additions)
+            save_progress()
+        else:
+            empty += 1
+
+    stage_end = min(deadline, time.monotonic() + _WEB_SECONDS)
+    empty = 0
+    for name, domain, linkedin in ordered:
+        if domain == "linkedin.com" or domain.endswith(".linkedin.com"):
+            continue
+        if time.monotonic() >= stage_end or empty >= 6 or search_paused():
+            stops += 1
+            break
+        web += 1
+        try:
+            results = ddg_search_for_jobs(name, domain, linkedin_handle=extract_linkedin_handle(linkedin))
+        except Exception as exc:
+            logger.warning("Company web search failure: %s", type(exc).__name__)
+            empty += 1
+            continue
+        additions = []
+        for job in results:
+            if time.monotonic() >= stage_end:
+                break
+            url = posting_key(job.get("job_url"))
+            if url and url not in known and _live_search_hit(job):
+                additions.append(job)
+                known.add(url)
+        if additions:
+            empty = 0
+            verified += len(additions)
+            raw_jobs.extend(additions)
+            stats["ddg_jobs"] += len(additions)
+            save_progress()
+        else:
+            empty += 1
+
+    logger.info("Local coverage: %d/%d employer sites, %d company searches, %d web searches, "
+                "%d verified links, %d budget stops.", tried, len(sites), searches, web, verified, stops)
+
+
 def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS, checkpoint=None):
     """Gather raw local-market jobs from every local source. Returns a list of dicts.
 
@@ -434,15 +577,16 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
 
     Returns (raw_jobs, stats) where stats has per-source counts for logging.
     """
+    # The shared workflow has a 25-minute hard stop. Leave time for an
+    # in-flight HTTP request, cache writes and the final snapshot.
+    deadline = time.monotonic() + 21 * 60
     raw_jobs = []
     stats = {"ats_jobs": 0, "ddg_jobs": 0, "jobspy_jobs": 0, "telegram_jobs": 0, "jobsps_jobs": 0}
 
     def save_progress():
         if checkpoint is not None:
-            # Full collection verifies search snippets before handing them off.
-            # A partial snapshot contains only source-backed rows.
-            source_jobs = [job for job in raw_jobs if not str(job.get("source", "")).startswith("ddg_")]
-            checkpoint(drop_stale_ats_jobs(source_jobs))
+            # Search hits enter raw_jobs only after their own live-link check.
+            checkpoint(drop_stale_ats_jobs(raw_jobs))
 
     # Public Telegram channels.
     if TELEGRAM_JOB_CHANNELS:
@@ -492,11 +636,12 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
     except Exception as exc:
         logger.warning("NVIDIA feed unavailable: %s", type(exc).__name__)
 
-    regional_urls = set()
     try:
         from jobspy import scrape_jobs
-        regional = _regional_linkedin_jobs(scrape_jobs, lookback_days, nvidia_fallback=not direct)
-        regional_urls = {job["job_url"] for job in regional}
+        regional = _regional_linkedin_jobs(
+            scrape_jobs, lookback_days, nvidia_fallback=not direct,
+            deadline=min(deadline, time.monotonic() + 120),
+        )
         logger.info("Regional LinkedIn contributed %d distinct listing(s).", len(regional))
         if regional:
             stats["jobspy_jobs"] += len(regional)
@@ -509,82 +654,9 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
     if companies_df.empty:
         logger.warning("No local companies loaded — skipping per-company sources.")
     else:
-        ats_cache = AtsCache()
-        for _, row in companies_df.iterrows():
-            company_name = str(row.get("company name", "")).strip()
-            website = str(row.get("jobs website", ""))
-            linkedin_url = str(row.get("linkedin profile", ""))
-            domain = extract_domain(website)
-            linkedin_handle = (
-                extract_linkedin_handle(linkedin_url)
-                if linkedin_url and linkedin_url.lower() != "nan" else None
-            )
-            if not company_name or company_name == "nan":
-                continue
+        _collect_companies(companies_df, gemini_key, lookback_days, deadline, raw_jobs, stats, save_progress)
 
-            # ATS API (cached detection) + Jina fallback when a Gemini key is set.
-            if website and website.lower() != "nan":
-                try:
-                    ats_jobs = get_ats_jobs(
-                        company_name, website, cache=ats_cache,
-                        gemini_api_key=gemini_key, jina_fallback=bool(gemini_key),
-                    )
-                    if ats_jobs:
-                        logger.info("ATS yielded %d job(s) for %s", len(ats_jobs), company_name)
-                        # Tag the source so the stale-ATS filter can target these
-                        # (core_ats doesn't set a source field itself).
-                        for j in ats_jobs:
-                            j.setdefault("source", "ats_api")
-                        stats["ats_jobs"] += len(ats_jobs)
-                        raw_jobs.extend(ats_jobs)
-                        save_progress()
-                except Exception as e:
-                    logger.warning("ATS scrape failed for %s: %s", company_name, str(e)[:120])
-
-            # DDG (LinkedIn posts + careers) via core_websearch (Google/DDG).
-            # Skip companies whose only 'website' is a LinkedIn URL — ATS can't
-            # detect them and the DDG dance returns only old / non-specific links
-            # (pure noise + captcha hits) for zero usable jobs.
-            if is_linkedin_only_website(website):
-                logger.info(
-                    "Skipping per-company DDG for %s — website is LinkedIn-only (no careers page).",
-                    company_name,
-                )
-            else:
-                try:
-                    ddg_jobs = ddg_search_for_jobs(company_name, domain, linkedin_handle=linkedin_handle)
-                    stats["ddg_jobs"] += len(ddg_jobs)
-                    raw_jobs.extend(ddg_jobs)
-                except Exception as e:
-                    logger.warning("DDG search failed for %s: %s", company_name, str(e)[:120])
-
-            # JobSpy (LinkedIn, name-matched to avoid generic results).
-            try:
-                from jobspy import scrape_jobs  # lazy import
-                jobspy_res = scrape_jobs(
-                    site_name=["linkedin"], search_term=company_name,
-                    location="Ramallah", distance=100, results_wanted=5,
-                    hours_old=lookback_days * 24,
-                )
-                for _, j_row in jobspy_res.iterrows():
-                    if (text(j_row.get("job_url")) not in regional_urls
-                            and _local_company_matches(company_name, j_row.get("company"))):
-                        raw_jobs.append(j_row.to_dict())
-                        stats["jobspy_jobs"] += 1
-            except Exception as e:
-                logger.warning("JobSpy failed for %s: %s", company_name, str(e)[:120])
-            else:
-                if not jobspy_res.empty:
-                    save_progress()
-
-        if not preview.get():
-            ats_cache.save()
-            save_careers_cache()
-
-    # Drop stale ATS listings (still 200 in the API but long abandoned) and
-    # dead DDG URLs (404/410) before the AI sees them.
     raw_jobs = drop_stale_ats_jobs(raw_jobs)
-    raw_jobs = drop_dead_ddg_urls(raw_jobs)
     return raw_jobs, stats
 
 

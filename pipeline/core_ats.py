@@ -862,7 +862,10 @@ def _gemini_structure_jobs(text_content, careers_url, company_name, gemini_api_k
     try:
         from google import genai                   # lazy — keeps QA imports cheap
         from pipeline.core_llm import throttle_gemini  # share the Gemini 15-RPM budget
-        client = genai.Client(api_key=gemini_api_key)
+        # Bound a slow page extraction so other employers keep their turn.
+        client = genai.Client(api_key=gemini_api_key, http_options={
+            "timeout": 20_000, "retry_options": {"attempts": 1},
+        })
         # Pace this on the SAME per-account bucket as the verdict path, so the
         # two Flash Lite paths never burst the shared per-minute limit between them.
         throttle_gemini(gemini_api_key)

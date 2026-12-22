@@ -380,7 +380,7 @@ def apply_pipeline_filters(combined_jobs, tracker=None, local=False, experience_
         'data scientist', 'data engineer', 'data analyst',
         'artificial intelligence', 'neural', 'nlp', 'natural language',
         'computer vision', 'llm', 'large language model', 'generative ai',
-        'research engineer', 'research scientist',
+        'research engineer', 'research scientist', 'forward deployed engineer',
         # Platform / Infrastructure
         'devops', 'site reliability', 'sre', 'platform engineer',
         'cloud engineer', 'cloud developer', 'infrastructure engineer',

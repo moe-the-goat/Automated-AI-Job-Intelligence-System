@@ -1,5 +1,7 @@
 """Resolve posting text and its provenance before running either AI evaluator."""
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 import re
 from time import monotonic
 from dataclasses import dataclass
@@ -264,6 +266,24 @@ def parse_posting_page(markup, url, row, *, alternate=False, now=None):
     return None
 
 
+_FETCH_COUNTS = ContextVar("posting_fetch_counts", default=None)
+
+
+@contextmanager
+def observe_fetches(counts):
+    token = _FETCH_COUNTS.set(counts)
+    try:
+        yield
+    finally:
+        _FETCH_COUNTS.reset(token)
+
+
+def _record(outcome):
+    counts = _FETCH_COUNTS.get()
+    if counts is not None:
+        counts[outcome] += 1
+
+
 def _read_public(url):
     # Redirects may be useful for canonical job links. Keep them on approved
     # posting hosts and preserve the exact identity across the hop.
@@ -281,6 +301,7 @@ def _read_public(url):
                 url = next_url
                 continue
             if response.status_code != 200:
+                _record(f"http_{response.status_code}")
                 return "", url
             content = bytearray()
             for chunk in response.iter_content(32768):
@@ -343,8 +364,14 @@ def fetch_posting_description(url, row, *, alternate=False):
             if posting is not None:
                 return posting
         markup, page_url = _read_public(url)
-        return parse_posting_page(markup, page_url, row, alternate=alternate) if markup else None
+        if not markup:
+            return None
+        posting = parse_posting_page(markup, page_url, row, alternate=alternate)
+        if not posting:
+            _record("page_unverified")
+        return posting
     except (requests.RequestException, ValueError, LookupError, RecursionError):
+        _record("fetch_error")
         return None
 
 

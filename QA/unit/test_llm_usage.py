@@ -258,7 +258,7 @@ def test_careers_structuring_routes_through_gemini_throttle():
             return _Resp()
 
     class _Client:
-        def __init__(self, api_key=None):
+        def __init__(self, api_key=None, http_options=None):
             self.models = _Models()
 
     fake_genai = types.SimpleNamespace(Client=_Client)

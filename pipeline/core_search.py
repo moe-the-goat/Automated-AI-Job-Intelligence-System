@@ -277,6 +277,61 @@ def parse_himalayas_payload(payload):
     return pd.DataFrame(parsed)
 
 
+# Public Ashby boards with explicit cross-border hiring on individual roles.
+# One board request per shared collection, no detail scraping or extra model calls.
+_INTERNATIONAL_BOARDS = {
+    "Resonance": "Resonance",
+    "stratos": "STRATOS Technologies",
+    "refractal": "Refractal",
+    "seamflow": "Seamflow",
+    "railway": "Railway",
+}
+
+
+def _international_openings(token, rows):
+    """Only admit listed, complete postings with a plausible international route.
+
+    Do not convert office locations into remote labels. Sponsorship and workplace
+    eligibility still go through the normal per-candidate checks downstream.
+    """
+    from pipeline.core_match import posting_key
+    from pipeline.core_posting import source_description
+
+    openings = {}
+    for row in rows:
+        url = posting_key(row.get("job_url"))
+        if (not url or not re.fullmatch(rf"https://jobs\.ashbyhq\.com/{re.escape(token)}/[\w-]+/?",
+                                       row.get("job_url") or "", re.I)
+                or not re.search(r"\b(?:engineer|engineering|developer|data scientist|programmer)\b",
+                                 row.get("title") or "", re.I)
+                or re.search(r"\b(?:talent|sales|recruiter|manager|director|head|community)\b",
+                             row["title"], re.I)):
+            continue
+        posting = source_description(row)
+        if posting.quality != "source":
+            continue
+        worldwide = (
+            row.get("is_remote") is True and not row.get("secondary_locations")
+            and re.fullmatch(r"(?:Remote - )?(?:Global|Worldwide)", row.get("location") or "", re.I)
+        )
+        if worldwide:
+            row = dict(row, hiring_scope="Worldwide")
+        elif not re.search(r"\b(?:visas? (?:sponsorship|and relocation support)|sponsor (?:work )?visas?)\b",
+                           posting.body, re.I):
+            continue
+        openings.setdefault(url, row)
+
+    def priority(row):
+        title = row["title"]
+        if re.search(r"\b(?:junior|graduate|entry[- ]level|intern(?:ship)?|new grad)\b", title, re.I):
+            return 0
+        return 2 if re.search(r"\b(?:senior|staff|lead|principal|sr)\b", title, re.I) else 1
+
+    # Limit the contribution of any one board without losing graduate postings
+    # solely because they are listed after a block of experienced positions.
+    return sorted(openings.values(), key=priority)[:12]
+
+
 def fetch_international_employer_jobs():
     """Direct employer boards add coverage independently of scraped aggregators."""
     from pipeline.core_ats import fetch_ashby_jobs, fetch_greenhouse_jobs, fetch_lever_jobs
@@ -291,13 +346,16 @@ def fetch_international_employer_jobs():
         (fetch_lever_jobs, "coinmarketcap", "CoinMarketCap"),
         (fetch_ashby_jobs, "ElevenLabs", "ElevenLabs"),
         (fetch_ashby_jobs, "cohere", "Cohere"),
+        *((fetch_ashby_jobs, token, name) for token, name in _INTERNATIONAL_BOARDS.items()),
     ]
 
     def read_board(spec):
         fetch, token, company = spec
         try:
             rows = fetch(token, company)
-            if token in {"ElevenLabs", "cohere"}:
+            if token in _INTERNATIONAL_BOARDS:
+                rows = _international_openings(token, rows)
+            elif token in {"ElevenLabs", "cohere"}:
                 # Ashby uses primary "Remote" or "Middle East" labels alongside
                 # narrower secondary locations. Preserve both for eligibility.
                 rows = [
@@ -322,6 +380,8 @@ def fetch_international_employer_jobs():
                 row["source"] = f"ats_{token.lower()}"
                 # Only exact requisition labels count. EMEA or company-wide
                 # distributed work policies never imply worldwide eligibility.
+                if token in _INTERNATIONAL_BOARDS:
+                    continue
                 if global_remote_only or re.fullmatch(
                     r"Home based - Worldwide|Remote, Global", row.get("location") or "", re.I,
                 ):

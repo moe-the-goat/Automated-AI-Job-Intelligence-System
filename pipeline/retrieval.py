@@ -43,14 +43,23 @@ def select_open_roles(frame, cv, level):
                 and text(row["job_url"]).startswith("https://")):
             continue
         body = row["description"]
-        if experience_gap(body, level):
+        if experience_gap(body, level, cv):
             continue
         overlap = len(profile & skills(body))
         junior = bool(_EARLY.search(row["title"]))
         if not overlap and not junior:
             continue
         ranked.append(((level == "entry" and junior, min(6, overlap), row["listed_date"]), idx))
-    chosen = [idx for _, idx in sorted(ranked, reverse=True)[:MAX_OPEN_ROLES]]
+    # Keep junior roles first, then interleave employers within each tier.
+    # Backfill unused space instead of enforcing a hard employer cap.
+    turns = Counter()
+    def rank(item):
+        (early, _, _), idx = item
+        key = (early, text(frame.loc[idx].get("company")).casefold())
+        turns[key] += 1
+        return (not early, turns[key])
+    diversified = sorted(sorted(ranked, reverse=True), key=rank)
+    chosen = [idx for _, idx in diversified[:MAX_OPEN_ROLES]]
     result = pd.concat([frame[~older], frame.loc[chosen]], ignore_index=True)
     if level == "entry":
         result["_early"] = result["title"].str.contains(_EARLY)

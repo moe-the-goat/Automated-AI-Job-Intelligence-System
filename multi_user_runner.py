@@ -78,9 +78,8 @@ from pipeline.core_notify import MATCH_DISPLAY_THRESHOLD, format_match_digest
 from pipeline.core_llm import verdict_provider_run
 from pipeline.core_match import is_internship, listing_key, mandatory_mismatch, posting_key, text as posting_text
 from pipeline.core_posting import clean_description, source_description
-from pipeline.core_shortlist import (
-    enrich_shortlist_candidates, evaluable_candidates, shortlist_metadata, split_shortlist, refill_missing, prepare_reserve,
-)
+from pipeline.core_shortlist import shortlist_metadata, split_shortlist
+from pipeline.funnel import Funnel, before_ranking, digest_leads
 # Transport: Gmail SMTP (sends to any recipient, no domain needed). Replaced
 # Resend, which required a verified custom domain to reach arbitrary addresses.
 from pipeline.core_email_smtp import send_email as send_email_transport
@@ -1389,6 +1388,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 preference_cache[key] = preference_provider(row) if preference_provider else ""
             return preference_cache[key]
 
+        audit = Funnel()
         # 2. Scrape — global (per-user searches + public APIs) and shared local.
         # Tag provenance HERE, before the merge, so the origin survives the
         # URL-dedup concat and lands in job_results (task W1 — the web app
@@ -1431,6 +1431,8 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             if not l.empty:
                 filtered_parts.append(l)
 
+        audit.stage(global_jobs, "collected")
+        audit.stage(local_jobs, "collected")
         if not filtered_parts:
             logger.info("User %s: 0 jobs survived the pre-filters.", user_id)
             if not dry_run:
@@ -1441,16 +1443,21 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             pd.concat(filtered_parts, ignore_index=True), user, experience_level,
             blocked_companies=load_blocked_companies(user_id, client),
         )
+        audit.stage(combined, "prepared")
         combined = select_open_roles(combined, user["cv_text"], experience_level)
+        audit.stage(combined, "window")
         description_cache = {}
-        if not combined.empty:
-            combined = enrich_shortlist_candidates(combined, paths, user["cv_text"], description_cache)
-            before = len(combined)
-            combined = evaluable_candidates(combined)
-            logger.info("Skipped %d missing or non-English descriptions before ranking.", before - len(combined))
+        top_n = max(1, int(user.get("ai_eval_top_n") or AI_EVAL_TOP_N))
+        probe_limit = 12 if sample_preview() else min(72, top_n + WILDCARD_COUNT + LOWER_RANKED_EVAL_LIMIT + 12)
+        combined = before_ranking(combined, paths, user["cv_text"], experience_level,
+                                  description_cache, audit, limit=probe_limit)
+        logger.info("Source quality before ranking: %s", dict(audit.counts))
         stats["filtered"] = int(len(combined))
         if combined.empty:
-            if not dry_run:
+            if dry_run:
+                from pipeline.preview_report import show_report
+                show_report(combined, combined, funnel=audit)
+            else:
                 _finalize_run(client, run_id, status="success", **stats)
             return
 
@@ -1515,31 +1522,11 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                     user_id, SIMILARITY_FLOOR, sims.min(), sims.max(), sims.median(), dropped, before,
                 )
 
-        # Resolve absent bodies before truncation, including on thin days.
-        before = len(combined)
-        combined = prepare_reserve(combined, paths, user["cv_text"], description_cache)
-        logger.info("Unusable postings removed before selection: %d", before - len(combined))
-
-        # 5. Split into AI-eval set + lower-ranked
-        if combined.empty:
-            if not dry_run:
-                _finalize_run(client, run_id, status="success", **stats)
-            return
-        top_n = max(1, int(user.get("ai_eval_top_n") or AI_EVAL_TOP_N))
+        # Only use complete postings that have passed the same eligibility
+        # and language checks as the model loop. No late replacement budget.
         ai_set, lower_ranked = split_shortlist(combined, top_n, WILDCARD_COUNT, paths)
-
-        # Apply the same deterministic checks as evaluation, without calling
-        # a provider. Resolve once per listing via the per-user description cache.
-        from pipeline.core_ai import _prepare_posting
-
-        def can_evaluate(row):
-            return _prepare_posting(row, experience_level, description_cache, user["cv_text"])[2] is None
-
-        before_refill = len(lower_ranked)
-        logger.info("Reserve before evaluation: %d candidates, %d complete", before_refill,
+        logger.info("Reserve before evaluation: %d candidates, %d complete", len(lower_ranked),
                     int(lower_ranked["_complete_source"].eq(True).sum()))
-        ai_set, lower_ranked = refill_missing(ai_set, lower_ranked, description_cache, screen=can_evaluate)
-        logger.info("Primary unusable selections replaced: %d", before_refill - len(lower_ranked))
 
         # 6. Top section, reusing descriptions already checked before ranking.
         ai_set = _run_ai_loop(
@@ -1557,13 +1544,6 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         retries = ai_set[ai_set["evaluation_failed"]].head(retry_limit)
         eval_slice = pd.concat([retries, lower_ranked], ignore_index=True).head(LOWER_RANKED_EVAL_LIMIT)
         if gemini_key and not eval_slice.empty:
-            # Keep failed primary retries in place. Fill secondary discovery
-            # slots only from candidates outside the existing secondary set.
-            new_count = len(eval_slice) - len(retries)
-            discovery, reserve = lower_ranked.iloc[:new_count], lower_ranked.iloc[new_count:]
-            discovery, unused = refill_missing(discovery, reserve, description_cache, screen=can_evaluate)
-            logger.info("Secondary unusable selections replaced: %d", len(reserve) - len(unused))
-            eval_slice = pd.concat([retries, discovery], ignore_index=True)
             eval_slice = _run_ai_loop(
                 eval_slice, user["cv_text"],
                 provider="gemini",
@@ -1600,9 +1580,18 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         logger.info("Unique shortlist outcomes by source: %s", _source_yield(unique))
         configured_floor = user.get("min_match_percentage")
         min_match = MATCH_DISPLAY_THRESHOLD if configured_floor is None else int(configured_floor)
+        email_top = _filter_by_min_match(valid_top, min_match)
+        email_lower = digest_leads(lower_ranked, min_match)
+        audit.stage(scored, "selected")
+        audit.stage(scored[scored["verdict_received"]], "scored")
+        audit.stage(valid_top, "confirmed")
+        audit.stage(lower_ranked, "review")
+        digest = pd.concat([email_top, email_lower])
+        audit.stage(digest, "email")
+        logger.info("Source quality after review: %s", dict(audit.counts))
         if dry_run:
             from pipeline.preview_report import show_report
-            show_report(scored, unique, min_match=min_match)
+            show_report(scored, unique, min_match=min_match, email_keys=set(digest["posting_key"]), funnel=audit)
         if not stats["ai_evaluated"] and scored["evaluation_failed"].any():
             raise RuntimeError("No AI provider returned a verdict for the shortlisted jobs.")
         if dry_run:
@@ -1620,8 +1609,6 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         # 9. Send email (skipped on --dry-run). Honor the user's min-match floor
         # for the EMAIL ONLY — every result is still persisted above, so the
         # dashboard shows the full set for review/feedback; the digest is curated.
-        email_top = _filter_by_min_match(valid_top, min_match)
-        email_lower = _filter_by_min_match(lower_ranked, min_match)
         if min_match > 0:
             logger.info(
                 "User %s: min_match=%d%% → emailing %d/%d top + %d/%d lower-ranked.",
@@ -1665,7 +1652,10 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 logger.warning("User %s: email send failed — run success, email FAILED: %s",
                                user_id, email_error)
 
-        kept_keys = set(valid_top.loc[~valid_top["posting_key"].isin(email_top["posting_key"]), "display_key"])
+        # Dashboard-only results have already been presented. A failed
+        # email must still be retryable, so only mark its rows on success.
+        saved = pd.concat([valid_top, lower_ranked])
+        kept_keys = set(saved.loc[~saved["posting_key"].isin(digest["posting_key"]), "display_key"])
         if email_status == "sent":
             kept_keys.update(email_top["display_key"])
             kept_keys.update(email_lower["display_key"])

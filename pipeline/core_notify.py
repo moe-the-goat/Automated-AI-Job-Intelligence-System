@@ -702,7 +702,7 @@ def format_match_digest(matches, leads, feedback_url=None, today=None, *, saved_
         subject = subject.replace(" · ", f" + {len(leads)} review lead{'s' if len(leads) != 1 else ''} · ", 1)
     shown = count + len(leads)
     if saved_count and saved_count > shown:
-        introduction += f" Showing {shown} of {saved_count} saved jobs at your {min_match}% email minimum."
+        introduction += f" Showing {shown} of {saved_count} saved jobs at your {min_match}% email minimum. Other leads remain on your dashboard."
     introduction += " CV fit estimates skills and experience. Check eligibility separately."
     plain = ["JOB ALERTS", introduction]
     body = [f'<h1 style="font-size:25px;margin:0 0 6px;color:#142438">Job Alerts</h1>'
