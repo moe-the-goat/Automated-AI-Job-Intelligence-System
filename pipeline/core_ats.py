@@ -777,8 +777,10 @@ def extract_text_from_html(html):
     try:
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(html, "html.parser")
-        for tag in soup(["script", "style", "noscript", "svg"]):
+        for tag in soup(["script", "style", "noscript", "svg", "select"]):
             tag.decompose()
+        for item in soup.select("[data-common--options-widget-target], [data-faceted-search-count], nav, footer"):
+            item.decompose()
         text = soup.get_text(separator=" ")
     except Exception as e:
         logger.warning("BS4 extraction failed: %s", str(e)[:120])
@@ -974,6 +976,46 @@ def _itg_openings(html, careers_url, company):
     return jobs
 
 
+def _employer_board(html, careers_url, company):
+    """Read only explicit role links on known boards. None means unknown layout."""
+    from bs4 import BeautifulSoup
+    from urllib.parse import urljoin, urlsplit
+
+    base = careers_url.rstrip("/")
+    teamtailor = base == "https://foothill.na.teamtailor.com/jobs"
+    vatrin = base == "https://vatrin.app/en/careers"
+    if not html or not (teamtailor or vatrin):
+        return None
+    soup = BeautifulSoup(html, "html.parser")
+    jobs = {}
+    for link in soup.select("a[href]"):
+        try:
+            url = urljoin(base, link["href"])
+            target = urlsplit(url)
+        except ValueError:
+            continue
+        if target.scheme != "https" or target.netloc != urlsplit(base).netloc:
+            continue
+        if teamtailor and re.fullmatch(r"/jobs/\d+[-\w]*/?", target.path):
+            title = link.select_one("[data-job-title], h2, h3, .job-title") or link
+            name = next(title.stripped_strings, "")
+        elif vatrin and re.fullmatch(r"/careers/[a-z0-9-]+/?", target.path):
+            name = next(link.stripped_strings, "")
+        else:
+            continue
+        if len(name) < 5 or len(name) > 140:
+            continue
+        job = _normalize_job(name, company, "", url, "", "")
+        job.update(source="careers_summary")
+        jobs[url] = job
+    if jobs:
+        return list(jobs.values())
+    if any(re.fullmatch(r"no (?:open positions right now|available jobs)[.!]?",
+                        h.get_text(" ", strip=True), re.I) for h in soup.select("h1,h2,h3")):
+        return []
+    return None
+
+
 def extract_jobs_from_careers_page(careers_url, company_name, gemini_api_key,
                                    html=None, model="gemini-3.1-flash-lite"):
     """Two-tier fallback for careers pages with no detectable ATS.
@@ -1004,6 +1046,10 @@ def extract_jobs_from_careers_page(careers_url, company_name, gemini_api_key,
     if html is None:
         html = fetch_careers_page(careers_url)
 
+    jobs = _employer_board(html, careers_url, company_name)
+    if jobs is not None:
+        careers_cache_set(careers_url, jobs)
+        return jobs
     jobs = []
     if html and careers_url.rstrip("/") == "https://www.itgsoftware.com/careers":
         jobs = _itg_openings(html, careers_url, company_name)

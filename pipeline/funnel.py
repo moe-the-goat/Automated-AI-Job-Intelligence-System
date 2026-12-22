@@ -1,13 +1,18 @@
 """Bounded, per-search description checks and private source accounting."""
 from collections import Counter, defaultdict
 import re
-from time import monotonic
+from datetime import datetime, timezone
+from time import monotonic, sleep
+from zlib import crc32
 
 import pandas as pd
 
 from pipeline.core_ai import _prepare_posting
 from pipeline.core_match import experience_gap, posting_key, text
-from pipeline.core_posting import observe_fetches, resolve_posting_description
+from pipeline.core_posting import (
+    ProbeBudget, observe_fetches, resolve_posting_description, supported_posting,
+    use_feed_description, source_description,
+)
 from pipeline.core_shortlist import shortlist_metadata
 from pipeline.cv_evidence import skills
 
@@ -33,17 +38,20 @@ _EARLY = re.compile(r"\b(?:junior|graduate|entry.level|intern(?:ship)?|trainee|a
 def _probe_order(rows, cv, level):
     # Spread opportunities across employers before taking more of the same.
     profile = skills(cv)
+    day = datetime.now(timezone.utc).date().toordinal()
     def priority(row):
         return (row.get("origin") == "local" or bool(row["hiring_route"]),
                 row["path_fit"], bool(text(row.get("job_url_direct"))),
                 level == "entry" and bool(_EARLY.search(row["title"])),
-                len(skills(row["title"]) & profile))
+                len(skills(row["title"]) & profile),
+                (crc32(str(row["posting_key"]).encode()) + day * 2654435761) % 2**32)
     ordered = sorted(rows, key=priority, reverse=True)
     seen = Counter()
     def turn(row):
         key = text(row["company"]).casefold() or row["posting_key"]
         seen[key] += 1
-        return (not (row.get("origin") == "local" or row["hiring_route"]), seen[key])
+        return (not (row.get("origin") == "local" or row["hiring_route"]),
+                not row["path_fit"], seen[key])
     return sorted(ordered, key=turn)
 
 
@@ -53,25 +61,67 @@ def before_ranking(frame, paths, cv, level, cache, audit, *, limit=60, seconds=1
         return frame
     ready, pending = [], []
     for row in frame.to_dict("records"):
-        (ready if row["_complete_source"] and not text(row.get("job_url_direct")) else pending).append(row)
+        original = text(row.get("job_url"))
+        direct = text(row.get("job_url_direct"))
+        alternate = supported_posting(direct, alternate=True) and posting_key(direct) != posting_key(original)
+        if row["_complete_source"] and not alternate:
+            ready.append(row)
+        elif not alternate and (not supported_posting(original) or source(row) == "careers_page"):
+            quality = source_description(row).quality
+            audit.counts[source(row)]["unsupported_" + quality] += 1
+        else:
+            pending.append(row)
     ordered = _probe_order(pending, cv, level)
+    budget = ProbeBudget()
     deadline = monotonic() + seconds
-    result = []
-    seen = set()
+    result, seen = [], set()
+    probes = 0
+    linkedin_next = 0
+    cooldown_wait = 15.0
     for i, row in enumerate(ready + ordered):
         counts = audit.counts[source(row)]
         if i >= len(ready):
-            if i - len(ready) >= limit or monotonic() >= deadline:
-                counts["deferred"] += 1
-                continue
-            counts["probed"] += 1
-            with observe_fetches(counts):
-                posting = resolve_posting_description(row, cache, find_employer=True)
-            if posting.quality == "verified":
-                counts["recovered"] += 1
-            if posting.quality not in {"verified", "source"}:
-                counts[posting.quality] += 1
-                continue
+            original = text(row.get("job_url"))
+            direct = text(row.get("job_url_direct"))
+            urls = [url for url, alternate in ((direct, True), (original, False))
+                    if supported_posting(url, alternate=alternate)]
+            # Honor host cooldowns. A direct employer link is independent
+            # of a blocked aggregator. Only pace reads of LinkedIn itself.
+            reason = ""
+            delay = min(budget.delay(url) for url in urls)
+            if 0 < delay <= cooldown_wait and probes < limit and monotonic() + delay < deadline:
+                sleep(delay)
+                cooldown_wait -= delay
+            if all(budget.delay(url) > 0 for url in urls):
+                reason = "rate"
+            elif probes >= limit:
+                reason = "limit"
+            else:
+                linkedin = posting_key(urls[0]).startswith("https://www.linkedin.com/jobs/view/")
+                wait = max(0, linkedin_next - monotonic()) if linkedin else 0
+                if monotonic() + wait >= deadline:
+                    reason = "time"
+            if reason:
+                if row["_complete_source"] and use_feed_description(row, cache).quality == "source":
+                    counts["kept_source"] += 1
+                else:
+                    counts["deferred"] += 1
+                    counts["deferred_" + reason] += 1
+                    continue
+            else:
+                if wait:
+                    sleep(wait)
+                if linkedin:
+                    linkedin_next = monotonic() + 1.2
+                counts["probed"] += 1
+                probes += 1
+                with observe_fetches(counts, budget):
+                    posting = resolve_posting_description(row, cache, find_employer=True)
+                if posting.quality == "verified":
+                    counts["recovered"] += 1
+                if posting.quality not in {"verified", "source"}:
+                    counts[posting.quality] += 1
+                    continue
         checked, body, skip = _prepare_posting(row, level, cache, cv)
         if skip:
             counts[skip["skip_category"]] += 1

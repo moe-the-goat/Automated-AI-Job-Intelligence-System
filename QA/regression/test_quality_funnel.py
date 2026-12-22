@@ -90,4 +90,4 @@ def test_partial_collection_is_accounted_for_when_probes_run_out():
     with patch("pipeline.funnel.resolve_posting_description", return_value=PostingDescription("", "missing")):
         result = before_ranking(frame, ["backend"], BODY, "entry", {}, audit, limit=1)
     assert result.empty
-    assert audit.counts["linkedin"] == {"probed": 1, "missing": 1, "deferred": 2}
+    assert audit.counts["linkedin"] == {"probed": 1, "missing": 1, "deferred": 2, "deferred_limit": 2}

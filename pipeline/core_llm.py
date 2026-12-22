@@ -96,6 +96,7 @@ class _VerdictRun:
     groq_waited: float = 0.0
     groq_deferred: int = 0
     shared_ready_at: float = 0.0
+    next_verdict_at: float = 0.0
 
     def skip(self, provider, key, backoff):
         if (provider, key) not in self.blocked:
@@ -332,7 +333,24 @@ def _call_cerebras(prompt, api_key):
     return VerdictText(content, "Cerebras", _CEREBRAS_MODEL, response)
 
 
-def _observe_groq_capacity(headers):
+def primary_delay(cerebras_key, groq_key):
+    """Seconds until the next usable Groq account, or zero for other routes.
+
+    The full refill estimate is only a soft pacing hint. Explicit retry
+    windows remain enforced at the provider boundary as well.
+    """
+    scope = _VERDICT_RUN.get()
+    if scope is None or cerebras_key or not groq_key:
+        return 0.0
+    available = [key for key in _parse_keys(groq_key) if ("Groq", key) not in scope.blocked]
+    if not available:
+        return 0.0
+    now = time.monotonic()
+    ready = min(scope.groq_ready_at.get(key, 0) for key in available)
+    return max(0.0, ready - now, scope.next_verdict_at - now)
+
+
+def _observe_groq_capacity(headers, last_tokens=0):
     """Respect exhausted minute buckets before issuing another request."""
     scope = _VERDICT_RUN.get()
     if not scope or not headers or os.getenv("GROQ_SHARED_LIMITS") != "true":
@@ -340,9 +358,23 @@ def _observe_groq_capacity(headers):
     remaining = str(headers.get("x-ratelimit-remaining-tokens", ""))
     reset = str(headers.get("x-ratelimit-reset-tokens", ""))
     duration = re.fullmatch(r"(?:(\d+)m)?(\d+(?:\.\d+)?)(ms|s)", reset)
-    if duration and len(reset) <= 24 and remaining.isascii() and remaining.isdecimal() and len(remaining) < 10 and int(remaining) < _GROQ_MAX_OUTPUT_TOKENS:
-        seconds = int(duration[1] or 0) * 60 + float(duration[2]) / (1000 if duration[3] == "ms" else 1)
-        scope.shared_ready_at = max(scope.shared_ready_at, time.monotonic() + seconds)
+    if not duration or len(reset) > 24 or not re.fullmatch(r"[0-9]{1,9}", remaining):
+        return
+    seconds = int(duration[1] or 0) * 60 + float(duration[2]) / (1000 if duration[3] == "ms" else 1)
+    now = time.monotonic()
+    available = int(remaining)
+    if available < _GROQ_MAX_OUTPUT_TOKENS:
+        scope.shared_ready_at = max(scope.shared_ready_at, now + seconds)
+    # A verdict consumes input as well as output. Estimate when a similar
+    # request fits, rather than waiting for the entire bucket to refill.
+    capacity = str(headers.get("x-ratelimit-limit-tokens", ""))
+    target = max(_GROQ_MAX_OUTPUT_TOKENS, int(last_tokens * 1.1))
+    if re.fullmatch(r"[0-9]{1,9}", capacity) and int(capacity) > available:
+        gap = max(0, target - available)
+        delay = min(30, seconds * min(1, gap / (int(capacity) - available)))
+    else:
+        delay = min(10, seconds) if available < target else 0
+    scope.next_verdict_at = now + delay
 
 
 def _call_groq(prompt, api_key):
@@ -379,7 +411,7 @@ def _call_groq(prompt, api_key):
     response = response.parse() if raw is not None else response
     content = response.choices[0].message.content
     _record_usage("Groq", _GROQ_MODEL, response, headers)
-    _observe_groq_capacity(headers)
+    _observe_groq_capacity(headers, extract_tokens(response))
     return VerdictText(content, "Groq", _GROQ_MODEL, response)
 
 

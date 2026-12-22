@@ -79,6 +79,7 @@ from pipeline.core_llm import verdict_provider_run
 from pipeline.core_match import is_internship, listing_key, mandatory_mismatch, posting_key, text as posting_text
 from pipeline.core_posting import clean_description, source_description
 from pipeline.core_shortlist import shortlist_metadata, split_shortlist
+from pipeline.evaluation_queue import evaluate_queue
 from pipeline.funnel import Funnel, before_ranking, digest_leads
 # Transport: Gmail SMTP (sends to any recipient, no domain needed). Replaced
 # Resend, which required a verified custom domain to reach arbitrary addresses.
@@ -1448,7 +1449,7 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         audit.stage(combined, "window")
         description_cache = {}
         top_n = max(1, int(user.get("ai_eval_top_n") or AI_EVAL_TOP_N))
-        probe_limit = 12 if sample_preview() else min(72, top_n + WILDCARD_COUNT + LOWER_RANKED_EVAL_LIMIT + 12)
+        probe_limit = 12 if sample_preview() else min(120, 2 * (top_n + WILDCARD_COUNT + LOWER_RANKED_EVAL_LIMIT))
         combined = before_ranking(combined, paths, user["cv_text"], experience_level,
                                   description_cache, audit, limit=probe_limit)
         logger.info("Source quality before ranking: %s", dict(audit.counts))
@@ -1524,39 +1525,23 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
 
         # Only use complete postings that have passed the same eligibility
         # and language checks as the model loop. No late replacement budget.
+        audit.stage(combined, "ranked")
         ai_set, lower_ranked = split_shortlist(combined, top_n, WILDCARD_COUNT, paths)
         logger.info("Reserve before evaluation: %d candidates, %d complete", len(lower_ranked),
                     int(lower_ranked["_complete_source"].eq(True).sum()))
 
-        # 6. Top section, reusing descriptions already checked before ranking.
-        ai_set = _run_ai_loop(
-            ai_set, user["cv_text"],
-            provider="cerebras_groq",
-            cerebras_key=cerebras_key, groq_key=groq_key,
-            preferences_for=preferences_for,
-            experience_level=experience_level, target_paths=target_paths,
-            description_cache=description_cache,
-        )
-        # 7. Lower-ranked — Gemini Flash Lite
-        # Recover failed higher-ranked roles before spending the remaining
-        # secondary budget on new candidates. Never increase the request cap.
-        retry_limit = LOWER_RANKED_EVAL_LIMIT
-        retries = ai_set[ai_set["evaluation_failed"]].head(retry_limit)
-        eval_slice = pd.concat([retries, lower_ranked], ignore_index=True).head(LOWER_RANKED_EVAL_LIMIT)
-        if gemini_key and not eval_slice.empty:
-            eval_slice = _run_ai_loop(
-                eval_slice, user["cv_text"],
-                provider="gemini",
-                gemini_key=gemini_key,
-                preferences_for=preferences_for,
+        # Keep both providers productive during transient rate limits.
+        def evaluate(frame, **route):
+            return _run_ai_loop(
+                frame, user["cv_text"], preferences_for=preferences_for,
                 experience_level=experience_level, target_paths=target_paths,
-                description_cache=description_cache,
+                description_cache=description_cache, **route,
             )
-            scored = pd.concat([
-                ai_set[~ai_set["posting_key"].isin(eval_slice["posting_key"])], eval_slice,
-            ], ignore_index=True)
-        else:
-            scored = ai_set
+
+        scored = evaluate_queue(
+            ai_set, lower_ranked, evaluate, audit, secondary_limit=LOWER_RANKED_EVAL_LIMIT,
+            cerebras_key=cerebras_key, groq_key=groq_key, gemini_key=gemini_key,
+        )
         stats["ai_evaluated"] = int(scored["verdict_received"].sum())
         logger.info(
             "Shortlist: %d candidates, %d verdicts, %d provider failures, %d skipped, "
