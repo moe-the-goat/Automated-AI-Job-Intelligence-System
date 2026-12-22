@@ -303,7 +303,7 @@ class VerdictText(str):
         value = super().__new__(cls, content or "")
         value.provider = provider
         reported = getattr(response, "model_version", None) or getattr(response, "model", None)
-        if isinstance(reported, str) and re.fullmatch(r"[a-zA-Z0-9._:/-]{1,120}", reported):
+        if isinstance(reported, str) and re.fullmatch(r"(?:@cf/)?[a-zA-Z0-9._:/-]{1,120}", reported):
             value.model, value.model_source = reported, "reported"
         else:
             value.model, value.model_source = requested, "requested"

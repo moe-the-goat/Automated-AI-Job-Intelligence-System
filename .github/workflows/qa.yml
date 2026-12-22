@@ -8,6 +8,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      workers_free_test:
+        description: "Run six synthetic matching checks on a confirmed Workers Free account"
+        type: boolean
+        default: false
 
 jobs:
   qa:
@@ -32,3 +37,12 @@ jobs:
 
       - name: Run QA suite (stdlib runner)
         run: python QA/run_all.py
+
+      - name: Check Workers Free with synthetic jobs
+        if: github.event_name == 'workflow_dispatch' && inputs.workers_free_test == true
+        timeout-minutes: 7
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          WORKERS_FREE_CONFIRMED: "true"
+        run: python -B -m QA.workers_ai_check
