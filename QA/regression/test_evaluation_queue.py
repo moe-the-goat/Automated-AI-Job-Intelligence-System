@@ -114,3 +114,38 @@ def test_employer_detail_must_match_title_and_canonical_url():
     assert parse_posting_page(page, url, row).quality == "verified"
     assert parse_posting_page(page, url + "-2", row) is None
     assert parse_posting_page(page, url, dict(title="Frontend Engineer")) is None
+
+
+def test_normal_source_reset_is_revisited_before_the_deadline():
+    now = [0.0]
+
+    def advance(delay):
+        now[0] += delay
+
+    frame = prepare([job(1), job(2), job(3)])
+    audit = Funnel()
+    limited = Mock(status_code=429, headers={})
+    ok = Mock(status_code=200, headers={})
+    ok.iter_content.return_value = [f'<h1>Junior Backend Engineer</h1><div id="job-description">{BODY}</div>'.encode()]
+    with patch("pipeline.core_posting.requests.get") as get, \
+            patch("pipeline.funnel.monotonic", side_effect=lambda: now[0]), \
+            patch("pipeline.core_posting.monotonic", side_effect=lambda: now[0]), \
+            patch("pipeline.funnel.sleep", side_effect=advance):
+        get.return_value.__enter__.side_effect = [limited, ok, ok]
+        result = before_ranking(frame, ["backend"], BODY, "entry", {}, audit)
+    assert len(result) == 2 and get.call_count == 3
+    assert 60 <= now[0] < 150
+    assert audit.counts["linkedin"]["resumed_after_wait"] == 1
+    assert audit.counts["linkedin"]["deferred"] == 0
+
+
+def test_explicit_second_duty_counts_but_two_alternatives_do_not():
+    from pipeline.cv_evidence import recover
+    cv = "Built services with Python and TypeScript.\nBuilt an LLM application."
+    languages = "You write code in Python or TypeScript"
+    role = languages + " and have built a project with LLMs."
+    quote, duty = recover(cv, role, "", "")
+    assert quote in cv and quote and duty == role
+    assert recover(cv, languages, "", "") == ("", "")
+    assert recover(cv.splitlines()[0], role, "", "") == ("", "")
+    assert recover(cv, languages + " or have built a project with LLMs.", "", "") == ("", "")

@@ -50,8 +50,8 @@ def _probe_order(rows, cv, level):
     def turn(row):
         key = text(row["company"]).casefold() or row["posting_key"]
         seen[key] += 1
-        return (not (row.get("origin") == "local" or row["hiring_route"]),
-                not row["path_fit"], seen[key])
+        return (not row["path_fit"], seen[key], not bool(row["hiring_route"]),
+                level == "entry" and not _EARLY.search(row["title"]))
     return sorted(ordered, key=turn)
 
 
@@ -77,8 +77,12 @@ def before_ranking(frame, paths, cv, level, cache, audit, *, limit=60, seconds=1
     result, seen = [], set()
     probes = 0
     linkedin_next = 0
-    cooldown_wait = 15.0
-    for i, row in enumerate(ready + ordered):
+    # Service independent hosts before waiting. A typical 60-second
+    # cooldown can fit in this pass. Never expand the overall deadline.
+    cooldown_wait = min(120.0, seconds)
+    queue = ready + ordered
+    first_pass = len(queue)
+    for i, row in enumerate(queue):
         counts = audit.counts[source(row)]
         if i >= len(ready):
             original = text(row.get("job_url"))
@@ -89,9 +93,13 @@ def before_ranking(frame, paths, cv, level, cache, audit, *, limit=60, seconds=1
             # of a blocked aggregator. Only pace reads of LinkedIn itself.
             reason = ""
             delay = min(budget.delay(url) for url in urls)
+            if delay > 0 and i < first_pass:
+                queue.append(row)
+                continue
             if 0 < delay <= cooldown_wait and probes < limit and monotonic() + delay < deadline:
                 sleep(delay)
                 cooldown_wait -= delay
+                counts["resumed_after_wait"] += 1
             if all(budget.delay(url) > 0 for url in urls):
                 reason = "rate"
             elif probes >= limit:

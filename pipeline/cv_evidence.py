@@ -3,7 +3,7 @@ import re
 from html import unescape
 
 _ALIASES = {
-    "powerbi": "power bi", "reactnative": "react native", "springboot": "spring boot",
+    "llms": "llm", "powerbi": "power bi", "reactnative": "react native", "springboot": "spring boot",
     "postgresql": "postgres", "node.js": "nodejs", "react.js": "react",
     "vue.js": "vue", "next.js": "nextjs", "k8s": "kubernetes",
     "c sharp": "c#", "golang": "go",
@@ -180,12 +180,20 @@ def recover(cv, body, cv_hint, role_hint):
     # requirements (e.g. language and operating system) can both offer choices.
     groups = set()
     for role, requested in roles:
-        common = (cv_terms & requested) - _SUPPORTING
-        if re.search(r"\b(?:or|one of)\b", role, re.I):
-            if common:
-                groups.add(frozenset(common))
-        else:
-            groups.update(frozenset([term]) for term in common)
+        # "Python or Java and have built systems with LLMs" has a
+        # language choice plus a distinct work requirement. Preserve
+        # alternatives within each clause and quote the original text.
+        clauses = re.split(
+            r"\s+and\s+(?=(?:you\s+)?(?:have|has)\s+(?:built|used|developed|deployed|implemented)\b)",
+            role, flags=re.I,
+        )
+        for clause in clauses:
+            common = (cv_terms & requested & skills(clause)) - _SUPPORTING
+            if re.search(r"\b(?:or|one of)\b", clause, re.I):
+                if common:
+                    groups.add(frozenset(common))
+            else:
+                groups.update(frozenset([term]) for term in common)
     if not any(a.isdisjoint(b) for a in groups for b in groups):
         return "", ""
     candidates = []
