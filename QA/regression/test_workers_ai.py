@@ -76,3 +76,72 @@ def test_requested_model_is_not_reported_and_missing_metering_stops():
         assert _client().request("demo").model_source == "requested"
         del data["usage"]
         _stops(lambda: _client().request("demo"), "response_or_network")
+
+
+def test_route_requires_one_exact_opt_in_and_a_free_account():
+    from pipeline.workers_ai import for_approved_user
+    uid = "00000000-0000-0000-0000-000000000001"
+    settings = dict(CLOUDFLARE_API_TOKEN="test", CLOUDFLARE_ACCOUNT_ID="a"*32)
+    with patch.dict("os.environ", settings, clear=True):
+        assert for_approved_user(uid) is None
+        with patch.dict("os.environ", WORKERS_AI_FREE_BACKUP="true"):
+            assert for_approved_user(uid) is None
+            with patch.dict("os.environ", WORKERS_AI_APPROVED_USER_ID=uid):
+                assert for_approved_user(uid).remaining == 6
+                assert for_approved_user(uid[:-1] + "2") is None
+            with patch.dict("os.environ", WORKERS_AI_APPROVED_USER_ID="*"):
+                assert for_approved_user("*") is None
+
+
+def test_capacity_fallback_excludes_feedback_and_shares_six_calls_between_routes():
+    import multi_user_runner as worker
+    import pandas as pd
+    from QA.quality_benchmark import CV, DUTY
+
+    frame = pd.DataFrame([dict(title="Junior Backend Engineer", company="Sample", location="Nablus",
+                               path_fit=True, type_fit=True, description_completeness="full",
+                               description=DUTY+" Maintain services and test deployments with the platform team.",
+                               job_url="https://example.org/jobs/1")])
+    client = _client()
+    with patch("pipeline.core_llm.call_llm_with_fallback", side_effect=RuntimeError("429 rate limit")), \
+            patch("pipeline.core_llm.call_gemini_verdict", side_effect=RuntimeError("503 service unavailable")), \
+            patch("pipeline.workers_ai.requests.post", return_value=_response()) as post, \
+            patch("pipeline.core_llm_usage.get_tracker") as tracker:
+        for idx in range(7):
+            result = worker._run_ai_loop(frame, CV, provider="gemini" if idx % 2 else "cerebras_groq",
+                                         groq_key="test", gemini_key="test", backup=client,
+                                         preferences_for=lambda row: "PRIVATE FEEDBACK")
+            if idx == 6:
+                assert result.evaluation_failed.iat[0]
+                continue
+            assert result.verdict_received.iat[0]
+            assert result.review_route.iat[0] == "cloudflare"
+            assert result.review_provider.iat[0] == "Cloudflare"
+            assert result.review_model.iat[0] == MODEL
+            assert result.review_model_source.iat[0] == "reported"
+        assert post.call_count == tracker.return_value.record.call_count == 6
+        assert "PRIVATE FEEDBACK" not in str(post.call_args_list)
+        tracker.return_value.record.assert_called_with("Cloudflare", MODEL, ok=True, tokens=3500)
+
+
+def test_no_replacement_of_real_verdict_or_non_capacity_errors():
+    from pipeline.workers_ai import recover_verdict
+    from pipeline.core_ai import evaluate_job_with_ai
+    from QA.quality_benchmark import CV, DUTY
+    row = dict(title="Junior Backend Engineer", company="Sample", location="Nablus",
+               path_fit=True, type_fit=True, description_completeness="full",
+               description=DUTY+" Maintain services and test deployments with the platform team.",
+               job_url="https://example.org/jobs/1")
+    client = _client()
+    with patch("pipeline.workers_ai.requests.post") as post:
+        for error in (RuntimeError("Forbidden"), RuntimeError("bad request"), ValueError("Invalid JSON")):
+            try:
+                recover_verdict(client, error, lambda: "unused")
+            except Exception as caught:
+                assert caught is error
+            else:
+                raise AssertionError("Unexpected fallback")
+        with patch("pipeline.core_llm.call_llm_with_fallback", return_value='{"is_valid":false}'):
+            result, evaluated = evaluate_job_with_ai(row, CV, "", "test", backup=client)
+        assert evaluated and not result["is_valid"]
+        post.assert_not_called()

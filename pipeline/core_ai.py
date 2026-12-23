@@ -875,7 +875,7 @@ def _score_posting(row, result, cv_text, description, experience_level):
 
 def evaluate_job_with_ai(row, cv_text, cerebras_key, groq_key, learned_preferences="",
                          experience_level="entry", target_paths="", *, description_cache=None,
-                         preferences_for=None):
+                         preferences_for=None, backup=None):
     """
     Evaluate a single job posting against the candidate's CV using gpt-oss-120b
     via Cerebras (primary) with Groq's gpt-oss-120b as fallback.
@@ -919,13 +919,19 @@ def evaluate_job_with_ai(row, cv_text, cerebras_key, groq_key, learned_preferenc
     # spaces calls under each account's free-tier RPM and absorbs call duration —
     # no fixed pre-call sleep needed here.
     try:
-        response_text = call_llm_with_fallback(
-            prompt,
-            cerebras_key=cerebras_key,
-            groq_key=groq_key,
-            max_attempts=4,
-            label=title,
-        )
+        try:
+            response_text = call_llm_with_fallback(
+                prompt,
+                cerebras_key=cerebras_key,
+                groq_key=groq_key,
+                max_attempts=4,
+                label=title,
+            )
+        except Exception as error:
+            from pipeline.workers_ai import recover_verdict
+            response_text = recover_verdict(backup, error, lambda: _build_verdict_prompt(
+                row, cv_text, description, experience_level=experience_level, target_paths=target_paths,
+            ))
         result = _parse_ai_response(response_text)
         result = _apply_india_scam_check(result, row, company)
         result = _score_posting(row, result, cv_text, description, experience_level)
@@ -948,7 +954,7 @@ def evaluate_job_with_ai(row, cv_text, cerebras_key, groq_key, learned_preferenc
 
 def evaluate_job_with_gemini(row, cv_text, gemini_key, learned_preferences="",
                              experience_level="entry", target_paths="", *, description_cache=None,
-                             preferences_for=None):
+                             preferences_for=None, backup=None):
     """Cheap second-pass verdict for lower-ranked jobs via Gemini 3.1 Flash Lite.
 
     Uses the same posting evidence and prompt as evaluate_job_with_ai.
@@ -984,7 +990,13 @@ def evaluate_job_with_gemini(row, cv_text, gemini_key, learned_preferences="",
     # Pacing handled per-account at the call site (core_llm._throttle, 15 RPM for
     # Gemini Flash Lite) — no fixed pre-call sleep needed here.
     try:
-        response_text = call_gemini_verdict(prompt, gemini_key, max_attempts=3, label=title)
+        try:
+            response_text = call_gemini_verdict(prompt, gemini_key, max_attempts=3, label=title)
+        except Exception as error:
+            from pipeline.workers_ai import recover_verdict
+            response_text = recover_verdict(backup, error, lambda: _build_verdict_prompt(
+                row, cv_text, description, experience_level=experience_level, target_paths=target_paths,
+            ))
         result = _score_posting(row, _parse_ai_response(response_text), cv_text, description, experience_level)
         # Intentionally NO india scam check here — keeps the cheap path cheap.
 

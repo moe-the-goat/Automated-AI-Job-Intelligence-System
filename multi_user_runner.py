@@ -344,7 +344,7 @@ def _shard_slice(csv: str, shard_index: int, shard_count: int) -> str:
 def _run_ai_loop(df, cv_text, *,
                  provider, cerebras_key=None, groq_key=None,
                  gemini_key=None, preferences_for=None, experience_level="entry",
-                 target_paths="", description_cache=None):
+                 target_paths="", description_cache=None, backup=None):
     """Same shape as scraper._run_ai_loop, copied (not imported) so we don't
     introduce an entry-point-to-entry-point dependency. See scraper.py for
     the full design notes — the contract is identical.
@@ -380,13 +380,13 @@ def _run_ai_loop(df, cv_text, *,
                 result, evaluated = evaluate_job_with_gemini(
                     row, cv_text, gemini_key, preferences_for=preferences_for,
                     experience_level=experience_level, target_paths=target_paths,
-                    description_cache=description_cache,
+                    description_cache=description_cache, backup=backup,
                 )
             else:
                 result, evaluated = evaluate_job_with_ai(
                     row, cv_text, cerebras_key, groq_key, preferences_for=preferences_for,
                     experience_level=experience_level, target_paths=target_paths,
-                    description_cache=description_cache,
+                    description_cache=description_cache, backup=backup,
                 )
 
         if not evaluated:
@@ -440,7 +440,8 @@ def _run_ai_loop(df, cv_text, *,
     out = df.copy()
     out["evidence_source"] = evidence_sources
     out["blockers"] = explanations
-    out["review_route"] = provider
+    out["review_route"] = ["cloudflare" if name == "Cloudflare" else provider
+                           for name in attribution["review_provider"]]
     for key, values in attribution.items():
         out[key] = values
     out['skip_category'] = skip_categories
@@ -1531,11 +1532,14 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                     int(lower_ranked["_complete_source"].eq(True).sum()))
 
         # Keep both providers productive during transient rate limits.
+        from pipeline.workers_ai import for_approved_user
+        backup = for_approved_user(user_id)
+
         def evaluate(frame, **route):
             return _run_ai_loop(
                 frame, user["cv_text"], preferences_for=preferences_for,
                 experience_level=experience_level, target_paths=target_paths,
-                description_cache=description_cache, **route,
+                description_cache=description_cache, backup=backup, **route,
             )
 
         scored = evaluate_queue(

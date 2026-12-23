@@ -305,6 +305,11 @@ jobs:
           SKIP_LOCAL_COLLECTION: ${{ inputs.skip_local_collection }}
           VERDICT_GROQ_PRIMARY: "true"
           GROQ_SHARED_LIMITS: "true"
+          # Separate opt-in for a single consenting profile on Workers Free.
+          WORKERS_AI_FREE_BACKUP: ${{ vars.WORKERS_AI_FREE_BACKUP }}
+          WORKERS_AI_APPROVED_USER_ID: ${{ secrets.WORKERS_AI_APPROVED_USER_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.WORKERS_AI_FREE_BACKUP == 'true' && secrets.CLOUDFLARE_ACCOUNT_ID || '' }}
+          CLOUDFLARE_API_TOKEN: ${{ vars.WORKERS_AI_FREE_BACKUP == 'true' && secrets.CLOUDFLARE_API_TOKEN || '' }}
           SKIP_DUE: ${{ github.event.inputs.skip_due_check }}
           MANUAL: ${{ github.event.inputs.manual }}
           ADMIN_OVERRIDE: ${{ github.event.inputs.admin_override }}

@@ -78,3 +78,51 @@ class WorkersAI:
         except (ValueError, TypeError, KeyError, IndexError, AttributeError, requests.RequestException):
             self.remaining = 0
             raise Unavailable("response_or_network") from None
+
+
+def for_approved_user(user_id):
+    """A single approved profile, disabled unless both controls are explicit."""
+    import os
+    approved = os.getenv("WORKERS_AI_APPROVED_USER_ID", "")
+    if (os.getenv("WORKERS_AI_FREE_BACKUP") != "true" or not approved
+            or approved != str(user_id) or not re.fullmatch(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}", approved)):
+        return None
+    try:
+        return WorkersAI(os.getenv("CLOUDFLARE_ACCOUNT_ID"), os.getenv("CLOUDFLARE_API_TOKEN"),
+                         free_account=True, limit=6)
+    except Unavailable:
+        return None
+
+
+def recover_verdict(client, error, prompt_for_backup):
+    """Only recover capacity errors, never overturn a decision or a safety refusal."""
+    from pipeline.core_llm import _is_hard_quota_error
+    from pipeline.core_llm_usage import get_tracker
+    status = getattr(error, "status_code", None) or getattr(getattr(error, "response", None), "status_code", None)
+    if not client or not client.remaining:
+        raise error
+    if status is not None:
+        recoverable = str(status) in {"402", "429", "500", "502", "503", "504"}
+    else:
+        recoverable = (
+            _is_hard_quota_error(error)
+            or isinstance(error, (TimeoutError, ConnectionError))
+            or str(error).endswith("verdict accounts are unavailable for this run")
+            or re.search(r"^(?:http |error code: )?(?:429|50[0234])\b|\brate limit reached\b|"
+                         r"\bservice unavailable\b|\btimed out\b", str(error), re.I)
+        )
+    if not recoverable:
+        raise error
+    before = client.prompt_tokens + client.completion_tokens
+    attempts = client.attempts
+    success = False
+    try:
+        result = client.request(prompt_for_backup())
+        success = True
+        return result
+    except Unavailable:
+        raise error from None
+    finally:
+        if client.attempts > attempts:
+            get_tracker().record("Cloudflare", MODEL, ok=success,
+                                 tokens=client.prompt_tokens + client.completion_tokens - before)

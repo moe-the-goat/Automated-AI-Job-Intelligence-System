@@ -16,7 +16,7 @@ _SUMMARY = re.compile(
     r"|Multi-user runner: \d+ user\(s\), \d+ failed, [\d.]+s elapsed\."
 )
 _USAGE = re.compile(
-    r"Preview usage (?:Groq|Cerebras|Gemini)/[a-zA-Z0-9./_-]{1,60}: "
+    r"Preview usage (?:(?:Groq|Cerebras|Gemini)/[a-zA-Z0-9./_-]{1,60}|Cloudflare/@cf/openai/gpt-oss-120b): "
     r"\d+ attempts, \d+ failed, \d+ reported tokens \(\d+ reports\)"
 )
 _FAILURE = re.compile(r"'((?:Groq|Cerebras|Gemini)\.(?:rate_limit|billing_or_quota|other))': (\d+)")
