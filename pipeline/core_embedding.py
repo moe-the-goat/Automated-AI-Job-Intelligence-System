@@ -154,10 +154,11 @@ def _embed_text(client, text, model=EMBED_MODEL):
     you cannot compare across them).
     """
     try:
-        response = client.models.embed_content(
-            model=model,
-            contents=text,
-        )
+        from pipeline.review_dispatch import active, contact_free, public_call
+        if active():
+            text = contact_free(text)
+        response = public_call("public_embedding", model, text,
+            lambda: client.models.embed_content(model=model, contents=text))
         values = list(response.embeddings[0].values)
         # Tally usage (best-effort; never let tracking break an embed call).
         try:
@@ -198,6 +199,9 @@ def get_cv_embedding(cv_text, api_key):
         logger.info("CV embedding: cache hit.")
         return cached
 
+    from pipeline.review_dispatch import active
+    if active():
+        return None  # Never send an uncached CV to a public-input-only provider.
     keys = _embed_keys(api_key)
     if not keys:
         logger.warning("CV embedding: no API key, returning None.")
@@ -236,15 +240,19 @@ def embed_jobs(rows, api_key, throttle_seconds=EMBED_THROTTLE_SECONDS, cache=Non
     # so its effective rate is 1/N — meaning we can pace N× faster while keeping
     # each account under its RPM. N accounts therefore add BOTH daily-RPD ceiling
     # (the real bottleneck) AND speed. One account reproduces the old behavior.
+    from pipeline.review_dispatch import active
+    managed = active()
+    if managed and os.getenv("REVIEW_PUBLIC_GEMINI") != "approved":
+        return [None] * len(rows)
     n_accounts = len(keys)
-    per_call_pace = throttle_seconds / n_accounts
+    per_call_pace = max(1, throttle_seconds) if managed else throttle_seconds / n_accounts
     clients = {}  # api_key -> genai.Client, created lazily on first use
 
     def _client_for(k):
         c = clients.get(k)
         if c is None:
             from google import genai
-            c = genai.Client(api_key=k)
+            c = _embedding_client(genai, k)
             clients[k] = c
         return c
 
@@ -258,7 +266,8 @@ def embed_jobs(rows, api_key, throttle_seconds=EMBED_THROTTLE_SECONDS, cache=Non
             embeddings.append(None)
             continue
 
-        ck = hashlib.sha256(text.encode("utf-8")).hexdigest() if cache is not None else None
+        cache_input = EMBED_MODEL + "\0" + text if managed else text
+        ck = hashlib.sha256(cache_input.encode("utf-8")).hexdigest() if cache is not None else None
         if ck is not None and ck in cache:
             embeddings.append(cache[ck])
             continue
@@ -590,6 +599,13 @@ def save_job_embedding_cache(cache, path=None, now=None):
 # context. This makes the signal job-specific rather than averaged across an
 # increasingly heterogeneous history.
 
+def _embedding_client(genai, key):
+    from pipeline.review_dispatch import active
+    if active():
+        return genai.Client(api_key=key, http_options={"timeout": 20000, "retry_options": {"attempts": 1}})
+    return genai.Client(api_key=key)
+
+
 def embed_feedback_text(text, api_key):
     """Embed a single piece of text with the feedback-retrieval model.
 
@@ -600,7 +616,7 @@ def embed_feedback_text(text, api_key):
     if not text or not api_key:
         return None
     from google import genai  # lazy: SDK only loaded when actually called
-    client = genai.Client(api_key=api_key)
+    client = _embedding_client(genai, api_key)
     return _embed_text(client, text, model=FEEDBACK_EMBED_MODEL)
 
 

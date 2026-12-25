@@ -30,6 +30,7 @@ import pandas as pd
 import requests
 
 from pipeline.logging_setup import get_logger
+from pipeline.local_registry import ADDITIONS, BOARDS, DISCOVERY, WATCH
 from pipeline.run_mode import preview
 from pipeline.core_match import posting_key, text
 from pipeline.core_posting import clean_description, source_description
@@ -65,6 +66,19 @@ LOCAL_COMPANY_FILES = [
     "IT Companies - Nablus.xlsx",
     "IT Companies - Ramallah.xlsx",
 ]
+
+# Correct only the audited workbook values. A newly supplied address wins.
+# The old AppiaTech domain is parked. A shortened link and a general intake
+# form are unsuitable for unattended extraction. Keep the firms searchable.
+_CAREER_ADDRESSES = {
+    "http://www.appiatech.com/jobs/": "",
+    "shorturl.at/ECrpK": "https://homyt.com/en/join_show/11",
+    "https://provision.ps/jobs/en": "https://provision.ps/en/careers",
+    "https://www.adham.ps/jobs": "https://www.adham.ps/career",
+    "https://www.iscosoft.com/1575160415781608159216101601.html": "https://iscosoft.com/careers",
+    "https://join-us.kiitos-tech.com/": "https://www.kiitos.tech/careers",
+    "https://www.freightos.com/departments": "https://www.freightos.com/careers/",
+}
 
 
 def extract_domain(url):
@@ -270,7 +284,8 @@ def drop_stale_ats_jobs(raw_jobs, max_age_days=ATS_MAX_AGE_DAYS):
 
     Only ATS rows (source startswith 'ats_') are aged out — they come from APIs
     that return every open posting including forgotten ones. A row with no
-    parseable date is KEPT (we never drop on uncertainty). Other sources
+    parseable date is kept. An employer-verified, unexpired application
+    deadline takes precedence over the age heuristic. Other sources
     (ddg/jobspy/telegram/jobs.ps) are recency-filtered upstream and untouched.
     """
     cutoff = datetime.now(timezone.utc).timestamp() - max_age_days * 86400
@@ -279,6 +294,15 @@ def drop_stale_ats_jobs(raw_jobs, max_age_days=ATS_MAX_AGE_DAYS):
     dropped = 0
     for j in raw_jobs:
         if str(j.get("source", "")).startswith("ats_"):
+            if j.get("source") == "ats_employer_site" and j.get("valid_through"):
+                from zoneinfo import ZoneInfo
+                today = datetime.now(ZoneInfo("Asia/Jerusalem")).date()
+                close = _parse_job_date(j["valid_through"])
+                if close and close.date() >= today:
+                    kept.append(j)
+                else:
+                    dropped += 1
+                continue
             dt = _parse_job_date(j.get("date_posted"))
             if dt is not None and dt.timestamp() < cutoff:
                 dropped += 1
@@ -286,7 +310,7 @@ def drop_stale_ats_jobs(raw_jobs, max_age_days=ATS_MAX_AGE_DAYS):
         kept.append(j)
     if dropped:
         logger.info(
-            "Stale-ATS filter: dropped %d job(s) older than %d days (of %d).",
+            "Stale-ATS filter: dropped %d expired or older job(s), age limit %d days (of %d).",
             dropped, max_age_days, before,
         )
     return kept
@@ -307,9 +331,18 @@ def load_local_companies():
                 dfs.append(df)
             except Exception as e:
                 logger.warning("Error loading %s: %s", f, e)
-    if dfs:
-        return pd.concat(dfs, ignore_index=True)
-    return pd.DataFrame()
+    frame = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
+    if "jobs website" in frame:
+        addresses = frame["jobs website"].fillna("").astype(str).str.strip()
+        frame["jobs website"] = addresses.replace(_CAREER_ADDRESSES).mask(
+            addresses.str.startswith("https://forms.monday.com/forms/"), "")
+        replacements = {name.casefold(): url for name, url in BOARDS.items()}
+        defaults = frame["company name"].map(lambda name: replacements.get(text(name).casefold(), ""))
+        frame["jobs website"] = frame["jobs website"].mask(addresses.eq(""), defaults)
+    names = {text(name).casefold() for name in frame.get("company name", [])}
+    extra = [{"company name": name, "jobs website": url}
+             for name, url in ADDITIONS.items() if name.casefold() not in names]
+    return pd.concat([frame, pd.DataFrame(extra)], ignore_index=True)
 
 
 def _local_company_matches(expected, actual):
@@ -460,7 +493,9 @@ def _collect_companies(frame, gemini_key, lookback_days, deadline, raw_jobs, sta
 
     day = datetime.now(timezone.utc).date().toordinal()
     companies = []
-    sites = []
+    sites = {}
+    domains = []
+    pending = []
     for item in frame.to_dict("records"):
         name = text(item.get("company name"))
         if not name:
@@ -472,23 +507,42 @@ def _collect_companies(frame, gemini_key, lookback_days, deadline, raw_jobs, sta
         if domain == "jobs.ps" or domain.endswith(".jobs.ps"):
             domain = ""
         companies.append((name, domain, text(item.get("linkedin profile"))))
+        if name in DISCOVERY and (not website or website == BOARDS.get(name)):
+            domains.append((name, DISCOVERY[name]))
+        elif not website and name in WATCH:
+            pending.append((name, WATCH[name]))
         if domain and not is_linkedin_only_website(website):
-            sites.append((name, website))
+            sites.setdefault(website, name)
 
     tried = searches = web = verified = stops = 0
     ats_cache = AtsCache()
     stage_end = min(deadline, time.monotonic() + _EMPLOYER_SECONDS)
-    for name, website in _rotate(sites, day):
+    from pipeline.palestine_employers import DIRECT, MONITORS
+    ordered_sites = _rotate(list(sites.items()), day)
+    # Protect deterministic boards against slow general-purpose extraction.
+    ordered_sites.sort(key=lambda item: item[0] not in DIRECT and item[0] not in MONITORS)
+    for website, name in ordered_sites:
         if time.monotonic() >= stage_end:
             stops += 1
             break
         tried += 1
+        health = {}
         try:
             jobs = get_ats_jobs(name, website, cache=ats_cache, gemini_api_key=gemini_key,
-                                jina_fallback=bool(gemini_key))
+                                jina_fallback=bool(gemini_key), health=health)
         except Exception as exc:
             logger.warning("Employer listing failure: %s", type(exc).__name__)
             continue
+        if health:
+            stats.setdefault("board_health", {})[extract_domain(website)] = health
+        if jobs and any(job.get("source") in {"careers_summary", "careers_page"} for job in jobs):
+            from pipeline.core_posting import source_description, supported_posting
+            full = sum(source_description(job).quality == "source" for job in jobs)
+            unresolved = sum(source_description(job).quality != "source" and (
+                job.get("source") == "careers_page" or not supported_posting(job.get("job_url") or ""))
+                for job in jobs)
+            logger.info("Careers coverage %s: %d listings, %d full, %d unsupported.",
+                        extract_domain(website), len(jobs), full, unresolved)
         if jobs:
             for job in jobs:
                 job.setdefault("source", "ats_api")
@@ -500,6 +554,24 @@ def _collect_companies(frame, gemini_key, lookback_days, deadline, raw_jobs, sta
         save_careers_cache()
 
     known = {posting_key(job.get("job_url")) for job in raw_jobs}
+    # Reserve a bounded portion of existing web time for sites without
+    # a board. Give employer domains first use before aggregator searches.
+    web_start = time.monotonic()
+    if domains or pending:
+        from pipeline.palestine_employers import discover
+        try:
+            # Use spare time for one dormant host, keeping the same search
+            # budget and giving established employer sites first priority.
+            sites_to_search = _rotate(domains, day)[:6] + _rotate(pending, day)[:1]
+            direct = discover(sites_to_search, min(deadline, web_start + 40), known)
+        except Exception as exc:
+            logger.warning("Domain discovery unavailable (%s)", type(exc).__name__)
+            direct = []
+        if direct:
+            raw_jobs.extend(direct)
+            stats["ddg_jobs"] += len(direct)
+            save_progress()
+    remaining_web = max(0, _WEB_SECONDS - (time.monotonic() - web_start))
     stage_end = min(deadline, time.monotonic() + _COMPANY_SEARCH_SECONDS)
     # Stop after repeated empty queries, even when the search library
     # masks provider errors. Every company gets a turn over time.
@@ -532,7 +604,7 @@ def _collect_companies(frame, gemini_key, lookback_days, deadline, raw_jobs, sta
         else:
             empty += 1
 
-    stage_end = min(deadline, time.monotonic() + _WEB_SECONDS)
+    stage_end = min(deadline, time.monotonic() + remaining_web)
     empty = 0
     for name, domain, linkedin in ordered:
         if domain == "linkedin.com" or domain.endswith(".linkedin.com"):
@@ -601,10 +673,15 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
         except Exception as e:
             logger.warning("Telegram sweep failed: %s", e)
 
-    # Jobs.ps RSS and listing indexes share a single JSON-LD detail budget.
+    companies_df = load_local_companies()
+    # All Jobs.ps routes share a single JSON-LD detail budget and denial state.
     try:
-        from pipeline.core_jobsps import fetch_jobsps_jobs
-        jobsps = fetch_jobsps_jobs(lookback_days=lookback_days, include_rss=True)
+        from pipeline.core_jobsps import employer_profiles, fetch_jobsps_jobs
+        health = {}
+        profiles = employer_profiles(companies_df.to_dict("records"))
+        jobsps = fetch_jobsps_jobs(lookback_days=lookback_days, include_rss=True,
+                                   profiles=profiles, health=health)
+        stats.setdefault("board_health", {})["jobs.ps"] = health
         if jobsps:
             logger.info("jobs.ps contributed %d job(s).", len(jobsps))
             stats["jobsps_jobs"] = len(jobsps)
@@ -623,6 +700,16 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
             save_progress()
     except Exception as exc:
         logger.warning("Palestinian board sweep unavailable: %s", type(exc).__name__)
+
+    try:
+        from pipeline.dooz import fetch_dooz
+        bulletins = fetch_dooz(lookback_days)
+        if bulletins:
+            stats["dooz"] = len(bulletins)
+            raw_jobs.extend(bulletins)
+            save_progress()
+    except Exception as exc:
+        logger.warning("Dooz unavailable: %s", type(exc).__name__)
 
     # Independent employer coverage remains available during board outages.
     direct = []
@@ -650,7 +737,6 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
     except Exception as exc:
         logger.warning("Regional LinkedIn unavailable: %s", type(exc).__name__)
 
-    companies_df = load_local_companies()
     if companies_df.empty:
         logger.warning("No local companies loaded — skipping per-company sources.")
     else:

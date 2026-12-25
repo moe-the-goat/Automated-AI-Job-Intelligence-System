@@ -8,9 +8,9 @@ from zlib import crc32
 import pandas as pd
 
 from pipeline.core_ai import _prepare_posting
-from pipeline.core_match import experience_gap, posting_key, text
+from pipeline.core_match import EARLY_CAREER, experience_gap, posting_key, text
 from pipeline.core_posting import (
-    ProbeBudget, observe_fetches, resolve_posting_description, supported_posting,
+    ProbeBudget, _bucket, observe_fetches, resolve_posting_description, supported_posting,
     use_feed_description, source_description,
 )
 from pipeline.core_shortlist import shortlist_metadata
@@ -32,9 +32,6 @@ class Funnel:
             self.counts[source(row)][name] += 1
 
 
-_EARLY = re.compile(r"\b(?:junior|graduate|entry.level|intern(?:ship)?|trainee|associate)\b", re.I)
-
-
 def _probe_order(rows, cv, level):
     # Spread opportunities across employers before taking more of the same.
     profile = skills(cv)
@@ -42,7 +39,7 @@ def _probe_order(rows, cv, level):
     def priority(row):
         return (row.get("origin") == "local" or bool(row["hiring_route"]),
                 row["path_fit"], bool(text(row.get("job_url_direct"))),
-                level == "entry" and bool(_EARLY.search(row["title"])),
+                level == "entry" and bool(EARLY_CAREER.search(row["title"])),
                 len(skills(row["title"]) & profile),
                 (crc32(str(row["posting_key"]).encode()) + day * 2654435761) % 2**32)
     ordered = sorted(rows, key=priority, reverse=True)
@@ -51,11 +48,21 @@ def _probe_order(rows, cv, level):
         key = text(row["company"]).casefold() or row["posting_key"]
         seen[key] += 1
         return (not row["path_fit"], seen[key], not bool(row["hiring_route"]),
-                level == "entry" and not _EARLY.search(row["title"]))
-    return sorted(ordered, key=turn)
+                level == "entry" and not EARLY_CAREER.search(row["title"]))
+    # Give each independent host a probe before a second request to any
+    # host. Redistribute unused turns; do not expand the overall budget.
+    # Regional and global LinkedIn aliases share a turn and cooldown.
+    hosts = Counter()
+    def host_turn(row):
+        direct = text(row.get("job_url_direct"))
+        url = direct if supported_posting(direct, alternate=True) else row["job_url"]
+        host = _bucket(url)
+        hosts[host] += 1
+        return (hosts[host], host == "linkedin.com")
+    return sorted(sorted(ordered, key=turn), key=host_turn)
 
 
-def before_ranking(frame, paths, cv, level, cache, audit, *, limit=60, seconds=150):
+def before_ranking(frame, paths, cv, level, cache, audit, *, limit=60, seconds=150, budget=None):
     """Resolve exact postings before embedding. Never score an empty fallback."""
     if frame.empty:
         return frame
@@ -72,7 +79,7 @@ def before_ranking(frame, paths, cv, level, cache, audit, *, limit=60, seconds=1
         else:
             pending.append(row)
     ordered = _probe_order(pending, cv, level)
-    budget = ProbeBudget()
+    budget = budget or ProbeBudget()
     deadline = monotonic() + seconds
     result, seen = [], set()
     probes = 0
@@ -142,7 +149,7 @@ def before_ranking(frame, paths, cv, level, cache, audit, *, limit=60, seconds=1
         checked.update(description=body, _complete_source=True)
         checked.update(shortlist_metadata(checked, paths, body))
         checked["_no_known_gap"] = not experience_gap(body, level, cv)
-        checked["_early"] = level == "entry" and bool(_EARLY.search(row["title"]))
+        checked["_early"] = level == "entry" and bool(EARLY_CAREER.search(row["title"]))
         checked["_current_window"] = text(row.get("still_hiring")).lower() != "true"
         counts["ready"] += 1
         if checked["has_location_evidence"]:

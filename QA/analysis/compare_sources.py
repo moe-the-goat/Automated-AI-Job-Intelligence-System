@@ -1,0 +1,142 @@
+"""Offline paired selection. See QA/analysis/README.md for the snapshot contract."""
+import argparse
+from datetime import date, timedelta
+import json
+from pathlib import Path
+from time import perf_counter
+from urllib.parse import urlsplit
+
+import pandas as pd
+
+from pipeline.core_match import posting_key, text
+from pipeline.core_shortlist import split_shortlist
+from pipeline.open_role_turns import admissions
+from pipeline.retrieval import hybrid_rank, select_open_roles
+
+
+def freeze(row, *, family, fresh, seen, eligible, apply_worthy=None, confirmed=None):
+    """Allowlist permitted fields from a prepared row, excluding user evidence."""
+    source = text(row.get("source")) or text(row.get("site"))
+    url = posting_key(row.get("job_url"))
+    key = posting_key(row.get("verified_posting_url")) or url
+    if not source or not url or not text(family):
+        raise ValueError("Every observation needs a source, URL and family")
+    flags = ("_complete_source", "type_fit", "path_fit", "has_location_evidence")
+    if not all(type(value) is bool for value in (seen, eligible, *(row[field] for field in flags))):
+        raise ValueError("Selection flags must be booleans")
+    if any(value is not None and type(value) is not bool for value in (fresh, apply_worthy, confirmed)):
+        raise ValueError("Freshness, human labels and verdicts must be boolean or null")
+    older = text(row.get("still_hiring")).lower() == "true"
+    if older and fresh:
+        raise ValueError("An older listing cannot also be fresh")
+    host = urlsplit(url).hostname
+    linkedin = "linkedin" in source.lower() or host == "linkedin.com" or host.endswith(".linkedin.com")
+    return {
+        **{field: text(row.get(field)) for field in (
+            "title", "location", "company", "description", "listed_date", "hiring_route")},
+        **{field: row[field] for field in flags},
+        "path_matches": list(row["path_matches"]), "source": source,
+        "job_url": url, "verified_posting_url": key, "posting_key": key,
+        "still_hiring": older, "_current_window": not older, "linkedin": linkedin,
+        "family": str(family), "fresh": fresh, "seen": seen, "eligible": eligible,
+        "apply_worthy": apply_worthy, "confirmed": confirmed,
+    }
+
+
+def _observation(raw):
+    return freeze(raw, family=raw["family"], fresh=raw["fresh"], seen=raw["seen"],
+                  eligible=raw["eligible"], apply_worthy=raw.get("apply_worthy"),
+                  confirmed=raw.get("confirmed"))
+
+
+def _select(rows, profile, history, budget):
+    # Remove unavailable channels *before* deduplication. A separately observed
+    # employer copy can survive even if the LinkedIn copy was ranked first.
+    pool = [r for r in rows if r["eligible"] and r["_complete_source"] and not r["seen"]]
+    if not pool:
+        return [], {}, 0
+    frame = pd.DataFrame(pool).drop_duplicates("posting_key").reset_index(drop=True)
+    paths, terms = profile["paths"], profile["skills"]
+    window = select_open_roles(frame, terms, profile["level"], history=history, paths=paths,
+                               primary_slots=budget)
+    selected, _ = split_shortlist(hybrid_rank(window, terms), budget, 0, paths)
+    return selected.to_dict("records"), admissions(window), len(frame)
+
+
+def _arm(days, profile, budget, disabled):
+    start = perf_counter()
+    history, daily = {}, []
+    selected_families, fresh_hits, positive, independent = set(), set(), set(), set()
+    all_hits, confirmed_families = set(), set()
+    for index, (stamp, observations) in enumerate(days):
+        available = [r for r in observations if not (disabled and r["linkedin"])]
+        picked, admitted, pool = _select(available, profile, history, budget)
+        scored = {r["posting_key"] for r in picked if r["confirmed"] is not None}
+        for key, token in admitted.items():
+            previously, _ = history.get(token, (False, 0))
+            history[token] = (previously or key in scored, index)
+        positives = {r["family"] for r in observations if r["apply_worthy"] and not r["seen"]}
+        direct = {r["family"] for r in observations if not r["linkedin"] and
+                  r["apply_worthy"] and not r["seen"] and r["eligible"] and r["_complete_source"]}
+        hits = {r["family"] for r in picked if r["apply_worthy"]}
+        fresh = {r["family"] for r in picked if r["apply_worthy"] and r["fresh"]}
+        chosen = {r["family"] for r in picked}
+        daily.append({
+            "day": stamp.isoformat(), "observations": len(available),
+            "complete_descriptions": sum(r["_complete_source"] for r in available),
+            "already_seen": sum(r["seen"] for r in available),
+            "eligible": pool, "selected": len(picked), "unselected_eligible": pool - len(picked),
+            "selected_without_verdict": len(picked) - len(scored),
+            "repeated_families": len(chosen & selected_families),
+            "fresh_apply_worthy": len(fresh), "missed_positives": len(positives - hits),
+            "independent_positives_missed": len(direct - hits),
+            "unlabeled_selected": sum(r["apply_worthy"] is None for r in picked),
+            "false_confirmations": sum(r["confirmed"] is True and r["apply_worthy"] is False for r in picked),
+        })
+        selected_families.update(chosen)
+        fresh_hits.update(fresh)
+        all_hits.update(hits)
+        confirmed_families.update(r["family"] for r in picked if r["confirmed"] is True)
+        positive.update(positives)
+        independent.update(direct)
+    return {
+        "days": daily, "distinct_fresh_apply_worthy": len(fresh_hits),
+        "distinct_known_positives": len(positive), "distinct_independent_positives": len(independent),
+        "distinct_missed_positives": len(positive - all_hits),
+        "distinct_independent_missed": len(independent - all_hits),
+        "distinct_confirmed": len(confirmed_families),
+        "replay_seconds": round(perf_counter() - start, 4), "inference_calls": 0,
+        "replay_cost_usd": 0, "live_cost_usd": None, "live_seconds": None,
+    }
+
+
+def compare(snapshot):
+    start = date.fromisoformat(snapshot["start"])
+    expected = {start + timedelta(days=i) for i in range(7)}
+    budget = snapshot["budget"]
+    if type(budget) is not int or budget < 1 or not snapshot["profiles"]:
+        raise ValueError("Expected a positive selection budget and at least one profile")
+    reports = []
+    for index, profile in enumerate(snapshot["profiles"]):
+        days = {}
+        for entry in profile["days"]:
+            stamp = date.fromisoformat(entry["day"])
+            if stamp in days or stamp not in expected:
+                raise ValueError("Duplicate date or date outside comparison week")
+            days[stamp] = [_observation(row) for row in entry["rows"]]
+        ordered = sorted(days.items())
+        reports.append({
+            "profile_index": index,
+            "missing_days": [d.isoformat() for d in sorted(expected - days.keys())],
+            "unlabeled_observations": sum(row["apply_worthy"] is None for rows in days.values() for row in rows),
+            "normal": _arm(ordered, profile, budget, False),
+            "without_linkedin": _arm(ordered, profile, budget, True),
+        })
+    return {"budget": budget, "profiles": reports}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("snapshot", type=Path)
+    args = parser.parse_args()
+    print(json.dumps(compare(json.loads(args.snapshot.read_text(encoding="utf-8"))), indent=2))

@@ -77,9 +77,9 @@ def test_promising_employers_get_a_turn_before_repeat_listings():
     from pipeline.retrieval import select_open_roles
     rows = [dict(job(i, True), still_hiring=True, _complete_source=True, type_fit=True,
                  company="One" if i else "Two", source="ats_ashby", path_fit=True,
-                 has_location_evidence=True, listed_date="2026-01-01") for i in range(12)]
+                 has_location_evidence=True, listed_date="2026-01-01") for i in range(22)]
     shortlist = select_open_roles(pd.DataFrame(rows), BODY, "entry")
-    assert len(shortlist) == 10
+    assert len(shortlist) == 20
     assert set(shortlist.head(2).company) == {"One", "Two"}
 
 

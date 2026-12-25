@@ -1,17 +1,19 @@
 """Per-search retrieval. No feedback writes or model calls."""
 from collections import Counter
+from itertools import groupby
 import math
 import re
 
 import pandas as pd
 
-from pipeline.core_match import text, experience_gap
+from pipeline.core_match import EARLY_CAREER, text, experience_gap
+from pipeline.core_shortlist import choose_coverage
 from pipeline.cv_evidence import skills
+from pipeline.open_role_turns import BASE_OPEN_ROLES, fingerprint
 
 # Older jobs must come from a current first-party published jobs response.
 # The cap applies after seen, role, authorization and employer filters.
-MAX_OPEN_ROLES = 10
-_EARLY = re.compile(r"\b(?:graduate|early career|junior|entry.level|intern(?:ship)?|associate)\b", re.I)
+MAX_OPEN_ROLES = 20  # Also bounded by app migration 0034.
 
 
 def employer_windows(raw, hours, filter_fn):
@@ -29,14 +31,30 @@ def employer_windows(raw, hours, filter_fn):
     return pool.loc[dates.isna() | dates.le(now)]
 
 
-def select_open_roles(frame, cv, level):
+def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots=None):
+    """Rotate admitted roles, prioritizing untouched postings before retries.
+
+    Preserve route, career path, junior and employer diversity within a turn.
+    A rejected or deferred posting must not take the first slot every day.
+    """
     if frame.empty or "still_hiring" not in frame:
         return frame
     older = frame["still_hiring"].eq(True)
     if not older.any():
         return frame
+    # Keep every current listing. Only expand the older pool when there is
+    # primary room after ready on-path roles and local jobs awaiting checks.
+    # Incomplete aggregator results can number in the hundreds on their own.
+    limit = MAX_OPEN_ROLES
+    if primary_slots is not None:
+        priority = frame["_complete_source"].eq(True) & frame["path_fit"].eq(True) & frame["type_fit"].eq(True)
+        if "origin" in frame:
+            priority |= frame["origin"].eq("local")
+        spare = primary_slots - int((~older & priority).sum())
+        limit = min(limit, max(BASE_OPEN_ROLES, spare))
     profile = skills(cv)
     ranked = []
+    turns = {}
     for idx, row in frame[older].iterrows():
         if not (row["_complete_source"] and row["path_fit"] and row["type_fit"]
                 and row["has_location_evidence"] and text(row["source"]).startswith("ats_")
@@ -46,23 +64,44 @@ def select_open_roles(frame, cv, level):
         if experience_gap(body, level, cv):
             continue
         overlap = len(profile & skills(body))
-        junior = bool(_EARLY.search(row["title"]))
+        junior = bool(EARLY_CAREER.search(row["title"]))
         if not overlap and not junior:
             continue
-        ranked.append(((level == "entry" and junior, min(6, overlap), row["listed_date"]), idx))
+        previous = history.get(fingerprint(row)) if history else None
+        turns[idx] = (1 + int(previous[0]), previous[1]) if previous else (0, 0)
+        listed = text(row["listed_date"])
+        ranked.append(((level == "entry" and junior, min(6, overlap),
+                        "" if listed == "date unknown" else listed), idx))
     # Keep junior roles first, then interleave employers within each tier.
     # Backfill unused space instead of enforcing a hard employer cap.
-    turns = Counter()
+    employers = Counter()
     def rank(item):
         (early, _, _), idx = item
-        key = (early, text(frame.loc[idx].get("company")).casefold())
-        turns[key] += 1
-        return (not early, turns[key])
+        key = (turns[idx], early, text(frame.loc[idx].get("company")).casefold())
+        employers[key] += 1
+        return (turns[idx], not early, employers[key])
     diversified = sorted(sorted(ranked, reverse=True), key=rank)
-    chosen = [idx for _, idx in diversified[:MAX_OPEN_ROLES]]
+    chosen = []
+    for turn, group in groupby(diversified, key=lambda item: turns[item[1]]):
+        # Extra places are for jobs still waiting for a first verdict.
+        if turn[0] == 2:
+            limit = min(limit, BASE_OPEN_ROLES)
+        space = limit - len(chosen)
+        if space <= 0:
+            break
+        indices = [idx for _, idx in group]
+        if len(indices) > space:
+            pool = [(idx, frame.at[idx, "hiring_route"] if "hiring_route" in frame else "",
+                     frame.at[idx, "path_matches"] if "path_matches" in frame else ())
+                    for idx in indices]
+            reserved = choose_coverage(pool, paths, space)
+            indices = reserved + [idx for idx in indices if idx not in reserved]
+        chosen.extend(indices[:space])
+        if len(chosen) >= limit:
+            break
     result = pd.concat([frame[~older], frame.loc[chosen]], ignore_index=True)
     if level == "entry":
-        result["_early"] = result["title"].str.contains(_EARLY)
+        result["_early"] = result["title"].str.contains(EARLY_CAREER)
     return result
 
 

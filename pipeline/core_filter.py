@@ -1,6 +1,6 @@
 import pandas as pd
 from pipeline.region_weighting import matches_career_path
-from pipeline.core_match import listing_key
+from pipeline.core_match import EARLY_CAREER, listing_key
 import re
 import json
 import os
@@ -187,17 +187,26 @@ class JobTracker:
         if url:
             self.seen_urls.add(url)
 
-def filter_api_jobs(df, hours_old):
-    """Initial light filter for API jobs to ensure they are somewhat relevant and fresh."""
+def technical_roles(df):
+    """The shared inventory and per-user API windows accept the same titles."""
     if df.empty:
         return df
     
     # Very loose filter here, just making sure it's in the realm of tech.
-    role_keywords = ['software', 'developer', 'engineer', 'ai', 'data', 'machine learning', 'backend', 'frontend', 'fullstack', 'python', 'java']
+    role_keywords = ['software', 'developer', 'engineer', 'ai', 'data', 'machine learning', 'backend',
+                     'frontend', 'fullstack', 'python', 'java', 'member of technical staff',
+                     'research internship, (?:robotics|open ecosystem)']
     
     title_lower = df["title"].fillna("").astype(str).str.lower()
     has_role = title_lower.str.contains('|'.join(role_keywords), na=False) | title_lower.fillna("").map(matches_career_path)
-    df = df[has_role].copy()
+    return df[has_role].copy()
+
+
+def filter_api_jobs(df, hours_old):
+    """Initial light filter for API jobs to ensure they are somewhat relevant and fresh."""
+    df = technical_roles(df)
+    if df.empty:
+        return df
     
     if "date_posted" not in df.columns:
         return df
@@ -359,7 +368,12 @@ def apply_pipeline_filters(combined_jobs, tracker=None, local=False, experience_
         word_pattern = '|'.join([rf'\b{w}\b' for w in exclude_words])
         level_pattern = '|'.join(exclude_level_codes)
         combined_pattern = f'{word_pattern}|{level_pattern}'
-        combined_jobs = combined_jobs[~combined_jobs['title'].str.lower().str.contains(combined_pattern, na=False)]
+        # "Member of Technical Staff" can be the employer's job family
+        # even for a new graduate. Keep every other level and title check.
+        titles = combined_jobs["title"].fillna("").astype(str).str.lower()
+        graduate = titles.str.contains(EARLY_CAREER) & ~titles.str.contains(r"\bassociate\b")
+        levels = titles.mask(graduate, titles.str.replace(r"\bmember of technical staff\b", "", regex=True))
+        combined_jobs = combined_jobs[~levels.str.contains(combined_pattern)]
         
     # 6. Role keyword filter — must contain at least one signal that it's a tech role.
     # Wide enough to catch every legitimate target role; narrow enough that sales /

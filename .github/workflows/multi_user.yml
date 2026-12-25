@@ -104,6 +104,8 @@ on:
 # doesn't exist resolves to "" and is skipped (discovery stops at the first gap,
 # so keep numbering contiguous). Extra empty slots are pre-wired for headroom.
 env:
+  REVIEW_DISPATCH: ${{ vars.REVIEW_DISPATCH }}
+  REVIEW_PUBLIC_GEMINI: ${{ vars.REVIEW_PUBLIC_GEMINI }}
   ACTIONS_RUNNER_FORCE_ACTIONS_NODE_VERSION: node24
   SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
   SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
@@ -155,6 +157,7 @@ jobs:
         id: due
         env:
           HAS_TARGET: ${{ github.event.inputs.user_id != '' }}
+          REVIEW_DRY_RUN: ${{ github.event.inputs.dry_run || vars.MULTI_USER_DRY_RUN || 'true' }}
           SKIP_DUE: ${{ github.event.inputs.skip_due_check }}
         run: |
           if [ "$HAS_TARGET" = "true" ] || [ "$SKIP_DUE" = "true" ]; then
@@ -170,6 +173,14 @@ jobs:
             --data-urlencode "limit=1" \
             -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
             -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY")
+          if [ "$BODY" = "[]" ] && [ "$REVIEW_DISPATCH" = "managed" ] && [ "$REVIEW_DRY_RUN" = "false" ]; then
+            BODY=$(curl -s -G "$SUPABASE_URL/rest/v1/review_work" \
+              --data-urlencode "select=run_id" --data-urlencode "limit=1" \
+              --data-urlencode "delivering=eq.false" --data-urlencode "retry_at=lte.$NOW" \
+              --data-urlencode "leased_until=lte.$NOW" \
+              -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
+              -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY")
+          fi
           if [ "$BODY" = "[]" ]; then
             echo "No users due — skipping collect-local + processing."
             echo "proceed=false" >> "$GITHUB_OUTPUT"
@@ -219,7 +230,15 @@ jobs:
       # The single QA gate for the whole workflow — process-users `needs` this, so
       # a regression aborts before any user is processed.
       - name: QA gate
+        env:
+          REVIEW_DISPATCH: ""
+          REVIEW_PUBLIC_GEMINI: ""
         run: python QA/run_all.py
+      - name: Refresh public employer inventory once for both shards
+        if: needs.gate.outputs.dry_run == 'false'
+        run: |
+          timeout --kill-after=10s 3m python -m pipeline.employer_inventory || \
+            echo "::warning::Inventory incomplete. Shards will fetch missing boards directly."
       - name: Collect local-market jobs (once)
         if: needs.gate.outputs.dry_run == 'false'
         env:
@@ -299,6 +318,16 @@ jobs:
           path: data
       - name: Run shard
         env:
+          WORKERS_AI_FREE_BACKUP: ${{ vars.WORKERS_AI_FREE_BACKUP }}
+          REVIEW_20B_VALIDATED: ${{ vars.REVIEW_20B_VALIDATED }}
+          REVIEW_SHADOW: ${{ vars.REVIEW_SHADOW }}
+          REVIEW_CF_PROFILES: ${{ secrets.REVIEW_CF_PROFILES }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID_2: ${{ secrets.CLOUDFLARE_ACCOUNT_ID_2 }}
+          CLOUDFLARE_API_TOKEN_2: ${{ secrets.CLOUDFLARE_API_TOKEN_2 }}
+          CLOUDFLARE_ACCOUNT_ID_3: ${{ secrets.CLOUDFLARE_ACCOUNT_ID_3 }}
+          CLOUDFLARE_API_TOKEN_3: ${{ secrets.CLOUDFLARE_API_TOKEN_3 }}
           JOB_PREVIEW_SAMPLE: ${{ inputs.preview_sample }}
           PREVIEW_PUBLIC_KEY: ${{ github.event.inputs.user_id && github.event.inputs.preview_public_key || '' }}
           DRY_RUN: ${{ needs.gate.outputs.dry_run }}

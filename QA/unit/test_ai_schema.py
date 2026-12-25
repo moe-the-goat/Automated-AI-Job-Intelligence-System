@@ -4,11 +4,17 @@ The verdict schema is the contract between core_ai and every consumer (renderer,
 DB, dashboard). Any silent change here would propagate to emails, GitHub Issues,
 and future Stream-B web UI rows. Tests here gatekeep that contract.
 """
+import json
+from unittest.mock import patch
+
 from pipeline.core_ai import (
     DEFAULT_AI_RESULT,
+    _build_verdict_prompt,
     _normalize_result,
     _parse_ai_response,
     _extract_json_object,
+    evaluate_job_with_ai,
+    evaluate_job_with_gemini,
 )
 
 
@@ -128,6 +134,50 @@ def test_parse_empty_raises():
     except ValueError:
         raised = True
     assert raised
+
+
+_OLD_EXAMPLE = {
+    "is_valid": True, "tech_fit": 0, "experience_fit": 0, "role_evidence": "",
+    "cv_evidence": "", "gap_evidence": "", "verdict": "", "compensation": "Not stated",
+    "effort": "medium", "suspicious": False,
+}
+
+
+def test_verdict_prompt_describes_fields_without_a_copyable_answer():
+    prompt = _build_verdict_prompt({"title": "Junior Developer"}, "CV", "Posting")
+    assert all(key in prompt for key in _OLD_EXAMPLE)
+    assert _extract_json_object(prompt) is None
+
+
+def test_unusable_ai_responses_are_not_job_rejections():
+    for raw in (None, [], {}, _OLD_EXAMPLE, {"is_valid": False},
+                dict(_OLD_EXAMPLE, tech_fit=None, experience_fit=80),
+                dict(_OLD_EXAMPLE, tech_fit=80, experience_fit="unknown"),
+                dict(_OLD_EXAMPLE, is_valid="unknown", tech_fit=80)):
+        try:
+            _parse_ai_response(json.dumps(raw))
+        except ValueError:
+            continue
+        raise AssertionError(f"Scored an unusable verdict: {raw!r}")
+
+
+def test_keep_explicit_negative_and_low_scores():
+    negative = dict(_OLD_EXAMPLE, is_valid=False, verdict="No relevant experience")
+    assert _parse_ai_response(json.dumps(negative))["tech_fit"] == 0
+    low = dict(negative, tech_fit="2%", experience_fit="1")
+    assert _parse_ai_response(json.dumps(low))["tech_fit"] == 2
+
+
+def test_echoes_stay_retryable_on_both_review_paths():
+    row = {"description_quality": "source", "title": "Junior Developer", "location": "Nablus"}
+    reply = json.dumps(_OLD_EXAMPLE)
+    with patch("pipeline.core_ai._prepare_posting", return_value=(row, "Build APIs.", None)), \
+            patch("pipeline.core_llm.call_llm_with_fallback", return_value=reply), \
+            patch("pipeline.core_llm.call_gemini_verdict", return_value=reply):
+        for result, evaluated in (evaluate_job_with_ai(row, "CV", "", "fake"),
+                                  evaluate_job_with_gemini(row, "CV", "fake")):
+            assert not evaluated and not result.get("verdict_received")
+            assert "AI Error" in result["verdict"]
 
 
 # ---------------------------------------------------------------------------

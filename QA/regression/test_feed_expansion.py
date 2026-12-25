@@ -58,7 +58,8 @@ def test_ashby_remote_and_regional_discovery_preserves_limits():
             dict(job, title="Join our talent network"), dict(job, isListed=False),
         ]}, name)
 
-    with patch.object(core_ats, "fetch_greenhouse_jobs", return_value=[]), \
+    with patch("pipeline.international_careers.fetch_careers_jobs", return_value=[]), \
+            patch.object(core_ats, "fetch_greenhouse_jobs", return_value=[]), \
             patch.object(core_ats, "fetch_lever_jobs", return_value=[]), \
             patch.object(core_ats, "fetch_ashby_jobs", side_effect=ashby):
         rows = core_search.fetch_international_employer_jobs().to_dict("records")

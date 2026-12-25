@@ -33,6 +33,9 @@ def candidate_path_matches(title, body, paths):
         # A generic programmer title needs actual server/data duties.
         if re.search(r"كتابة الشيفرة|تطوير البرمجيات", body) and re.search(r"قواعد (?:البيانات|المعلومات)|واجهات برمجة", body):
             duties.append("backend")
+    if body and re.search(r"\bintegration (?:trainee|intern|developer)\b", title, re.I):
+        if re.search(r"\bAPI integration\b", body, re.I) and re.search(r"\b(?:SQL|Python)\b", body, re.I):
+            duties.append("API integration")
     content = "\n".join((title, *duties))
     return tuple(path for path in paths if matches_career_path(content, (path,)))
 
@@ -49,7 +52,7 @@ def shortlist_metadata(row, paths, body):
     }
 
 
-def _choose_coverage(pool, paths, budget, *, ready=None):
+def choose_coverage(pool, paths, budget, *, ready=None):
     """Reserve one result per route and path from a bounded share of slots."""
     chosen = []
     covered_paths = set()
@@ -88,7 +91,7 @@ def enrich_shortlist_candidates(frame, paths, cv_text, cache, *, limit=PREFETCH_
             prospects.append((index, row["hiring_route"], row["path_matches"]))
     prospects.sort(key=lambda item: rows[item[0]]["_complete_source"])
 
-    chosen = _choose_coverage(prospects, paths, max(0, limit // 2))
+    chosen = choose_coverage(prospects, paths, max(0, limit // 2))
     # Use the remaining fetches on candidates with a plausible route to
     # discovery, including generic roles with an employer link.
     priority = sorted(
@@ -259,7 +262,7 @@ def split_shortlist(frame, top_n, wildcard_count, paths):
     # Covering multiple paths is only a tie-breaker within an evidence tier.
     # A teaser cannot be approved until verified, even if its title fits twice.
     ready = frame["_complete_source"].eq(True).tolist() if "_complete_source" in frame else None
-    reserved = _choose_coverage(pool, paths, reserve_budget, ready=ready)
+    reserved = choose_coverage(pool, paths, reserve_budget, ready=ready)
     reserved_set = set(reserved)
     primary = reserved + [index for index in frame.index if index not in reserved_set][:top_n - len(reserved)]
     primary.sort()

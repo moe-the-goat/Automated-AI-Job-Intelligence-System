@@ -27,7 +27,8 @@ def test_specialist_boards_need_explicit_remote_mode_and_global_hiring():
         {"title": "Join our talent network", "location": "Remote - Global", "isRemote": True},
         {"title": "Mixed signals", "location": "Remote - Global", "isRemote": True, "workplaceType": "Hybrid"},
     ]}, "Trust Wallet")
-    with patch.object(core_ats, "fetch_greenhouse_jobs", return_value=[]), \
+    with patch("pipeline.international_careers.fetch_careers_jobs", return_value=[]), \
+            patch.object(core_ats, "fetch_greenhouse_jobs", return_value=[]), \
             patch.object(core_ats, "fetch_lever_jobs", return_value=lever), \
             patch.object(core_ats, "fetch_ashby_jobs", side_effect=lambda token, _: ashby if token == "trust-wallet" else []):
         rows = core_search.fetch_international_employer_jobs().to_dict("records")

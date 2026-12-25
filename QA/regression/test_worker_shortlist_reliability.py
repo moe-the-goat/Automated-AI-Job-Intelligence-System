@@ -264,6 +264,18 @@ def test_total_provider_outage_is_recorded_as_a_failed_run_for_retry():
     config["_persist_job_results"].assert_not_called()
 
 
+def test_empty_ranking_ends_cleanly_before_provider_dispatch():
+    def low_scores(frame, *args, **kwargs):
+        return frame.assign(similarity=0.01), {url: [1] for url in frame.job_url}
+
+    with patch.object(worker, "_apply_similarity_floor", side_effect=lambda frame, *_: frame.iloc[:0]), \
+            patch.object(worker, "SIMILARITY_FLOOR", 0.3), patch.object(worker, "evaluate_queue") as queue:
+        config, _, _ = run_worker_with_model_outage(AssertionError("no jobs"), embed=low_scores)
+    queue.assert_not_called()
+    assert config["_finalize_run"].call_args.kwargs["status"] == "success"
+    config["send_email_transport"].assert_not_called()
+
+
 def test_leads_only_email_links_back_to_feedback_for_that_run():
     config, _, _ = run_worker_with_model_outage(
         lambda *_, **__: json.dumps(VERDICT), dry_run=False, location="Remote, EMEA",

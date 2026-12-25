@@ -71,7 +71,8 @@ def test_direct_boards_use_requisition_level_evidence_and_isolate_outages():
         {"location": "Remote, Global", "employmentType": "PartTime"},
         {"location": "Remote, Global", "isListed": False},
     ]}, "Supabase")
-    with patch("pipeline.core_ats.fetch_lever_jobs", return_value=[]), \
+    with patch("pipeline.international_careers.fetch_careers_jobs", return_value=[]), \
+            patch("pipeline.core_ats.fetch_lever_jobs", return_value=[]), \
             patch("pipeline.core_ats.fetch_greenhouse_jobs", side_effect=greenhouse), \
             patch("pipeline.core_ats.fetch_ashby_jobs", return_value=ashby):
         world, emea, global_job = fetch_international_employer_jobs().to_dict("records")

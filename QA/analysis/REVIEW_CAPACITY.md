@@ -1,0 +1,50 @@
+# Job Alerts review capacity and rollout plan
+
+25 December 2026 • Proposed routing only. The local fixes change verdict validation and gap handling. There is no routing, storage, deployment or scheduling change.
+
+## Decision
+
+Keep GPT-OSS 120B on Groq for final decisions. Test the Cloudflare-hosted 120B as a fallback and GPT-OSS 20B on lower-risk cases under shadow evaluation. Initially keep both disabled for user data. The 300-case screening results warrant another validation round, not an automatic provider switch. Never drop an opening on a grouped negative. No change to the 30 ranked + 5 sampled primary jobs and 25 secondary slots. Preserve primary retries and two searches per product day.
+
+The primary unresolved question is affordable **full** reviews. A grouped binary result cannot replace a private evidence-backed verdict. All estimates below are per provider day with 20% reserve and 10% extra call allowance. An answered retry can still consume a secondary discovery slot. Capacity estimates are ceilings, not user allocations.
+
+## Measured costs and demand
+
+Run `python -m QA.analysis.review_capacity` to reproduce the following. Input sizes are offline estimates from 25 cached public postings and synthetic profiles, using UTF-8 bytes divided by three rounded up plus 64. Short profile length is 1,200 characters. Longer profile length is 3,400 plus 1,400 of feedback. Actual production tokenizer usage can differ. Output assumptions use rounded-up means from the first 12 full jobs per GPT-OSS configuration, 250 tokens on Groq, 617 on Cloudflare 120B and 612 on Cloudflare 20B. Larger real cases may generate more. Replace with measured upper percentiles before activation.
+
+| Input tokens per job | Groq 120B | Cloudflare 120B | Cloudflare 20B | Groq + CF 20B ceiling |
+|---|---:|---:|---:|---:|
+| 3,029 short mean | 43 | 51 | 100 | 143 |
+| 4,283 long mean | 31 | 40 | 76 | 107 |
+| 4,680 long p95 | 29 | 37 | 70 | 99 |
+| 4,880 long maximum in sample | 28 | 36 | 68 | 96 |
+
+Cloudflare model columns compete for the same neurons. The combined column assumes a completely idle free scope per provider and every 20B judgment passing validation without a 120B escalation. Equality of 20B quality remains unproven. Groq organization limits are 10 requests/minute, 8,000 tokens/minute, 100 requests/day and 200,000 tokens/day on the published free tier. Cloudflare’s 10,000 neurons reset at 00:00 UTC. GPT-OSS 120B costs 31,818 input and 68,182 output neurons per million tokens. GPT-OSS 20B costs 18,182 and 27,273. [Groq limits](https://console.groq.com/docs/rate-limits) · [Cloudflare pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/)
+
+| People | Full pass | Two fresh passes | One-pass shortfall at 107 | Two-pass shortfall |
+|---|---:|---:|---:|---:|
+| 1 | 60 | 120 | 0 | 13 |
+| 2 | 120 | 240 | 13 | 133 |
+| 8 | 480 | 960 | 373 | 853 |
+| 9 | 540 | 1,080 | 433 | 973 |
+
+The original three Workers Free credentials were exercised separately under one shared test guard. Three independently permitted workloads at the longer mean could theoretically provide 3 × 76 Cloudflare 20B reviews plus 31 Groq reviews, or 259. Even that sensitivity case leaves 281 reviews uncovered at nine people. Three working credentials do not demonstrate one permitted 30,000-neuron allowance. Do not switch accounts to bypass a quota. Seek written scope confirmation before counting additive capacity. [Cloudflare agreement §2.2.1(c)](https://www.cloudflare.com/terms/)
+
+For point of comparison, the 120B Cloudflare screen used 1,975.83 neurons in twelve batches of 25. At that exact size and cost, a 540-job day with 10% additional batches takes 25 calls or roughly 4,116 neurons. It still needs evidence-backed reviews. A production batch must contain one user's work only, which changes fill rates and prevents assuming perfect packing. The compact screen used very short synthetic texts. It remains experimental. Do not substitute the projected screen count for completed reviews or remove scoreable jobs to make the budget appear sufficient.
+
+## How to route work after approval
+
+1. **Collect once per opening.** Normalize URLs, match requisition identifiers and keep source provenance, timestamps and aliases. Share public descriptions, extracted facts and versioned public embeddings. Revalidate age, link and closure before delivery. A timeout is not a closure. Retain older eligible jobs alongside fresh ones.
+2. **Isolate candidates.** Apply current hard filters, CV and preference logic per profile. A prior decision can be reused only for that same user and same CV, preference, eligibility policy, scoring version, model, evidence and posting fingerprints. Expire on changes, withdrawal or deletion. Never share scores, examples or caches containing profile data. Do not claim cross-user savings from public deduplication for personalized judgments.
+3. **Select the eligible provider.** Use Groq 120B first under current policy. After shadow validation, prefer 120B for visa ambiguity, graduate exceptions, weak evidence and conflicts. Evaluate 20B on clear cases and return uncertain or malformed answers to a trusted judge. Treat a second call as another charged attempt. Keep unconfirmed outcomes pending. Never promote a missed call to a rejection, or use an optimistic model flag alone to approve a job. Keep Granite and Llama out of final decisions.
+4. **Separate non-verdict work.** Unpaid Gemini is a candidate for sanitized public extraction only after a privacy review. The observed Free project showed 15 RPM, 250k input TPM and 500 RPD for Flash Lite. Start at 12 RPM, 200k TPM and 400 RPD. The observed embedding models each showed 100 RPM, 30k TPM and 1,000 RPD. Plan at 60 RPM, 24k TPM and 800 RPD shared until proven separate. Keep embedding spaces distinct by model and dimension. Queries derived from personal data require an approved local or private route. Review existing fallback data flows before expansion. Cerebras gets zero dependable daily credit until renewal and available balance are verified. [Google limits](https://ai.google.dev/gemini-api/docs/rate-limits) · [Google terms](https://ai.google.dev/gemini-api/terms) · [Cerebras limits](https://inference-docs.cerebras.ai/support/rate-limits)
+5. **Coordinate without user cuts.** Use one atomic reservation per provider quota scope across both shards. Record opaque task ID, idempotency key, model, attempt number, lease expiry, reserved tokens or neurons, actual cost, retry time and result class. No raw prompts, identifiers, credentials or model text in telemetry. On a successful response reconcile usage immediately. Retain conservative reservations for unknown timeout charges. Fairly interleave work by delivery deadline and oldest pending job, preserve retry priority and let idle capacity serve any profile. Reacquiring a lease must not duplicate delivery or consume another user search.
+6. **Pace and stop.** Start Groq at one request every 62 seconds for long prompts, reserving input plus the 2,000 output maximum against its live minute limit. Permit 31 seconds only if two reservations fit. Honor provider reset headers and request headroom. For Workers start one in flight per permitted scope, at least five seconds between starts, with a daily stop before the next maximum reservation crosses the allowance. Pause on 429 for the longer of Retry-After and applicable reset, plus jitter. Unknown throttling starts at 60 seconds with exponential delay up to 15 minutes. Daily exhaustion waits for reset. Gemini resets at midnight Pacific. Track Jerusalem product days separately. For transient 5xx allow 2 then 8 seconds plus jitter inside current retry limits. Open a five-minute circuit after three failures. Probe once on recovery. Disable affected credentials on auth, billing or repeated schema errors. Persist long waits and resume on later ticks. Never use paid overflow.
+7. **Measure actual unmet demand.** For every run count eligible, selected, unique attempts, charged retries, cache reuses, completed verified decisions, unresolved, oldest pending age, user-visible misses and delivery latency. Also count provider, model, tokens, neurons and 429s by reset window. Alert before the remaining work exceeds feasible allowance. Display incomplete coverage honestly. Pause expansion when the backlog grows, earn more capacity through proven safe reuse or independently approved resources, and keep user settings intact.
+
+## Release and PR checklist
+
+- Run `python QA/run_all.py`, `python -m QA.efficiency_cases` and the capacity projection. Preserve the test fixtures. Match stored diagnostics to the exact original prompts before replay. A malformed answer or missing group belongs in unresolved counts.
+- Independently label a new holdout of long job documents, diverse CVs and ambiguous examples. Compare one job per request against Groq in matched windows. Repeat borderline cases. Require no new critical false positives, no lost eligible jobs per target segment, no unsupported delivered quotes or private data leakage, and full delivery within the existing schedule. Review discordant examples manually. A perfect repeated synthetic pattern cannot certify the rollout.
+- Shadow two users only after explicit activation approval. Replay eight and nine users with two shards, 0% overlap, two daily searches, interrupted leases, simultaneous resets, stale jobs and outages. Keep the original provider path available for rollback. Re-run the capacity model using measured p95 costs and unrelated daily usage.
+- The public [worker PR #45](https://github.com/moe-the-goat/Automated-AI-Job-Intelligence-System/pull/45) was open in draft at 5c73551 with two green checks at inspection. Those checks cover the PR head only. Reconcile local changes and the companion app migration order before updating it. Complete the S1–S5 paired seven-day sourcing comparison with LinkedIn enabled and disabled, equal budgets, coverage, duplicate rates and labels. Review missed jobs and the rollback path before merge. No automatic deployment, scheduled experiment or PR closure is part of this plan.

@@ -7,6 +7,12 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
 _MISSING = {"", "nan", "none", "null", "<na>", "n/a", "nat"}
+# The board cap, pre-ranking pass and older-role rotation must agree on
+# early-career titles. This signal never overrides experience requirements.
+EARLY_CAREER = re.compile(
+    r"\b(?:new (?:college )?grads?|graduates?|early[- ]career|entry[- ]level|"
+    r"junior|intern(?:ship)?|trainee|associate|apprentice)\b", re.I,
+)
 _INTERN = re.compile(r"\bintern(?:ship)?s?\b", re.I)
 _CLOSED = re.compile(
     r"\b(?:no longer accepting applications|this (?:job|position) (?:is closed|has expired|has been filled)|"
@@ -40,8 +46,12 @@ _LABELED_WORKPLACE = re.compile(
 )
 _RELOCATION = re.compile(
     r"\b(?:(?:work |employment )?visa sponsorship (?:is |may be )?(?:available|offered|provided)|"
+    r"visa sponsorship (?:and|&) relocation (?:support |assistance )?available|"
+    r"international students: air tickets, visa support, and temporary housing will be provided|"
+    r"based in our [A-Za-z ]{2,35} office \(we provide the visa(?=\))|"
+    r"relocation and visa sponsorship covered|"
     r"we (?:can |will )?(?:offer|provide) (?:work |employment )?visa sponsorship|"
-    r"we (?:can|will) sponsor (?:a |your )?(?:work |employment )?visas?|"
+    r"we (?:can |will )?sponsor (?:a |your )?(?:work |employment )?visas?|"
     r"(?:relocation (?:support|assistance) and visa sponsorship|"
     r"with (?:UK )?skilled worker visa sponsorship)|"
     # International applications alone do not imply that a visa is available.
@@ -51,7 +61,11 @@ _RELOCATION = re.compile(
 )
 _NO_SPONSOR = re.compile(
     r"\b(?:no (?:visa )?sponsorship|(?:visa )?sponsorship (?:is )?not (?:available|offered|provided)|"
-    r"unable to sponsor|(?:cannot|can't|do not|won't) sponsor|"
+    r"(?:not eligible for|ineligible for|unable to provide|not initiating) (?:new )?visa sponsorships?|"
+    r"(?:not able to|unable to|cannot|do not) (?:offer|provide) (?:relocation (?:assistance |support )?or )?"
+    r"(?:employment |work )?visa sponsorship|"
+    r"visa sponsorship (?:is )?unavailable|"
+    r"(?:do not|don['’]t|cannot|can['’]t|won['’]t|unable to) (?:currently )?sponsor|"
     r"(?:do not|does not|cannot|can['’]t|won['’]t|unable to) (?:offer|provide) (?:visa )?sponsorship)\b", re.I
 )
 _OFFICE = re.compile(
@@ -95,7 +109,8 @@ _REMOTE = re.compile(r"\b(?:remote|telecommut\w*|work from home)\b|عن ب[ُ]?�
 _CONDITIONAL_SCOPE = re.compile(
     r"\b(?:select(?:ed)? countries|eligible countries|approved countries|countries where we|"
     r"within (?:our|the) hiring regions|only (?:in|from) (?:these|the following)|"
-    r"except(?: for)?|excluding|must (?:be (?:based|located)|reside) in|"
+    r"except(?: for)?|excluding(?! internships, research and/or teaching assistant roles)|"
+    r"must (?:be (?:based|located)|reside) in|"
     r"(?:only|limited) to candidates (?:in|from))\b", re.I
 )
 _NAMED_SCOPES = {
@@ -119,7 +134,7 @@ _ALIASES = {
 _PALESTINE = re.compile(
     r"\b(?:palestine(?!,?\s+(?:tx|texas|oh|ohio)\b)|palestinian territories|west bank|gaza|ramallah|rawabi|nablus|hebron|"
     r"bethlehem|jenin|tulkarm|qalqilya|salfit|jericho|al[- ]bireh)\b|"
-    r"فلسطين|الضفة الغربية|رام الله|روابي|نابلس|الخليل|بيت لحم|جنين|طولكرم|غزة", re.I
+    r"فلسطين|الضفة الغربية|رام الله|روابي|نابلس|الخليل|بيت لحم|جنين|طولكرم|غزة|مكتب (?:البيرة|السموع|بيت أولا)", re.I
 )
 _YEAR_WORDS = "zero one two three four five six seven eight nine ten eleven twelve".split()
 _YEAR_COUNT = r"(?:\d{1,2}|" + "|".join(_YEAR_WORDS) + ")"
@@ -205,10 +220,30 @@ def _sponsor_evidence(body):
         if re.search(r"\b(?:no|not|without|cannot|whether|if|need|require|unable|ask|wondering|assistance|experience|help)\b", before, re.I):
             continue
         if re.search(r"\b(?:only|limited to|except|excluding|unavailable|not|cannot|if|"
-                     r"subject to|depending on|for other|for certain|for selected|for some|"
+                     r"case[- ]by[- ]case|subject to|depending on|for other|for certain|for selected|for some|"
                      r"for existing|for current|for specific|for applicants from|for candidates from)\b|\?", after, re.I):
             continue
+        # A destination-specific promise may describe a different office in
+        # the company's standard footer. Never extend it to all vacancies.
+        if re.match(r"\s+(?:to (?!help\b)|in |for (?!eligible\b|exceptional\b|overseas hires\b|the right candidates?\b|"
+                    r"international (?:applicants|candidates|hires)\b|this (?:role|position|job)\b))", after, re.I):
+            continue
         return match[0]
+    # Some boards list the offer only as a standalone benefit. Require
+    # the heading and a contiguous list, never a bare visa mention.
+    if re.search(
+        r"(?im)^(?:(?:comp(?:ensation)? (?:and|&) )?benefits(?: (?:and|&) perks)?|"
+        r"internship benefits|what we offer|compensation):?[ \t]*\n"
+        r"(?:[ \t]*(?:[-•][^\n]{1,200})?\n){0,20}"
+        r"[ \t]*[-•][ \t]+(?:work )?visa sponsorships?"
+        r"(?: for eligible candidates| (?:&|and) relocation (?:assistance|support)(?: for international candidates)?|"
+        r" & relocation benefits to hire the best in the world)?"
+        r"\.?[ \t]*$", body,
+    ) or re.search(
+        r"(?im)^(?:[ \t]*[-•][ \t]+(?:US )?Visa sponsorship: Yes|"
+        r"Japan Relocation Support\nVisa sponsorship|Visa sponsor \+ Relocation support)[ \t]*$", body,
+    ):
+        return "visa sponsorship"
     return ""
 
 
@@ -332,6 +367,11 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
         r"\bwork(?:ing)? (?:remotely )?from anywhere (?:within|in) (?:the )?"
         r"(United States|USA|U\.S\.A?|United Kingdom|Canada|Australia|India|Germany)\b", body, re.I)
     sponsorship = _sponsor_evidence(body) and not _NO_SPONSOR.search(body)
+    if (not sponsorship and re.search(r"\bJapan\b", location, re.I)
+            and re.search(r"\bfor international candidates, [^\n.!?]{1,55} Japan office provides visa sponsorship "
+                          r"to ensure a smooth transition to Japan\.", body, re.I)
+            and not _NO_SPONSOR.search(body)):
+        sponsorship = True
     listed = _listed_hiring_countries(body)
     if listed is not None and home not in listed:
         if listed and listed <= _NAMED_SCOPES and not sponsorship:
@@ -659,6 +699,13 @@ _OBLIGATION = re.compile(r"\b(?:must|mandatory|essential|required|requires?|need
 def _optional_only(quote, description):
     """Allow optional evidence only when no occurrence implies a prerequisite."""
     body, phrase = _normalized(description), _normalized(quote)
+    # The model may include the heading in its excerpt. Check the qualification
+    # itself in every section, including any separate mandatory occurrence.
+    heading = _OPTIONAL_SECTION.match(phrase)
+    if heading:
+        phrase = phrase[heading.end():].lstrip(" :–—-•").rstrip(".;")
+        if not phrase:
+            return True
     remainder, count = re.subn(r"\b(?:is optional|not required|nice to have)\b", "", phrase)
     if count and not re.search(r"\b(?:but|however|and|or)\b", remainder) and not _OBLIGATION.search(remainder):
         return True
@@ -681,6 +728,39 @@ def _optional_only(quote, description):
     return optional
 
 
+def _graduate_alternative_only(quote, description):
+    """A short quote of a minimum can omit the graduate alternative beside it."""
+    body, phrase = _normalized(description), _normalized(quote).rstrip(".;")
+    if "graduate" not in body or not phrase or body.count(phrase) != 1:
+        return False
+    start = body.index(phrase)
+    for pattern in (_MIN_YEARS, _YEAR_LABEL):
+        for years in pattern.finditer(body):
+            if years.start() > start:
+                break
+            # Require a complete alternative. "Graduates are welcome if
+            # licensed" leaves a condition that should remain reviewable.
+            tail = re.split(r"[.!?]", body[years.end():], maxsplit=1)[0].rstrip()
+            if _GRADUATE_ALTERNATIVE.fullmatch(tail) and start + len(phrase) <= years.end() + len(tail):
+                return True
+    return False
+
+
+def _project_acceptance_only(quote, description):
+    """Require the entire sentence so a clipped 'count only if ...' still blocks."""
+    phrase = _normalized(quote).rstrip(".")
+    if not re.fullmatch(
+        r"(?:entry[- ]level (?:role|opportunity|position)\. )?"
+        r"(?:(?:academic|university|personal|coursework|student) )?projects "
+        r"(?:count|(?:are )?(?:accepted|welcome))", phrase,
+    ):
+        return False
+    body = _normalized(description)
+    return body.count(phrase) == 1 and bool(re.search(
+        rf"(?:^|[.!?] ){re.escape(phrase)}(?:[.!?]|$)", body
+    ))
+
+
 def _team_scope_only(quote, description):
     """Discard a gap only when the entire cited context describes the employer."""
     body, phrase = _normalized(description), _normalized(quote)
@@ -701,10 +781,13 @@ def _team_scope_only(quote, description):
     )
 
 
+# A period inside Node.js or .NET does not end the requirement.
+_SKILL_CHAR = r"(?:[^.!?;\n]|\.(?=\w))"
 _SKILL_REQUIRED = re.compile(
     r"(?:^|[.!?;\n]\s*)"
+    r"(?:(?:(?:mandatory|required|essential|minimum) (?:skills|qualifications)|requirements)\s*:\s*)?"
     r"(?:(?:you|applicants?|candidates?) must (?:know|be proficient in|have experience (?:with|in)) "
-    r"(?P<must>[^.!?;\n]{1,90})|experience (?:with|in) (?P<required>[^.!?;\n]{1,90}?) is required)"
+    rf"(?P<must>{_SKILL_CHAR}{{1,90}})|experience (?:with|in) (?P<required>{_SKILL_CHAR}{{1,90}}?) is required)"
     r"(?=[.!?;\n]|$)", re.I)
 
 
@@ -739,6 +822,8 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     cv_quote = grounded_excerpt(result.get("cv_evidence"), cv_excerpt)
     gap_quote = grounded_excerpt(result.get("gap_evidence"), posting_excerpt)
     if gap_quote and (_team_scope_only(gap_quote, body) or _optional_only(gap_quote, body)
+                      or _graduate_alternative_only(gap_quote, body)
+                      or _project_acceptance_only(gap_quote, body)
                       or _routine_screening(gap_quote)):
         gap_quote = ""
     # Keep promising stretches reviewable but prevent an optimistic raw
