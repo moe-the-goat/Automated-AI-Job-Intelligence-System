@@ -687,10 +687,12 @@ def _routine_screening(quote):
 # ATS text can flatten list headings and bullet points into one line.
 _OPTIONAL_SECTION = re.compile(
     r"\b(?:additional skills (?:that )?(?:would be nice to have|you might also bring)|"
-    r"useful experience if you have it|preferred qualifications|nice[- ]to[- ]have skills)\b"
+    r"useful experience if you have it|(?:bonus\s*/\s*)?preferred (?:skills|qualifications)|"
+    r"bonus skills|(?<!is )(?<!are )(?<!be )nice[- ]to[- ]have(?: skills)?)\b"
 )
 _SECTION_END = re.compile(
-    r"\b(?:what we (?:are looking for|offer)|what you(?:'ll| will) (?:do|bring)|"
+    r"\b(?:what we (?:are looking for|offer)|(?:what )?you(?:['’]ll| will) (?:do|bring)|"
+    r"(?:what )?you bring|what you need|who you are|you probably fit if|"
     r"must[- ]haves?|requirements|(?:required|essential|minimum|basic|mandatory) "
     r"(?:skills|qualifications|experience)|responsibilities|benefits)\b"
 )
@@ -727,6 +729,29 @@ def _optional_only(quote, description):
         elif not re.search(r"\b(?:we are hiring (?:[\w+#.-]+ (?:and |& )?)?|on machines or on |work with (?:both )?)$", left):
             return False
     return optional
+
+
+def _future_duty_only(quote, description):
+    """Ignore a unique task under an explicit duty cue, never a hiring condition."""
+    body = _normalized(description)
+    phrase = _normalized(quote).rstrip(".;")
+    if not phrase or body.count(phrase) != 1:
+        return False
+    start = body.index(phrase)
+    left = re.split(r"[.!?;]\s+", body[:start])[-1]
+    right = re.split(r"[.!?;]\s+", body[start + len(phrase):], maxsplit=1)[0]
+    clause = left + phrase + right
+    # Restrict this exception to concrete work. Future tense alone can also
+    # introduce on-site attendance, travel and work authorization conditions.
+    duty = re.match(
+        r"(?:(?:responsibilities|what you(?:['’]ll| will) do)[\s:•–—-]+|you(?:['’]ll| will) )"
+        r"(?:run|assist|build|write|develop|implement|maintain|test|design|deploy|support|monitor)\b",
+        clause,
+    )
+    return bool(duty and not _OBLIGATION.search(clause) and not re.search(
+        r"\b(?:if|unless|prior|previous|experience|expertise|proficien\w*|years?|degree|"
+        r"certifi\w*|licen[cs]\w*|authori[zs]\w*|visa|clearance|travel|relocat\w*|"
+        r"on[- ]site|in[- ]person|office|enroll\w*|qualifications?|requirements?)\b", clause))
 
 
 def _graduate_alternative_only(quote, description):
@@ -823,6 +848,7 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     cv_quote = grounded_excerpt(result.get("cv_evidence"), cv_excerpt)
     gap_quote = grounded_excerpt(result.get("gap_evidence"), posting_excerpt)
     if gap_quote and (_team_scope_only(gap_quote, body) or _optional_only(gap_quote, body)
+                      or _future_duty_only(gap_quote, body)
                       or _graduate_alternative_only(gap_quote, body)
                       or _project_acceptance_only(gap_quote, body)
                       or _routine_screening(gap_quote)):
