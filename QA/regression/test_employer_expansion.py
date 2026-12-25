@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from QA.analysis import international_coverage
+from QA.analysis import international_coverage, local_coverage
 from pipeline import core_ats, core_jobsps as board, core_search
 from pipeline.core_filter import technical_roles
 from pipeline.core_match import classify_posting_location
@@ -39,6 +39,7 @@ def test_profiles_are_bounded_rotating_and_respect_workbook_edits():
 
 
 def test_profile_rotation_covers_every_first_slot_even_for_multiples_of_three():
+    assert local_coverage.profile_rotation([{}]) == {"scheduled": 0, "first_slot": 0, "days_to_cover": 0}
     for size in (1, 2, 3, 6, 23, 30, 31):
         rows = [{"company name": str(i), "jobs website": f"https://www.jobs.ps/employers/name-{i}"}
                 for i in range(size)]
@@ -46,6 +47,9 @@ def test_profile_rotation_covers_every_first_slot_even_for_multiples_of_three():
         assert len({next(iter(batch)) for batch in batches}) == size
         assert all(len(batch) == min(3, size) for batch in batches)
         assert len(set().union(*batches[:(size + 2) // 3])) == size
+        assert local_coverage.profile_rotation(rows + rows) == {
+            "scheduled": size, "first_slot": size, "days_to_cover": (size + 2) // 3,
+        }
 
 
 def _response(markup="", status=200):
