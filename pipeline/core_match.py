@@ -241,6 +241,7 @@ def _sponsor_evidence(body):
         r"\.?[ \t]*$", body,
     ) or re.search(
         r"(?im)^(?:[ \t]*[-•][ \t]+(?:US )?Visa sponsorship: Yes|"
+        r"Relocation support, including visa sponsorship and allowance|"
         r"Japan Relocation Support\nVisa sponsorship|Visa sponsor \+ Relocation support)[ \t]*$", body,
     ):
         return "visa sponsorship"
