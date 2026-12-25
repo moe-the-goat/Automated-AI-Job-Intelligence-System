@@ -61,6 +61,8 @@ _RELOCATION = re.compile(
 )
 _NO_SPONSOR = re.compile(
     r"\b(?:no (?:visa )?sponsorship|(?:visa )?sponsorship (?:is )?not (?:available|offered|provided)|"
+    r"(?:not eligible for|ineligible for|(?:do|does) not (?:currently )?(?:offer|provide)) "
+    r"(?:(?:visa|work permit) )?sponsorship|"
     r"(?:not eligible for|ineligible for|unable to provide|not initiating) (?:new )?visa sponsorships?|"
     r"(?:not able to|unable to|cannot|do not) (?:offer|provide) (?:relocation (?:assistance |support )?or )?"
     r"(?:employment |work )?visa sponsorship|"
@@ -98,7 +100,7 @@ _NO_HIRING = re.compile(
     r"(?: (?:applications|candidates|applicants))? (?:based |located )?(?:in|from) ([^\n.;:]{2,100})", re.I
 )
 _REMOTE_CANDIDATES = re.compile(
-    r"\b(?:this|the) (?:role|job|position) is open to (?:candidates|applicants) "
+    r"\b(?:this|the) (?:fully remote |remote )?(?:role|job|position) is open to (?:candidates|applicants) "
     r"(?:based |located )?in ([^\n.;:]{2,75})", re.I
 )
 _FOREIGN_US_CITY = re.compile(
@@ -214,6 +216,12 @@ def _scope_names(value):
 
 
 def _sponsor_evidence(body):
+    # Require a complete, unconditional promise tied to this requisition.
+    permit = re.search(
+        r"(?:^|[.!]\s+|\n)[ \t]*we (?:will )?(?:provide|offer) work permit sponsorship "
+        r"for this (?:position|role|job)[ \t]*(?:[.!]|$)", body, re.I)
+    if permit:
+        return permit[0].strip()
     for match in _RELOCATION.finditer(body):
         before = re.split(r"[.!?;\n]", body[max(0, match.start() - 75):match.start()])[-1]
         after = re.split(r"[.!;\n]", body[match.end():match.end() + 90])[0]
@@ -385,7 +393,8 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
     )
     body_includes_home = False
     if remote:
-        body_includes_home = any(home in _scope_names(m[1]) for m in _REMOTE_CANDIDATES.finditer(body))
+        body_includes_home = any(home in _scope_names(m[1]) and not _FOREIGN_US_CITY.search(m[1])
+                                 for m in _REMOTE_CANDIDATES.finditer(body))
     for restriction in restrictions:
         body_scopes = _scope_names(restriction[1])
         if body_scopes and body_scopes <= (_NAMED_SCOPES | {home}):

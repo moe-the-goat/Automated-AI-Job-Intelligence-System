@@ -6,6 +6,21 @@ def state(body, location="Dubai, United Arab Emirates", **row):
     return classify_posting_location(dict(row, location=location), body)[0]
 
 
+def test_explicit_remote_hiring_and_role_specific_permits():
+    invitation = "This remote position is open to candidates based in Palestine."
+    assert state(invitation, "Remote") == "eligible"
+    assert state(invitation, "Remote", hiring_scope="USA") != "eligible"
+    assert state(invitation.replace("Palestine", "Palestine, TX"), "Remote") != "eligible"
+    assert state("Remote work. Our customers are based in Palestine.", "Remote") == "unknown"
+    offer = "We provide work permit sponsorship for this position."
+    assert state(offer) == "international"
+    for text in (offer[:-1] + " if approved.", "Can we provide work permit sponsorship?",
+                 offer + " We do not currently offer visa sponsorship.",
+                 "We offer visa sponsorship. This position is not eligible for sponsorship.",
+                 "Do you require work permit sponsorship?", "Relocation allowance provided."):
+        assert state(text) != "international", text
+
+
 REMOTE = "Fully remote and flexible — set your own hours and work from anywhere."
 RELOCATION = (
     "The programme is open to international applicants ready to relocate to our offices. "
