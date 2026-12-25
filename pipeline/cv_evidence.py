@@ -29,7 +29,9 @@ _SKILL = re.compile(r"(?<![\w+#])(?:" +
                     "|".join(map(re.escape, sorted(_TERMS | set(_ALIASES), key=lambda k: (-len(k), k)))) +
                     r")(?![\w+#])", re.I)
 _DENIAL = re.compile(
-    r"\b(?:no|never|not|without|lack(?:ing|s)?|unfamiliar|haven['’]t|don['’]t|didn['’]t|"
+    # "Use Git without fear" describes fluency. Keep "without React" negative.
+    r"\b(?:no|never|not|without(?!\s+fear\b)|lack(?:ing|s)?|unfamiliar|"
+    r"(?:haven|don|didn|aren|isn|wasn|weren|can|couldn|doesn)['’]t|cannot|"
     r"planning to|plan to|want to|learning to|hope to|interested in learning|aspiring|"
     r"desired|wanted|not yet|will learn|looking to learn|would like to learn|intend to learn)\b", re.I)
 _ACTION = re.compile(
@@ -37,7 +39,9 @@ _ACTION = re.compile(
     r"designed|automated|wrote|optimized|shipped|debugged|delivered|migrated|engineered|"
     r"programmed|using|utilized|used)\b", re.I)
 _ROLE = re.compile(
-    r"\b(?:develop|build|implement|create|use|using|maintain|design|deploy|train|knowledge|"
+    r"^(?:basic\s+|comfortable (?:with|using)\b)|"
+    r"\b(?:you(?:['’]re| are) comfortable (?:with|using)|you(?:['’]ll| will) work (?:in|with)|"
+    r"develop|build|implement|create|use|using|maintain|design|deploy|train|knowledge|"
     r"proficiency|experience|familiarity|skills?|requirements?|required|expertise|"
     r"proficient|software delivery|working with|deliver|write|strong|hands.on|test|integrate)\b", re.I)
 
