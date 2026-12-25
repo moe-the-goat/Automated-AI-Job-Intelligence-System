@@ -49,7 +49,12 @@ def _krioza_detail(page, title, url, company):
     main = page.select_one("main #wrap.js_hr_recruitment")
     if (main and _text(main.h1) == title and main.find("a", href=f"/jobs/apply/{slug}")
             and any(_text(heading) == "Requirements" for heading in main.select("h3"))):
-        return _job(company, "krioza", url, title, main, _text(main.address))
+        # Keep independent requirements on separate lines. Inline emphasis
+        # inside a single alternative must not split it into two requirements.
+        from pipeline.core_posting import clean_description
+        row = _job(company, "krioza", url, title, main, _text(main.address))
+        row["description"] = clean_description(str(main))
+        return row
 
 
 def _astra_links(page, base):

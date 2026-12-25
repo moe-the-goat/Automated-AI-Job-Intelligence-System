@@ -80,6 +80,22 @@ def test_homyt_requires_same_title_and_number_and_never_assumes_workplace():
         assert not read(base, response(links), response(wrong))[0]
 
 
+def test_degree_alternative_does_not_merge_independent_training_requirements():
+    from bs4 import BeautifulSoup
+    from pipeline.cv_evidence import recover
+
+    def evidence(items):
+        page = BeautifulSoup(
+            '<main><div id="wrap" class="js_hr_recruitment"><h1>Trainee</h1>'
+            '<h3>Requirements</h3><ul><li>Degree in computing or IT</li>'
+            + items + '</ul><a href="/jobs/apply/trainee-1">Apply</a></div></main>', "html.parser")
+        row = boards._krioza_detail(page, "Trainee", ADDITIONS["Krioza"] + "/trainee-1", "Krioza")
+        return recover("Built Python services backed by SQL databases.", row["description"], "", "")
+
+    assert evidence("<li>Basic Python</li><li>Basic SQL and databases</li>")[0]
+    assert not evidence("<li>Basic <b>Python</b> or <b>SQL</b></li>")[0]
+
+
 def test_training_requires_positive_count_and_job_specific_apply():
     base = ADDITIONS["Krioza"]
     listing = f'<main><a href="/jobs/trainee-1"><h3>{ROLE}</h3><h5>1 open position</h5></a></main>'
