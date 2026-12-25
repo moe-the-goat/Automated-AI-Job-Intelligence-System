@@ -29,7 +29,7 @@ class BoardHealth:
 
     def finish(self, jobs):
         state = "ok" if jobs else "empty"
-        for reason in ("rate_limited", "blocked", "failed", "unsupported", "limited"):
+        for reason in ("rate_limited", "blocked", "failed", "unsupported", "limited", "discovery_only"):
             if self.counts[reason]:
                 state = reason
                 break

@@ -207,6 +207,68 @@ MONITORS = {
 }
 
 
+def _careers_script(page, url, name, report):
+    """Read one same-origin public asset as text. Never execute downloaded scripts."""
+    import requests
+    import time
+    from pipeline.core_ats import USER_AGENT
+
+    path, ceiling = {
+        "vita": (r"/assets/index-[\w-]+\.js", 5_000_000),
+        "radix": (r"/static/js/main\.[a-f0-9]+\.js", 750_000),
+    }[name]
+    links = [tag["src"] for tag in page.select("script[src]") if re.fullmatch(path, tag["src"])]
+    if len(links) != 1:
+        return ""
+    deadline = time.monotonic() + 6
+    try:
+        with requests.get(urljoin(url, links[0]), timeout=(2, 4), stream=True,
+                          allow_redirects=False, headers={"User-Agent": USER_AGENT}) as response:
+            if not report.accepted(response):
+                return ""
+            data = bytearray()
+            for block in response.iter_content(65536):
+                if time.monotonic() > deadline or len(data) + len(block) > ceiling:
+                    report.counts["limited"] += 1
+                    return ""
+                data.extend(block)
+            return data.decode("utf-8", errors="replace")
+    except requests.RequestException:
+        report.counts["failed"] += 1
+        return ""
+
+
+def _monitor_state(page, url, name, report):
+    """Distinguish explicitly closed boards from general recruitment pages."""
+    if name == "progmix" and _text(page.select_one("main h1")) == "Join the team":
+        intro = page.select_one("main .inner-body-desc")
+        if ("Progmix supports equal employment opportunities" in _text(intro)
+                and not page.select_one("main a[href], main form, main h2, main h3")):
+            return "discovery_only"
+    if name == "endeavor" and page.select_one("#__nuxt"):
+        configs = (tag.string or "" for tag in page.select("script:not([src])"))
+        if any('window.__NUXT__.config=' in config and 'disableFeaturedJob:"true"' in config
+               for config in configs):
+            return "discovery_only"
+    if name == "vita" and page.select_one("#root"):
+        script = _careers_script(page, url, name, report)
+        # The translation dictionary also lists departments and sample roles.
+        # Require a rendered no-openings heading and resume invitation together.
+        if ('noOpenings:"No Open Positions"' in script
+                and re.search(r'"static\.careers\.title".{0,550}"h2".{0,150}"static\.careers\.noOpenings"'
+                              r'.{0,800}"static\.careers\.contactUs"', script)):
+            return "empty"
+    if name == "radix" and page.select_one("main.careers-prerender #jobs"):
+        script = _careers_script(page, url, name, report)
+        # Descriptions stay published after hiring. Check the entire role array.
+        arrays = re.findall(r'\[({id:\d+,key:"\w+",department:[^\[\]]{1,30000})\]', script)
+        if (len(arrays) == 1 and '"hired"===' in script and "careers.positionFilled" in script
+                and all(re.fullmatch(r'\{id:\d+,key:"\w+",department:[^{}]+,status:"hired"\}', item)
+                        for item in re.split(r'(?<=\}),(?=\{)', arrays[0]))):
+            return "empty"
+    return "unsupported"
+
+
 def monitor(url, company, health):
     import requests
     from pipeline.core_ats import HTTP_TIMEOUT, USER_AGENT
@@ -226,7 +288,9 @@ def monitor(url, company, health):
     jobs = (_erpmax(page, company, report) if name == "erpmax"
             else _board_details(page, url, company, report))
     if not jobs and not report.counts:
-        report.counts["unsupported"] += 1
+        state = _monitor_state(page, url, name, report)
+        if state != "empty" and not report.counts:
+            report.counts[state] += 1
     return report.finish(jobs)
 
 
@@ -234,6 +298,7 @@ def _board_details(page, url, company, report):
     """Look for exact published details on monitored boards as layouts change."""
     import requests
     from pipeline.core_ats import USER_AGENT
+    from pipeline.core_posting import job_postings
     from pipeline.url_validation import is_specific_job_url_like
     if MONITORS[url] == "logitude":
         # Old links in the second section still look like active applications.
@@ -242,17 +307,32 @@ def _board_details(page, url, company, report):
             return []
         for link in list(archived.find_all_next("a")):
             link.decompose()
-    seen, jobs = set(), []
+    seen, jobs, closed = set(), [], set()
+    candidates = []
+    # A client-rendered board can still advertise a specific public detail URL.
+    # Never score the index record itself or follow unrelated structured data.
+    dynamic = MONITORS[url] in {"vita", "radix", "progmix", "endeavor"}
     for link in page.select("a[href]"):
+        if re.search(r"\b(?:closed|filled|expired|hired)\b|منتهي", _text(link), re.I):
+            if dynamic:
+                try:
+                    closed.add(urljoin(url, link["href"]).rstrip("/"))
+                except ValueError:
+                    continue
+        else:
+            candidates.append(link["href"])
+    if dynamic:
+        candidates.extend(record["url"] for record in job_postings(page)
+                          if isinstance(record.get("url"), str))
+    for href in candidates:
         if report.stop or len(seen) >= 4:
             break
         try:
-            target = urljoin(url, link["href"])
+            target = urljoin(url, href)
             parts = urlsplit(target)
             if (parts.scheme != "https" or parts.netloc != urlsplit(url).netloc
                     or parts.fragment or parts.query or target.rstrip("/") == url.rstrip("/")
-                    or not is_specific_job_url_like(target) or target in seen
-                    or re.search(r"\b(?:closed|filled|expired)\b|منتهي", _text(link), re.I)):
+                    or not is_specific_job_url_like(target) or target in seen or target.rstrip("/") in closed):
                 continue
             seen.add(target)
             response = requests.get(target, timeout=(2, 4), allow_redirects=False,
@@ -261,6 +341,8 @@ def _board_details(page, url, company, report):
                 row = _indexed_role(response.text, target, company)
                 if row:
                     jobs.append(row)
+                elif dynamic:
+                    report.counts["unsupported"] += 1
         except (requests.RequestException, ValueError, TypeError, RecursionError, OverflowError):
             report.counts["failed"] += 1
     return jobs

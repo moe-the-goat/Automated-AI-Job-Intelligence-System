@@ -1,19 +1,33 @@
 """Small public employer boards with separate index and application pages."""
 import re
-from urllib.parse import urljoin, urlsplit
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup
 
 from pipeline.core_ats import USER_AGENT, advertised_job_type
 from pipeline.core_match import EARLY_CAREER
-from pipeline.core_posting import source_description
+from pipeline.core_posting import job_postings, posting_expired, posting_records_for_url, source_description
 
 
 CAREERS = {
     "guanta": ("Guanta", "https://www.guanta.ai/en/careers/"),
     "nexorlio": ("Nexorlio", "https://www.nexorlio.com/careers"),
     "solentradigital": ("Solentra Digital", "https://solentradigital.com/careers/"),
+    "sendnow": ("SendNow", "https://sendnow.live/careers"),
+    "snapvibr": ("SnapVibr", "https://www.snapvibr.com/careers"),
+    "recastagency": ("RECAST Agency", "https://recast-agency.com/en/careers"),
+    "proofline": ("Proofline", "https://proofline.sh/careers/"),
+}
+
+# These boards also publish JobPosting metadata. Match the role, advertised
+# location and application separately; a global company footer isn't enough.
+_STRUCTURED = {
+    "sendnow": ("li a[href]", "div > div", "careers@sendnow.live"),
+    "snapvibr": ("article h3 a[href]", None, "careers@snapvibr.com"),
+    "recastagency": ("a[href]", "h3", "info@recast-agency.com"),
+    "proofline": ("a.career-link[href]", "h3", "intern-applicants@proofline.sh"),
 }
 
 
@@ -34,22 +48,67 @@ def _page(url):
         allowed.add(url.replace("www.nexorlio.com/", "nexorlio.com/"))
     if not canonical or canonical.get("href") not in allowed or not page.main:
         raise ValueError("Unrecognized career page")
-    return page.main
+    return page
 
 
 def _links(token, index, main):
-    selector = {"guanta": "section.openings a[href]", "solentradigital": "article h3 a[href]",
-                "nexorlio": "a[href]"}[token]
+    if token in _STRUCTURED:
+        selector, heading, _ = _STRUCTURED[token]
+    else:
+        selector = {"guanta": "section.openings a[href]", "solentradigital": "article h3 a[href]",
+                    "nexorlio": "a[href]"}[token]
+        heading = None if token == "solentradigital" else "h3"
     path = re.escape(urlsplit(index).path.rstrip("/"))
     for link in main.select(selector):
         if not re.fullmatch(path + r"/[a-z0-9-]+/?", link["href"]):
             continue
-        title = _text(link if token == "solentradigital" else link.h3)
-        if title and re.search(r"\b(?:developer|engineer|data scientist)\b", title, re.I):
+        title = _text(link.select_one(heading) if heading else link)
+        if token == "proofline":
+            title = title.replace(", Developer Tools", " — Developer Tools")
+        if title and re.search(r"\b(?:developer|engineer|engineering intern|data scientist)\b", title, re.I):
             yield urljoin(index, link["href"]), title, "worldwide" in _text(link).casefold()
 
 
-def _detail(token, url, title, main):
+def _structured_role(token, url, title, page):
+    records = posting_records_for_url(list(job_postings(page)), url)
+    if len(records) != 1:
+        raise ValueError("Missing or ambiguous job metadata")
+    role = records[0]
+    employer = role.get("hiringOrganization")
+    if (role.get("title") != title or not isinstance(employer, dict)
+            or employer.get("name") != CAREERS[token][0]):
+        raise ValueError("Mismatched employer or role")
+    if role.get("jobLocationType") != "TELECOMMUTE" or posting_expired(
+            role.get("validThrough"), datetime.now(timezone.utc)):
+        return None
+    if "jobLocation" in role:
+        location = role["jobLocation"]
+        if not isinstance(location, dict) or not isinstance(location.get("address"), dict):
+            return None
+        if location["address"].get("addressCountry") not in {"Global", "Worldwide"}:
+            return None
+    if "applicantLocationRequirements" in role:
+        areas = role["applicantLocationRequirements"]
+        areas = areas if isinstance(areas, list) else [areas]
+        if not all(isinstance(area, dict) and area.get("@type") == "Country"
+                   and isinstance(area.get("name"), str) and area["name"].strip() for area in areas):
+            return None
+        names = {area["name"].strip() for area in areas}
+        # RECAST and Proofline enumerate all 249 ISO territories, including
+        # Palestine. Never promote a shorter country list to worldwide.
+        if names != {"Worldwide"} and not (len(names) == len(areas) == 249 and "Palestinian Territories" in names):
+            return None
+    for link in page.main.select('a[href^="mailto:"]'):
+        target = urlsplit(link["href"])
+        if target.path != _STRUCTURED[token][2]:
+            continue
+        subject = parse_qs(target.query).get("subject", [""])[0]
+        if (token == "proofline" and "Intern" in title) or title in subject:
+            return role
+    raise ValueError("Missing role application")
+
+
+def _detail(token, url, title, main, role=None):
     if _text(main.h1) != title:
         raise ValueError("Listing title changed")
     fields = {_text(dt): _text(dt.find_next_sibling("dd")) for dt in main.select("dt")}
@@ -62,11 +121,22 @@ def _detail(token, url, title, main):
         apply = main.select_one("section#apply form")
         worldwide = remote = fields.get("Location") == "Fully remote — worldwide"
         article = main
-    else:
+    elif token == "solentradigital":
         article = main.select_one("article")
         worldwide = fields.get("Eligibility") == "Open worldwide"
         remote = any(_text(node) == "Remote" for node in main.select("li, dd"))
         apply = main.find("a", href=urlsplit(url).path + "apply/")
+    else:
+        article = main.select_one("article") if token == "sendnow" else main
+        apply = role
+        if token == "snapvibr":
+            remote = worldwide = _text(main.select_one("header .career-badge-remote")) == "100% Remote (Worldwide)"
+            if "Accepting Applications" not in [_text(x) for x in main.select("header .career-badge")]:
+                return None
+        elif token == "proofline":
+            remote = worldwide = _text(main.select_one("header .learn-meta")).startswith("Fully remote worldwide ·")
+        else:
+            remote = worldwide = fields.get("Location") in {"Remote, worldwide", "Remote · Worldwide"}
     if not article or not apply or not article.select_one("h2"):
         raise ValueError("Missing job description or application")
     if not (worldwide and remote):
@@ -77,12 +147,13 @@ def _detail(token, url, title, main):
     body = re.sub(r"\b[\w.+-]+@[\w.-]+\.\w+\b", "[email]", body)
     if re.search(r"\b(?:applications (?:are )?closed|no longer (?:hiring|accepting)|position filled)\b", body, re.I):
         return None
-    kind = advertised_job_type(fields.get("Employment type"))
+    role = role or {}
+    kind = advertised_job_type(role.get("employmentType") or fields.get("Employment type"))
     if not kind and re.search(r"\bintern(?:ship)?\b", title, re.I):
         kind = "internship"
     row = dict(company=CAREERS[token][0], title=title, location="Remote", hiring_scope="Worldwide",
                is_remote=True, job_url=url, description=body, description_completeness="full",
-               date_posted="", job_type=kind or "", job_type_is_inferred=not kind)
+               date_posted=role.get("datePosted") or "", job_type=kind or "", job_type_is_inferred=not kind)
     if source_description(row).quality != "source":
         raise ValueError("Incomplete role")
     return row
@@ -95,15 +166,22 @@ def fetch_careers_jobs(token, company, *, reader=None):
     expected, index = CAREERS[token]
     if company != expected:
         raise ValueError("Unexpected employer")
-    links = list(dict.fromkeys(_links(token, index, _page(index))))
+    links = list(dict.fromkeys(_links(token, index, _page(index).main)))
     if not links:
         raise ValueError("No recognized job links")
     # Prioritize early-career details and stop the entire board on HTTP errors.
-    targets = [(url, title) for url, title, worldwide in links if worldwide or token == "solentradigital"]
+    targets = [(url, title) for url, title, worldwide in links
+               if (EARLY_CAREER.search(title) if token in _STRUCTURED else worldwide or token == "solentradigital")]
     targets.sort(key=lambda pair: not EARLY_CAREER.search(pair[1]))
     rows = []
     for url, title in targets[:5]:
-        row = _detail(token, url, title, _page(url))
+        page = _page(url)
+        role = None
+        if token in _STRUCTURED:
+            role = _structured_role(token, url, title, page)
+            if not role:
+                continue
+        row = _detail(token, url, title, page.main, role)
         if row:
             rows.append(row)
     return rows

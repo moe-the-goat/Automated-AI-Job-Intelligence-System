@@ -34,7 +34,7 @@ import requests
 from bs4 import BeautifulSoup
 from pipeline.board_health import BoardHealth
 from pipeline.core_match import is_internship, text
-from pipeline.local_registry import HOSTED, PROFILE_NAMES
+from pipeline.local_registry import BOARDS, HOSTED, PROFILE_NAMES
 from pipeline.region_weighting import matches_career_path
 from pipeline.core_posting import (
     _same_company, clean_description, job_postings, posting_expired, posting_records_for_url, source_description,
@@ -239,16 +239,23 @@ def employer_profiles(companies, day=None):
     profiles = {}
     for row in companies:
         company = text(row.get("company name"))
-        url = text(row.get("jobs website")) or HOSTED.get(company, "")
+        url = text(row.get("jobs website"))
+        # An automatically filled direct board can coexist with a hosted
+        # profile. A different workbook address still takes precedence.
+        if not url or url == BOARDS.get(company):
+            url = HOSTED.get(company, "")
         if company and _profile_url(url):
             profiles.setdefault(url, company)
     if not profiles:
         return {}
     if day is None:
         day = datetime.now(timezone.utc).date().toordinal()
-    start = (3 * day) % len(profiles)
     pairs = list(profiles.items())
-    return dict((pairs[start:] + pairs[:start])[:3])
+    # Spread slots evenly so every profile gets a first turn even if slow
+    # requests consistently exhaust the budget after one successful fetch.
+    size = len(pairs)
+    slots = min(3, size)
+    return dict(pairs[(day + i * size // slots) % size] for i in range(slots))
 
 
 def fetch_jobsps_jobs(lookback_days: int = 7, max_jobs: int = 40, *, include_rss=False,

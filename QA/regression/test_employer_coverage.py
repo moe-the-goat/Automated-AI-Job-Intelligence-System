@@ -38,6 +38,13 @@ def test_snapshot_counts_only_fresh_technical_routes_and_keeps_missing_dates_unk
         "fresh": 2, "older": 1, "unknown": 2, "fresh_tech_worldwide": 1, "fresh_tech_international": 1}
 
 
+def test_calendar_dates_use_the_same_utc_midnight_as_the_search_window():
+    now = datetime(2026, 1, 4, tzinfo=timezone.utc)
+    rows = [{"date_posted": day} for day in
+            ("2026-01-01", "2025-12-31", "2026-01-05", "2026-02-30", "")]
+    assert core_search._board_counts(rows, now) == {"fresh": 1, "older": 1, "unknown": 3}
+
+
 def test_negative_sponsorship_is_not_a_route_but_global_remote_can_stand_alone():
     negative = "We do not offer visa sponsorship."
     rows = _select([

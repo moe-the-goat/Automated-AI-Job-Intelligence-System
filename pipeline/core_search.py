@@ -330,6 +330,8 @@ _INTERNATIONAL_BOARDS = {
     "ankar": "Ankar",
     "tryroam": "Roam",
     "enactintelligence": "Enact Intelligence",
+    "plumerai": "Plumerai",
+    "wafer": "Wafer",
 }
 
 _GREENHOUSE_BOARDS = {
@@ -347,6 +349,7 @@ _GREENHOUSE_BOARDS = {
     "verve": "Verve",
     "gsacapital": "GSA Capital",
     "haizelabs": "Haize Labs",
+    "wheely": "Wheely",
 }
 
 _LEVER_BOARDS = {
@@ -360,6 +363,10 @@ _LEVER_BOARDS = {
 
 def _international_url(token):
     board = re.escape(quote(token, safe=""))
+    if token == "wheely":
+        # The live API still returns legacy links that redirect to job-boards.
+        # A second requisition ID must identify the same application.
+        return re.compile(rf"https://(?:job-)?boards\.greenhouse\.io/{board}/jobs/([0-9]+)/?(?:\?gh_jid=\1)?", re.I)
     if token in _GREENHOUSE_BOARDS:
         return re.compile(rf"https://job-boards\.greenhouse\.io/{board}/jobs/[0-9]+/?", re.I)
     if token in _LEVER_BOARDS:
@@ -468,13 +475,16 @@ def employer_boards():
 def _board_counts(rows, now):
     """Aggregate new feed snapshots without recording descriptions or user data."""
     from collections import Counter
-    from datetime import datetime, timedelta
+    from datetime import datetime, timedelta, timezone
     from pipeline.core_match import classify_posting_location
 
     counts = Counter()
     for row in rows:
         try:
             published = datetime.fromisoformat(row["date_posted"].replace("Z", "+00:00"))
+            if published.tzinfo is None and len(row["date_posted"]) == 10:
+                # Match employer_windows for day-only JobPosting dates.
+                published = published.replace(tzinfo=timezone.utc)
             age = now - published
             label = "unknown" if age < timedelta() else "fresh" if age <= timedelta(hours=72) else "older"
         except (KeyError, AttributeError, TypeError, ValueError, OverflowError):

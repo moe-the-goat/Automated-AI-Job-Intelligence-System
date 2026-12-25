@@ -6,13 +6,21 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from QA.analysis import international_coverage
+from QA.analysis import international_coverage, local_coverage
 from pipeline import core_ats, core_jobsps as board, core_search
 from pipeline.core_filter import technical_roles
 from pipeline.core_match import classify_posting_location
-from pipeline.local_registry import HOSTED
+from pipeline.local_registry import BOARDS, HOSTED
 
 BODY = "Build and test production software in Python and SQL and own deployment and maintenance. "
+
+
+def test_unavailable_direct_sites_keep_independent_hosted_routes():
+    names = ("IConnect Technologies", "Fratello Software House")
+    companies = [{"company name": n, "jobs website": BOARDS[n]} for n in names]
+    assert board.employer_profiles(companies) == {HOSTED[n]: n for n in names}
+    companies[0]["jobs website"] = "https://example.org/new"
+    assert board.employer_profiles(companies) == {HOSTED[names[1]]: names[1]}
 
 
 def test_profiles_are_bounded_rotating_and_respect_workbook_edits():
@@ -28,6 +36,20 @@ def test_profiles_are_bounded_rotating_and_respect_workbook_edits():
         assert len(batch) == 3
         profiles.update(batch)
     assert set(profiles) == set(list(HOSTED.values())[1:]) | {companies[-1]["jobs website"]}
+
+
+def test_profile_rotation_covers_every_first_slot_even_for_multiples_of_three():
+    assert local_coverage.profile_rotation([{}]) == {"scheduled": 0, "first_slot": 0, "days_to_cover": 0}
+    for size in (1, 2, 3, 6, 23, 30, 31):
+        rows = [{"company name": str(i), "jobs website": f"https://www.jobs.ps/employers/name-{i}"}
+                for i in range(size)]
+        batches = [board.employer_profiles(rows, day) for day in range(73, 73 + size)]
+        assert len({next(iter(batch)) for batch in batches}) == size
+        assert all(len(batch) == min(3, size) for batch in batches)
+        assert len(set().union(*batches[:(size + 2) // 3])) == size
+        assert local_coverage.profile_rotation(rows + rows) == {
+            "scheduled": size, "first_slot": size, "days_to_cover": (size + 2) // 3,
+        }
 
 
 def _response(markup="", status=200):
