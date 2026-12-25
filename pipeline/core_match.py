@@ -886,24 +886,8 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
         "The posting requires security clearance or national security vetting. Confirm that you can meet it."
         if clearance else gap or skill_gap or (f'Check this requirement: "{gap_quote}"' if gap_quote else "")
     )
-    from pipeline.cv_evidence import direct_support, recover
-    evidence = direct_support(cv_quote, role_quote, cv_text, body)
-    result["evidence_source"] = "model excerpts" if evidence else "unverified"
-    if complete and not evidence:
-        found_cv, found_role = recover(cv_text, body, text(result.get("cv_evidence")),
-                                       text(result.get("role_evidence")))
-        if found_cv and found_role:
-            cv_quote, role_quote = found_cv, found_role
-            evidence = True
-            result["evidence_source"] = "verified source text"
-    result["match_note"] = f'CV: “{cv_quote}” · Role: “{role_quote}”' if evidence else ""
-    result["has_cv_evidence"] = evidence
     safe = not (result["suspicious"] or result["scam"] or row.get("pre_flagged_low_quality") is True)
     has_link = bool(posting_key(row.get("job_url")))
-    # Requirements and evidence drive lead order before the raw CV percentage.
-    result["review_priority"] = 0 if clearance else (
-        1 + (1 if route == "regional" else 2 * bool(route)) + int(evidence) - int(bool(result["gap_note"]))
-    )
     # The decision and the explanation share the same gates. Record every
     # failing gate before path/type fallback text overwrites an empty gap.
     gates = [
@@ -918,6 +902,26 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
         (row.get("type_fit", True), "Employment type unconfirmed"),
         (not result["gap_note"], result["gap_note"]),
     ]
+    from pipeline.cv_evidence import direct_support, recover
+    evidence = direct_support(cv_quote, role_quote, cv_text, body)
+    result["evidence_source"] = "model excerpts" if evidence else "unverified"
+    if complete and not evidence:
+        hints = text(result.get("cv_evidence")), text(result.get("role_evidence"))
+        found_cv, found_role = recover(cv_text, body, *hints)
+        # Only revisit a missing excerpt when all other confirmation gates
+        # pass. This local pass cannot change scores or spend a provider slot.
+        if not found_cv and all(passed for passed, _ in gates):
+            found_cv, found_role = recover(cv_text, body, *hints, long_sentences=True)
+        if found_cv and found_role:
+            cv_quote, role_quote = found_cv, found_role
+            evidence = True
+            result["evidence_source"] = "verified source text"
+    result["match_note"] = f'CV: “{cv_quote}” · Role: “{role_quote}”' if evidence else ""
+    result["has_cv_evidence"] = evidence
+    # Requirements and evidence drive lead order before the raw CV percentage.
+    result["review_priority"] = 0 if clearance else (
+        1 + (1 if route == "regional" else 2 * bool(route)) + int(evidence) - int(bool(result["gap_note"]))
+    )
     if not complete:
         gates.append((False, "Full description unavailable for evidence verification"))
     elif not evidence:
