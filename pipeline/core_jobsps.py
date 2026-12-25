@@ -250,9 +250,12 @@ def employer_profiles(companies, day=None):
         return {}
     if day is None:
         day = datetime.now(timezone.utc).date().toordinal()
-    start = (3 * day) % len(profiles)
     pairs = list(profiles.items())
-    return dict((pairs[start:] + pairs[:start])[:3])
+    # Spread slots evenly so every profile gets a first turn even if slow
+    # requests consistently exhaust the budget after one successful fetch.
+    size = len(pairs)
+    slots = min(3, size)
+    return dict(pairs[(day + i * size // slots) % size] for i in range(slots))
 
 
 def fetch_jobsps_jobs(lookback_days: int = 7, max_jobs: int = 40, *, include_rss=False,

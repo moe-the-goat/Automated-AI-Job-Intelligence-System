@@ -37,10 +37,18 @@ HOSTED = {
     "iVAS Communications Ltd.": "https://www.jobs.ps/en/employers/ivas",
     "iNET Solutions Ltd.": "https://www.jobs.ps/en/employers/inet-solutions",
     "Global Tec.": "https://www.jobs.ps/en/employers/globaltec",
+    "Endeavor": "https://www.jobs.ps/en/employers/8835-endeavor-pal",
+    "Radix Technologies": "https://www.jobs.ps/en/employers/e32fb8f715bce3c130d351c891cd0b95",
+    "ProgmiX": "https://www.jobs.ps/en/employers/progmix",
+    "Logitude PS": "https://www.jobs.ps/en/employers/logitudeworld",
+    "EXALT Technologies Ltd.": "https://www.jobs.ps/en/employers/exalt-technologies",
 }
 
 # Only accept matching hiring organizations on a profile's detail pages.
 PROFILE_NAMES = {
+    "Endeavor": ("Endeavor Pal",),
+    "Logitude PS": ("Logitude World",),
+    "EXALT Technologies Ltd.": ("Exalt Technologies", "EXALT Technologies Ltd - إكزولت للتكنولوجيا"),
     "ULTIMIT Company": ("ULTIMIT Advanced Turnkey Solutions",),
     "InterTech": ("Intertech Co.",),
     "Experts Turnkey Solutions": ("Experts TurnKey Solution",),

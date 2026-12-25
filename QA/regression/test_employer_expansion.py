@@ -38,6 +38,16 @@ def test_profiles_are_bounded_rotating_and_respect_workbook_edits():
     assert set(profiles) == set(list(HOSTED.values())[1:]) | {companies[-1]["jobs website"]}
 
 
+def test_profile_rotation_covers_every_first_slot_even_for_multiples_of_three():
+    for size in (1, 2, 3, 6, 23, 30, 31):
+        rows = [{"company name": str(i), "jobs website": f"https://www.jobs.ps/employers/name-{i}"}
+                for i in range(size)]
+        batches = [board.employer_profiles(rows, day) for day in range(73, 73 + size)]
+        assert len({next(iter(batch)) for batch in batches}) == size
+        assert all(len(batch) == min(3, size) for batch in batches)
+        assert len(set().union(*batches[:(size + 2) // 3])) == size
+
+
 def _response(markup="", status=200):
     return SimpleNamespace(status_code=status, text=markup)
 
