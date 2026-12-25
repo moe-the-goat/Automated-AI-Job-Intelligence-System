@@ -174,13 +174,14 @@ def test_indeed_country_error_does_not_discard_other_configured_boards():
                 out = _scrape_for_user(user, _ApiCache())
     assert len(out) == 1
     assert jobspy.call_args.kwargs["site_name"] == ["linkedin"]
+    assert jobspy.call_args.kwargs["country_indeed"] == "USA"
 
 
 def test_worker_sends_leads_after_primary_outage_without_claiming_matches():
     _exercise_delivery(1)
 
 
-def test_seven_saved_leads_make_it_into_both_email_parts():
+def test_seven_saved_regional_leads_send_two_in_both_email_parts():
     _exercise_delivery(7)
 
 
@@ -191,7 +192,7 @@ def _exercise_delivery(count):
 
     body = DESCRIPTION + " This role uses documented APIs and a shared test suite. " * 3
     jobs = pd.DataFrame([
-        *[{**BASE, "location": "Remote", "description": body, "description_completeness": "full",
+        *[{**BASE, "location": "Remote, EMEA", "description": body, "description_completeness": "full",
            "job_url": f"https://example.org/jobs/{100+i}", "company": f"Company {i}"} for i in range(count)],
         {**BASE, "job_url": "https://example.org/jobs/13", "location": "Remote, USA", "description": body},
     ])
@@ -224,10 +225,13 @@ def _exercise_delivery(count):
     assert gemini.call_count == count
     assert persist.call_args.args[3].empty
     assert len(persist.call_args.args[4]) == count
-    assert f"{count} job lead" in send.call_args.args[1]
-    for i in range(count):
+    shown = min(count, 2)
+    assert f"{shown} job lead" in send.call_args.args[1]
+    for i in range(shown):
         assert f"Company {i}" in send.call_args.args[2] and f"Company {i}" in send.call_args.kwargs["text"]
-    assert "where this applicant can work" in send.call_args.kwargs["text"]
+    assert "EMEA" in send.call_args.kwargs["text"]
+    if count > shown:
+        assert f"Company {shown}" not in send.call_args.kwargs["text"]
     assert finalize.call_args.kwargs["email_status"] == "sent"
     assert tracker.mark_seen.call_count == count
 

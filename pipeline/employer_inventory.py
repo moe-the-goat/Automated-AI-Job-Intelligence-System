@@ -1,0 +1,213 @@
+"""Collect public employer boards once before sharding. No user data or model calls."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import logging
+import os
+
+import pandas as pd
+import requests
+
+from pipeline.core_ats import HTTP_TIMEOUT, USER_AGENT
+from pipeline.core_filter import technical_roles
+from pipeline.core_match import posting_key, text
+from pipeline.core_posting import _retry_seconds, _same_company, _same_title, source_description
+from pipeline.core_search import board_openings, employer_boards, fetch_international_employer_jobs
+from pipeline.run_mode import preview
+
+logger = logging.getLogger(__name__)
+# Bump on parser, registry policy or evidence changes.
+VERSION = "3"
+PUBLIC_FIELDS = (
+    "source", "title", "company", "location", "secondary_locations", "job_url",
+    "description", "description_completeness", "job_type", "job_type_is_inferred",
+    "date_posted", "is_remote", "hiring_scope",
+)
+
+
+def batch_id():
+    run = os.getenv("GITHUB_RUN_ID")
+    return f"{run}-{os.getenv('GITHUB_RUN_ATTEMPT', '1')}" if run else ""
+
+
+def prefer_requisitions(frame):
+    """Keep the independently listed role, including its original date and scope.
+
+    Never graft text or eligibility onto a lead based on a similar title.
+    """
+    if "job_url_direct" not in frame or "source" not in frame:
+        return frame
+    boards = {}
+    leads = []
+    for index, row in zip(frame.index, frame.to_dict("records")):
+        if text(row.get("source")).startswith("ats_") and source_description(row).quality == "source":
+            boards[posting_key(row.get("job_url"))] = row
+        elif text(row.get("job_url_direct")):
+            leads.append((index, row))
+    duplicates = []
+    for index, lead in leads:
+        direct = posting_key(lead["job_url_direct"])
+        role = boards.get(direct) if direct else None
+        if (role and _same_company(role.get("company"), lead.get("company"))
+                and _same_title(role.get("title"), lead.get("title"))):
+            duplicates.append(index)
+    return frame.drop(index=duplicates).reset_index(drop=True) if duplicates else frame
+
+
+def public_listings(rows):
+    """Only canonical, public board rows cross this boundary."""
+    listings = {}
+    for row in rows:
+        key = posting_key(row.get("job_url"))
+        if not key.startswith("https://") or not row.get("title"):
+            continue
+        item = {k: row[k] for k in PUBLIC_FIELDS if k in row}
+        item["canonical_url"] = key
+        posting = source_description(item)
+        item["description_hash"] = sha256(posting.body.encode()).hexdigest()
+        item["evidence"] = {"quality": posting.quality, "scope": item.get("hiring_scope"),
+                            "locations": item.get("secondary_locations", [])}
+        listings.setdefault(key, item)
+    return list(listings.values())
+
+
+def observe(spec, previous, batch, now):
+    fetch, token, company = spec
+    record = dict(p_board=token, p_batch=batch, p_at=now.isoformat(), p_status="failed",
+                  p_retry=None, p_digest=None, p_rows=[])
+
+    def read(url, parse, name, vendor):
+        if vendor == "careers":
+            # HTML indexes do not contain the full listings. Revalidate all
+            # selected details on each refresh before replacing the snapshot.
+            try:
+                rows = parse(token, name)
+            except requests.HTTPError as exc:
+                response = exc.response
+            except ValueError:
+                record["p_status"] = "unsupported"
+                return
+            else:
+                listings = public_listings(board_openings(token, rows))
+                record.update(p_rows=listings, p_status="ok" if listings else "filtered")
+                return
+        else:
+            response = requests.get(url, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT})
+        if response.status_code in (401, 403, 429, 503):
+            record["p_status"] = {401: "blocked", 403: "blocked", 429: "limited", 503: "failed"}[response.status_code]
+            delay = _retry_seconds(response.headers.get("Retry-After") or 300)
+            record["p_retry"] = (now + timedelta(seconds=delay)).isoformat()
+            return
+        response.raise_for_status()
+        digest = sha256(f"{VERSION}:{url}:{name}:".encode() + response.content).hexdigest()
+        if digest == previous.get("digest"):
+            # SQL reuses only a snapshot whose digest still matches under lock.
+            record.update(p_rows=None, p_digest=digest, p_status=previous["status"])
+            return
+        record["p_status"] = "unsupported"
+        payload = response.json()
+        raw = payload if vendor == "lever" else payload.get("jobs")
+        if not isinstance(raw, list) or not all(isinstance(j, dict) for j in raw):
+            return
+        parsed = parse(payload, name)
+        if raw and not any(j.get("title") and posting_key(j.get("job_url")) for j in parsed):
+            return
+        # Don't store or transfer job bodies that no search can use.
+        candidates = board_openings(token, parsed)
+        titles = pd.DataFrame({"title": [r.get("title") for r in candidates]}, dtype=str)
+        rows = public_listings(candidates[i] for i in technical_roles(titles).index)
+        status = "ok" if rows else ("filtered" if raw else "empty")
+        record.update(p_rows=rows, p_digest=digest, p_status=status)
+
+    try:
+        retry = previous.get("retry_at")
+        if retry and datetime.fromisoformat(retry.replace("Z", "+00:00")) > now:
+            record.update(p_status="deferred", p_retry=retry)
+        else:
+            # Revalidate after an outage, even if bytes are unchanged.
+            if previous.get("status") not in ("ok", "empty", "filtered"):
+                previous = {}
+            fetch(token, company, reader=read)
+    except Exception as exc:
+        logger.warning("Employer %s unavailable (%s)", token, type(exc).__name__)
+    return record
+
+
+def collect(client, batch):
+    if preview.get() or not batch:
+        raise ValueError("Shared collection requires a live batch")
+    saved = client.table("employer_boards").select("board,status,retry_at,digest").execute().data
+    prior = {r["board"]: r for r in saved}
+
+    def process(spec):
+        token = spec[1]
+        record = observe(spec, prior.get(token, {}), batch, datetime.now(timezone.utc))
+        try:
+            client.rpc("observe_employer_board", record).execute()
+            rows = record["p_rows"]
+            logger.info("Employer %s: %s (%s)", token, record["p_status"],
+                        "unchanged" if rows is None else len(rows))
+        except Exception as exc:
+            logger.warning("Employer %s snapshot unavailable (%s)", token, type(exc).__name__)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(process, employer_boards()))
+
+
+def record_local(client, batch, jobs):
+    """Index public employer metadata from the existing shared local collection.
+
+    Leave description delivery to the current local handoff. Ignore discovery
+    sites, summaries and messages. A partial sweep says nothing about absence.
+    """
+    if preview.get() or not batch:
+        return
+    groups = {}
+    for job in jobs:
+        if job.get("source") in {
+            "ats_factorial", "ats_birdie", "ats_harri", "ats_klinico", "ats_asal",
+            "ats_krioza", "ats_homyt", "ats_astra", "ats_ooredoo", "ats_palaid", "ats_erpmax",
+            "ats_employer_site",
+        }:
+            key = "local:" + text(job.get("company")).casefold()
+            if key != "local:":
+                groups.setdefault(key, []).append(job)
+    for key, group in groups.items():
+        try:
+            rows = public_listings(group)
+            for row in rows:
+                row.pop("description", None)
+            if rows:
+                client.rpc("observe_employer_board", dict(
+                    p_board=key, p_batch=batch, p_at=datetime.now(timezone.utc).isoformat(),
+                    p_status="ok", p_retry=None, p_digest=None, p_rows=rows,
+                )).execute()
+        except Exception as exc:
+            logger.warning("Local inventory write unavailable (%s)", type(exc).__name__)
+
+
+def shared_jobs(client, batch):
+    """Read only this tick. Fall back per missing board, never retry a known failure."""
+    if preview.get() or not batch:
+        return fetch_international_employer_jobs()
+    boards = employer_boards()
+    try:
+        records = (client.table("employer_boards").select("board,status,listings")
+                   .eq("batch", batch).execute().data)
+        current = {r["board"]: r for r in records}
+        rows = [{k: row[k] for k in PUBLIC_FIELDS if k in row}
+                for _, key, _ in boards if current.get(key, {}).get("status") == "ok"
+                for row in current[key]["listings"]]
+    except Exception as exc:
+        logger.warning("Shared inventory unavailable (%s)", type(exc).__name__)
+        return fetch_international_employer_jobs()
+    missing = [spec for spec in boards if spec[1] not in current]
+    if missing:
+        rows.extend(fetch_international_employer_jobs(missing).to_dict("records"))
+    return pd.DataFrame(rows)
+
+
+if __name__ == "__main__":
+    from pipeline.core_supabase import get_service_client
+    logging.basicConfig(level=logging.INFO)
+    collect(get_service_client(), batch_id())

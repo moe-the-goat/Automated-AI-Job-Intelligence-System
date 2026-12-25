@@ -244,7 +244,8 @@ class _install_fake_genai:
                 return _FakeResponse()
 
         class _FakeClient:
-            def __init__(self, *, api_key):
+            def __init__(self, *, api_key, http_options):
+                assert http_options == {'timeout': 20_000, 'retry_options': {'attempts': 1}}
                 self.models = _FakeModels()
 
         fake_genai = types.SimpleNamespace(Client=_FakeClient)

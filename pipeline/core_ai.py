@@ -231,10 +231,28 @@ def _extract_json_object(text):
     return None
 
 
+def _validate_verdict(raw):
+    """Keep missing decisions and copied placeholders on the retry path."""
+    if not isinstance(raw, dict):
+        raise ValueError("Expected a job verdict object")
+    decision = raw.get("is_valid")
+    if str(decision).strip().lower() not in {"true", "false", "yes", "no", "1", "0"}:
+        raise ValueError("Missing or invalid is_valid")
+    for field in ("tech_fit", "experience_fit"):
+        value = raw.get(field)
+        if (isinstance(value, bool) or _safe_int(value, None) is None):
+            raise ValueError(f"Missing or invalid {field}")
+    # A Granite response can satisfy every field type while copying the
+    # previous prompt's empty example. Keep genuine zero-score rejections.
+    if (_safe_bool(decision) and not _safe_int(raw["tech_fit"]) and not _safe_int(raw["experience_fit"])
+            and not any(_safe_str(raw.get(k)) for k in ("verdict", "role_evidence", "cv_evidence", "gap_evidence"))):
+        raise ValueError("Empty job verdict placeholder")
+
+
 def _parse_ai_response(text):
     """Parse a raw model output string into the canonical result dict.
 
-    Tolerates: markdown ```json fences, surrounding whitespace, missing fields,
+    Tolerates: markdown ```json fences, surrounding whitespace, missing optional fields,
     string-typed numbers, percent signs in numeric fields, and a reasoning-model
     preamble/suffix wrapped around the JSON object.
     """
@@ -257,7 +275,14 @@ def _parse_ai_response(text):
         if block is None:
             raise
         raw = json.loads(block)
-    return _normalize_result(raw)
+    _validate_verdict(raw)
+    result = _normalize_result(raw)
+    # Never trust attribution fields inside the model's generated JSON.
+    from pipeline.core_llm import VerdictText
+    if isinstance(text, VerdictText):
+        result.update(review_provider=text.provider, review_model=text.model,
+                      review_model_source=text.model_source)
+    return result
 
 # ---------------------------------------------------------------------------
 # DDG search helper with exponential backoff
@@ -751,7 +776,10 @@ Internship: {internship}
 
 Score tech_fit and experience_fit from 0 to 100. High scores require specific evidence
 for the main work and required qualifications. A generic language in common is weak evidence.
-Distinguish professional years from projects and preferred skills from mandatory requirements.
+Count concrete project and internship work for skill fit, including tools listed with a
+project's deliverables. Never convert projects into professional years. Respect graduate
+alternatives to years of experience. Read section headings: optional tools and team duties
+are not prerequisites. Ignore missing preferences when deciding is_valid and gap_evidence.
 Never infer worldwide eligibility, work authorization, or sponsorship from missing evidence,
 generic remote labels, search terms, or company reputation.
 An unverified preview can support a tentative lead. Unknown requirements remain unknown.
@@ -761,14 +789,23 @@ Flag genuine scam or pay-to-apply signals as suspicious. Missing text alone is n
 
 Copy a literal phrase from the posting into role_evidence and a literal phrase demonstrating
 that same skill or work from the CV into cv_evidence. Copy the most relevant missing
-mandatory requirement into gap_evidence. Each must be contiguous and 8–170 characters.
+mandatory requirement into gap_evidence. A company's range of work, a team description,
+routine background screening, or an optional skill is not a mandatory qualification.
+Quote the applicant's own work and a concrete duty. Preserve negations and numeric
+requirements, including written numbers. Check the whole clause and its heading before
+reporting a gap. If a graduate alternative applies, leave that years requirement out
+of gap_evidence. Choose a specific skill or task
+that occurs in BOTH documents. Copy the original words on each side without paraphrasing,
+joining fragments, or adding ellipses. Each must be contiguous and 8–170 characters.
 Use an empty string when evidence is unavailable. Compensation must be copied from the posting
 or set to "Not stated". Keep the verdict to one simple sentence.
 
-Return JSON only:
-{{"is_valid": true, "tech_fit": 0, "experience_fit": 0, "role_evidence": "",
-  "cv_evidence": "", "gap_evidence": "", "verdict": "", "compensation": "Not stated",
-  "effort": "medium", "suspicious": false}}
+Return only one JSON object with all of these fields:
+- is_valid and suspicious: booleans.
+- tech_fit and experience_fit: independent integer scores from 0 to 100.
+- role_evidence, cv_evidence and gap_evidence: literal quotes or empty strings.
+- verdict and compensation: strings.
+- effort: one of "low", "medium", "high" or "unknown".
 """
 
 
@@ -861,7 +898,7 @@ def _score_posting(row, result, cv_text, description, experience_level):
 
 def evaluate_job_with_ai(row, cv_text, cerebras_key, groq_key, learned_preferences="",
                          experience_level="entry", target_paths="", *, description_cache=None,
-                         preferences_for=None):
+                         preferences_for=None, router=None):
     """
     Evaluate a single job posting against the candidate's CV using gpt-oss-120b
     via Cerebras (primary) with Groq's gpt-oss-120b as fallback.
@@ -882,7 +919,7 @@ def evaluate_job_with_ai(row, cv_text, cerebras_key, groq_key, learned_preferenc
     Fallback behavior lives in pipeline.core_llm.call_llm_with_fallback:
     Cerebras -> Groq -> Cerebras -> Groq (min 4 attempts on transient errors).
     """
-    if not cerebras_key and not groq_key:
+    if router is None and not cerebras_key and not groq_key:
         return _error_result("No LLM API Key provided (CEREBRAS_API_KEY or GROQ_API_KEY)"), False
 
     from pipeline.core_llm import call_llm_with_fallback  # lazy import — SDK only loaded when needed
@@ -905,13 +942,14 @@ def evaluate_job_with_ai(row, cv_text, cerebras_key, groq_key, learned_preferenc
     # spaces calls under each account's free-tier RPM and absorbs call duration —
     # no fixed pre-call sleep needed here.
     try:
-        response_text = call_llm_with_fallback(
-            prompt,
-            cerebras_key=cerebras_key,
-            groq_key=groq_key,
-            max_attempts=4,
-            label=title,
-        )
+        if router is not None:
+            response_text = router.review(prompt, [
+                row.get("posting_key", row.get("job_url")), description, cv_text, learned_preferences,
+            ])
+        else:
+            response_text = call_llm_with_fallback(
+                prompt, cerebras_key=cerebras_key, groq_key=groq_key, max_attempts=4, label=title,
+            )
         result = _parse_ai_response(response_text)
         result = _apply_india_scam_check(result, row, company)
         result = _score_posting(row, result, cv_text, description, experience_level)

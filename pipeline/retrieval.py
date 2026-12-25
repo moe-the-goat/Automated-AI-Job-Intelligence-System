@@ -1,0 +1,147 @@
+"""Per-search retrieval. No feedback writes or model calls."""
+from collections import Counter
+from itertools import groupby
+import math
+import re
+
+import pandas as pd
+
+from pipeline.core_match import EARLY_CAREER, text, experience_gap
+from pipeline.core_shortlist import choose_coverage
+from pipeline.cv_evidence import skills
+from pipeline.open_role_turns import BASE_OPEN_ROLES, fingerprint
+
+# Older jobs must come from a current first-party published jobs response.
+# The cap applies after seen, role, authorization and employer filters.
+MAX_OPEN_ROLES = 20  # Also bounded by app migration 0034.
+
+
+def employer_windows(raw, hours, filter_fn):
+    """Mark listings outside the user's window without changing shared cache rows."""
+    # Include even long-running evergreen openings if still listed this tick.
+    pool = filter_fn(raw, hours_old=24 * 365 * 10).copy()
+    if pool.empty:
+        return pool
+    now = pd.Timestamp.now(tz="UTC")
+    dates = pd.to_datetime(pool["date_posted"], format="mixed", errors="coerce", utc=True) if (
+        "date_posted" in pool) else pd.Series(pd.NaT, index=pool.index, dtype="datetime64[ns, UTC]")
+    fresh = dates.between(now - pd.Timedelta(hours=hours), now)
+    pool["still_hiring"] = ~fresh
+    pool["listed_date"] = dates.dt.strftime("%Y-%m-%d").fillna("date unknown")
+    return pool.loc[dates.isna() | dates.le(now)]
+
+
+def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots=None):
+    """Rotate admitted roles, prioritizing untouched postings before retries.
+
+    Preserve route, career path, junior and employer diversity within a turn.
+    A rejected or deferred posting must not take the first slot every day.
+    """
+    if frame.empty or "still_hiring" not in frame:
+        return frame
+    older = frame["still_hiring"].eq(True)
+    if not older.any():
+        return frame
+    # Keep every current listing. Only expand the older pool when there is
+    # primary room after ready on-path roles and local jobs awaiting checks.
+    # Incomplete aggregator results can number in the hundreds on their own.
+    limit = MAX_OPEN_ROLES
+    if primary_slots is not None:
+        priority = frame["_complete_source"].eq(True) & frame["path_fit"].eq(True) & frame["type_fit"].eq(True)
+        if "origin" in frame:
+            priority |= frame["origin"].eq("local")
+        spare = primary_slots - int((~older & priority).sum())
+        limit = min(limit, max(BASE_OPEN_ROLES, spare))
+    profile = skills(cv)
+    ranked = []
+    turns = {}
+    for idx, row in frame[older].iterrows():
+        if not (row["_complete_source"] and row["path_fit"] and row["type_fit"]
+                and row["has_location_evidence"] and text(row["source"]).startswith("ats_")
+                and text(row["job_url"]).startswith("https://")):
+            continue
+        body = row["description"]
+        if experience_gap(body, level, cv):
+            continue
+        overlap = len(profile & skills(body))
+        junior = bool(EARLY_CAREER.search(row["title"]))
+        if not overlap and not junior:
+            continue
+        previous = history.get(fingerprint(row)) if history else None
+        turns[idx] = (1 + int(previous[0]), previous[1]) if previous else (0, 0)
+        listed = text(row["listed_date"])
+        ranked.append(((level == "entry" and junior, min(6, overlap),
+                        "" if listed == "date unknown" else listed), idx))
+    # Keep junior roles first, then interleave employers within each tier.
+    # Backfill unused space instead of enforcing a hard employer cap.
+    employers = Counter()
+    def rank(item):
+        (early, _, _), idx = item
+        key = (turns[idx], early, text(frame.loc[idx].get("company")).casefold())
+        employers[key] += 1
+        return (turns[idx], not early, employers[key])
+    diversified = sorted(sorted(ranked, reverse=True), key=rank)
+    chosen = []
+    for turn, group in groupby(diversified, key=lambda item: turns[item[1]]):
+        # Extra places are for jobs still waiting for a first verdict.
+        if turn[0] == 2:
+            limit = min(limit, BASE_OPEN_ROLES)
+        space = limit - len(chosen)
+        if space <= 0:
+            break
+        indices = [idx for _, idx in group]
+        if len(indices) > space:
+            pool = [(idx, frame.at[idx, "hiring_route"] if "hiring_route" in frame else "",
+                     frame.at[idx, "path_matches"] if "path_matches" in frame else ())
+                    for idx in indices]
+            reserved = choose_coverage(pool, paths, space)
+            indices = reserved + [idx for idx in indices if idx not in reserved]
+        chosen.extend(indices[:space])
+        if len(chosen) >= limit:
+            break
+    result = pd.concat([frame[~older], frame.loc[chosen]], ignore_index=True)
+    if level == "entry":
+        result["_early"] = result["title"].str.contains(EARLY_CAREER)
+    return result
+
+
+def hybrid_rank(frame, cv):
+    """Fuse semantic order with BM25 over explicit technologies within this pool.
+
+    Only promote positive lexical hits. Preserve the original order on ties
+    and in the absence of supported skills. Never turn retrieval into approval.
+    """
+    if frame.empty:
+        return frame
+    terms = skills(cv) - {"git", "github", "gitlab", "rest", "ci/cd"}
+    if not terms:
+        return frame
+    docs = []
+    for row in frame.to_dict("records"):
+        title = skills(text(row.get("title")))
+        body = text(row.get("description")) if row.get("_complete_source") else ""
+        doc = Counter({term: 2 for term in title})
+        for clause in re.split(r"[\n;]|(?<=[.!?])\s+", body[:12000]):
+            doc.update(skills(clause))
+        docs.append(doc)
+    freq = Counter(t for doc in docs for t in doc)
+    mean = sum(sum(doc.values()) for doc in docs) / len(docs)
+    if not mean:
+        return frame
+    scores = []
+    for doc in docs:
+        norm = 1.2 * (.25 + .75 * sum(doc.values()) / mean)
+        scores.append(sum(math.log1p((len(docs) - freq[t] + .5) / (freq[t] + .5))
+                          * doc[t] * 2.2 / (doc[t] + norm) for t in sorted(terms & doc.keys())))
+    lexical = pd.Series(scores).rank(method="min", ascending=False)
+    ranked = frame.copy()
+    ranked["_lexical"] = scores
+    ranked["_fusion"] = [1 / (61 + i) + (1 / (60 + lexical[i]) if score else 0)
+                         for i, score in enumerate(scores)]
+    return ranked.sort_values("_fusion", ascending=False, kind="stable").reset_index(drop=True)
+
+
+def still_hiring_label(row):
+    if text(row.get("still_hiring")).lower() != "true":
+        return ""
+    return "Still hiring · Listed by employer · " + (text(row.get("listed_date")) or "date unknown")

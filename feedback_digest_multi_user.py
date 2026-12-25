@@ -99,8 +99,15 @@ def _fetch_user_feedback(client, user_id: str) -> list[dict]:
 def _call_digest_llm(prompt: str, *, cerebras_key: str, groq_key: str, label: str) -> Optional[str]:
     """One Cerebras-with-Groq-fallback call. Returns None on empty/failed output."""
     from pipeline.core_llm import call_llm_with_fallback  # lazy
+    from pipeline.review_dispatch import Router, LARGE, active, contact_free
 
     try:
+        if active():
+            from pipeline.core_supabase import get_service_client
+            if not groq_key:
+                return None
+            return Router(get_service_client(), None, groq_key)._send(
+                "groq", LARGE, contact_free(prompt), summary=True)
         out = call_llm_with_fallback(
             prompt,
             cerebras_key=cerebras_key,

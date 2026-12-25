@@ -1,6 +1,6 @@
 import pandas as pd
 from pipeline.region_weighting import matches_career_path
-from pipeline.core_match import listing_key
+from pipeline.core_match import EARLY_CAREER, listing_key
 import re
 import json
 import os
@@ -105,6 +105,10 @@ _HTML_TAG_RE_FOR_LANGDETECT = re.compile(r"<[^>]+>")
 # ≥3 occurrences in the first 500 chars is a reliable non-English signal that
 # doesn't depend on langdetect's accuracy on tech-keyword-heavy text.
 _CZECH_SLOVAK_CHARS_RE = re.compile(r'[řůőŘŮŐ]')
+_ENGLISH_SECTION = re.compile(
+    r"\b(?:what you(?: will|['’]ll) do|your responsibilities|job requirements|"
+    r"requirements:|what we(?: are|['’]re) looking for|you will (?:build|develop|design))", re.I
+)
 
 
 def _is_english_description(description):
@@ -112,7 +116,7 @@ def _is_english_description(description):
 
     Conservative by design — we only drop on a high-confidence non-English read
     of substantial text. False positives here delete real jobs from the daily
-    email, so the threshold is high (400 chars). Below that, we keep the row
+    email, so below the minimum sample length we keep the row
     and let the AI handle whatever language confusion remains.
 
     Also strips HTML tags first; raw HTML can fool langdetect into "English"
@@ -128,13 +132,19 @@ def _is_english_description(description):
     # Fast path: Czech/Slovak/Hungarian characters that never appear in English.
     # Langdetect can be fooled when Czech prose is mixed with English tech keywords,
     # but ř/ů/ő are unambiguous regardless of surrounding keyword noise.
-    if len(_CZECH_SLOVAK_CHARS_RE.findall(cleaned[:500])) >= 3:
-        return False
     # Cap the text we feed to langdetect; it doesn't need the whole essay,
     # and a sampled 2KB chunk runs ~10x faster than 20KB descriptions.
     sample = cleaned[:2000]
     try:
-        return detect(sample) == 'en'
+        if len(_CZECH_SLOVAK_CHARS_RE.findall(cleaned[:500])) < 3 and detect(sample) == 'en':
+            return True
+        # A bilingual posting may put an English translation after a long
+        # introduction. Inspect one bounded section of duties, never a footer.
+        section = _ENGLISH_SECTION.search(cleaned)
+        if not section:
+            return False
+        duties = cleaned[section.start():section.start() + 1200]
+        return len(duties) >= 250 and detect(duties) == 'en'
     except LangDetectException:
         return True
 
@@ -177,17 +187,26 @@ class JobTracker:
         if url:
             self.seen_urls.add(url)
 
-def filter_api_jobs(df, hours_old):
-    """Initial light filter for API jobs to ensure they are somewhat relevant and fresh."""
+def technical_roles(df):
+    """The shared inventory and per-user API windows accept the same titles."""
     if df.empty:
         return df
     
     # Very loose filter here, just making sure it's in the realm of tech.
-    role_keywords = ['software', 'developer', 'engineer', 'ai', 'data', 'machine learning', 'backend', 'frontend', 'fullstack', 'python', 'java']
+    role_keywords = ['software', 'developer', 'engineer', 'ai', 'data', 'machine learning', 'backend',
+                     'frontend', 'fullstack', 'python', 'java', 'member of technical staff',
+                     'research internship, (?:robotics|open ecosystem)']
     
     title_lower = df["title"].fillna("").astype(str).str.lower()
     has_role = title_lower.str.contains('|'.join(role_keywords), na=False) | title_lower.fillna("").map(matches_career_path)
-    df = df[has_role].copy()
+    return df[has_role].copy()
+
+
+def filter_api_jobs(df, hours_old):
+    """Initial light filter for API jobs to ensure they are somewhat relevant and fresh."""
+    df = technical_roles(df)
+    if df.empty:
+        return df
     
     if "date_posted" not in df.columns:
         return df
@@ -280,7 +299,18 @@ def apply_pipeline_filters(combined_jobs, tracker=None, local=False, experience_
     # which is the TARGET here, not noise — langdetect would wrongly drop those.
     if "title" in combined_jobs.columns and _HAS_LANGDETECT and not local:
         before = len(combined_jobs)
-        combined_jobs = combined_jobs[combined_jobs['title'].apply(_is_english_title)]
+        keep = combined_jobs['title'].apply(_is_english_title)
+        if preserve_postings and "description" in combined_jobs and "description_completeness" in combined_jobs:
+            # Framework names can overwhelm the few English words in a job title.
+            # Prefer a full English body to a conflicting title classification.
+            rescue = ~keep & combined_jobs["description_completeness"].eq("full")
+            if rescue.any():
+                keep.loc[rescue] = combined_jobs.loc[rescue, "description"].map(
+                    lambda body: isinstance(body, str)
+                    and len(_HTML_TAG_RE_FOR_LANGDETECT.sub(" ", body).strip()) >= 250
+                    and _is_english_description(body)
+                )
+        combined_jobs = combined_jobs.loc[keep]
         dropped = before - len(combined_jobs)
         if dropped:
             logger.info("Language filter (title): dropped %d non-English titles.", dropped)
@@ -338,7 +368,12 @@ def apply_pipeline_filters(combined_jobs, tracker=None, local=False, experience_
         word_pattern = '|'.join([rf'\b{w}\b' for w in exclude_words])
         level_pattern = '|'.join(exclude_level_codes)
         combined_pattern = f'{word_pattern}|{level_pattern}'
-        combined_jobs = combined_jobs[~combined_jobs['title'].str.lower().str.contains(combined_pattern, na=False)]
+        # "Member of Technical Staff" can be the employer's job family
+        # even for a new graduate. Keep every other level and title check.
+        titles = combined_jobs["title"].fillna("").astype(str).str.lower()
+        graduate = titles.str.contains(EARLY_CAREER) & ~titles.str.contains(r"\bassociate\b")
+        levels = titles.mask(graduate, titles.str.replace(r"\bmember of technical staff\b", "", regex=True))
+        combined_jobs = combined_jobs[~levels.str.contains(combined_pattern)]
         
     # 6. Role keyword filter — must contain at least one signal that it's a tech role.
     # Wide enough to catch every legitimate target role; narrow enough that sales /
@@ -359,7 +394,7 @@ def apply_pipeline_filters(combined_jobs, tracker=None, local=False, experience_
         'data scientist', 'data engineer', 'data analyst',
         'artificial intelligence', 'neural', 'nlp', 'natural language',
         'computer vision', 'llm', 'large language model', 'generative ai',
-        'research engineer', 'research scientist',
+        'research engineer', 'research scientist', 'forward deployed engineer',
         # Platform / Infrastructure
         'devops', 'site reliability', 'sre', 'platform engineer',
         'cloud engineer', 'cloud developer', 'infrastructure engineer',

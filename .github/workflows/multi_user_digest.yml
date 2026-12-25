@@ -68,6 +68,7 @@ jobs:
       - name: Run multi-user digest
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          REVIEW_DISPATCH: ${{ vars.REVIEW_DISPATCH }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           # Dedicated multi-user keys when set, else the shared ones (see multi_user.yml).
           CEREBRAS_API_KEY: ${{ secrets.MULTI_CEREBRAS_API_KEY || secrets.CEREBRAS_API_KEY }}

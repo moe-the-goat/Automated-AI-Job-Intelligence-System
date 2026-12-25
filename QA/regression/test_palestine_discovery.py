@@ -67,8 +67,10 @@ def test_regional_jobspy_outage_does_not_discard_other_results():
 
 
 def test_linkedin_region_search_requires_real_local_evidence_and_deduplicates():
+    queries = set()
+
     def search(**kwargs):
-        assert kwargs["location"] in {"Ramallah", "Gaza Strip"}
+        queries.add((kwargs["location"], kwargs["search_term"]))
         return pd.DataFrame([
             dict(title="Software Engineer", company="Example", location=loc,
                  job_url=f"https://www.linkedin.com/jobs/view/{idx}")
@@ -76,4 +78,5 @@ def test_linkedin_region_search_requires_real_local_evidence_and_deduplicates():
                                        "Rawabi, West Bank", "Gaza Strip", "Bethlehem, PA"])
         ])
     rows = local._regional_linkedin_jobs(search, 7)
+    assert {("Nablus", "software"), ("Ramallah", "internship"), ("Ramallah", "machine learning")} <= queries
     assert [r["location"] for r in rows] == ["Ramallah, West Bank", "Rawabi, West Bank", "Gaza Strip"]

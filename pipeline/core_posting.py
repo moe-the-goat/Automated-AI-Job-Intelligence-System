@@ -1,9 +1,12 @@
 """Resolve posting text and its provenance before running either AI evaluator."""
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 import re
 from time import monotonic
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 import requests
@@ -13,7 +16,7 @@ from pipeline.core_match import posting_key, text
 
 
 _POSTING_HOSTS = (
-    "linkedin.com", "indeed.com", "greenhouse.io", "lever.co", "ashbyhq.com",
+    "vatrin.app", "foothill.na.teamtailor.com", "linkedin.com", "indeed.com", "greenhouse.io", "lever.co", "ashbyhq.com",
     "myworkdayjobs.com", "workable.com", "smartrecruiters.com", "jobs.ps",
     "remotive.com", "jobicy.com", "remoteok.com", "weworkremotely.com", "himalayas.app", "arbeitnow.com",
 )
@@ -244,6 +247,17 @@ def parse_posting_page(markup, url, row, *, alternate=False, now=None):
     # quietly fall through to an adjacent job's page content.
     if (records or alternate) and len(matching) != 1:
         return None
+    if urlsplit(url).hostname == "vatrin.app":
+        canonical = soup.select_one("link[rel=canonical][href]")
+        headings = [h for h in soup.select("main h1, main h2")
+                    if _same_title(h.get_text(" ", strip=True), expected_title)]
+        if len(headings) != 1 or not canonical or _linked_identity(url, canonical["href"]) != posting_key(url):
+            return None
+        body = clean_description(str(headings[0].parent))
+        if _usable(body) and re.search(r"responsibilities", body, re.I) and re.search(
+                r"(?:requirements|qualifications|you can apply)", body, re.I):
+            return PostingDescription(body, "verified", url)
+        return None
     heading = soup.find("h1")
     if heading is None or not _same_title(heading.get_text(" ", strip=True), expected_title):
         return None
@@ -253,17 +267,74 @@ def parse_posting_page(markup, url, row, *, alternate=False, now=None):
     if soup.select_one(".closed-job"):
         return PostingDescription("", "closed", url)
     block = soup.select_one(", ".join(_DESCRIPTION_SELECTORS))
-    if block is None:
-        return None
-    body = clean_description(str(block))
-    return PostingDescription(
-        body, "verified", url, employer_link=_linked_employer_application(soup, url),
-    ) if _usable(body) else None
+    body = clean_description(str(block)) if block is not None else ""
+    employer = _linked_employer_application(soup, url)
+    if _usable(body):
+        return PostingDescription(body, "verified", url, employer_link=employer)
+    # A role-specific apply link can survive a missing description. It is a
+    # pointer only. The employer must independently verify title and company.
+    if employer and company:
+        return PostingDescription("", "missing", url, employer_link=employer)
+    return None
+
+
+_PROBE_STATE = ContextVar("posting_probe_state", default=None)
+
+
+def _bucket(url):
+    host = urlsplit(url).hostname or ""
+    return next((domain for domain in _POSTING_HOSTS if _host_matches(host, (domain,))), host)
+
+
+def _retry_seconds(header):
+    value = str(header or "").strip()
+    if re.fullmatch(r"[0-9]{1,10}", value):
+        return max(1, int(value))
+    try:
+        return max(1, (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        return 60
+
+
+class ProbeBudget:
+    """One search's cooldowns, shared by aliases of the same public host."""
+    def __init__(self):
+        self.until = {}
+
+    def delay(self, url):
+        return max(0, self.until.get(_bucket(url), 0) - monotonic())
+
+    def pause(self, url, header):
+        self.until[_bucket(url)] = monotonic() + _retry_seconds(header)
+
+
+_FETCH_COUNTS = ContextVar("posting_fetch_counts", default=None)
+
+
+@contextmanager
+def observe_fetches(counts, budget=None):
+    state = _PROBE_STATE.set(budget)
+    token = _FETCH_COUNTS.set(counts)
+    try:
+        yield
+    finally:
+        _FETCH_COUNTS.reset(token)
+        _PROBE_STATE.reset(state)
+
+
+def _record(outcome):
+    counts = _FETCH_COUNTS.get()
+    if counts is not None:
+        counts[outcome] += 1
 
 
 def _read_public(url):
     # Redirects may be useful for canonical job links. Keep them on approved
     # posting hosts and preserve the exact identity across the hop.
+    state = _PROBE_STATE.get()
+    if state and state.delay(url):
+        _record("cooldown_skipped")
+        return "", url
     target = posting_key(url)
     deadline = monotonic() + 8
     for _ in range(2):
@@ -278,6 +349,9 @@ def _read_public(url):
                 url = next_url
                 continue
             if response.status_code != 200:
+                if state and response.status_code == 429:
+                    state.pause(url, response.headers.get("Retry-After"))
+                _record(f"http_{response.status_code}")
                 return "", url
             content = bytearray()
             for chunk in response.iter_content(32768):
@@ -324,25 +398,53 @@ def _workday_description(url, row, *, alternate):
     return None
 
 
-def fetch_posting_description(url, row, *, alternate=False):
+def supported_posting(url, *, alternate=False):
     if not _public_url(url, _ATS_HOSTS if alternate else _POSTING_HOSTS):
+        return False
+    host = urlsplit(url).hostname
+    if _host_matches(host, ("linkedin.com",)):
+        return bool(re.fullmatch(r"https://www\.linkedin\.com/jobs/view/\d+", posting_key(url)))
+    if _host_matches(host, ("indeed.com",)):
+        return bool(re.fullmatch(r"https://www\.indeed\.com/viewjob\?jk=[A-Za-z0-9]+", posting_key(url)))
+    if _host_matches(host, ("vatrin.app",)):
+        return host == "vatrin.app" and bool(re.fullmatch(r"/careers/[a-z0-9-]+/?", urlsplit(url).path))
+    if host == "foothill.na.teamtailor.com":
+        return bool(re.fullmatch(r"/jobs/\d+[-\w]*/?", urlsplit(url).path))
+    return True
+
+
+def fetch_posting_description(url, row, *, alternate=False):
+    if not supported_posting(url, alternate=alternate):
         return None
     hostname = urlsplit(url).hostname
-    if _host_matches(hostname, ("linkedin.com",)) and not re.fullmatch(r"https://www\.linkedin\.com/jobs/view/\d+", posting_key(url)):
-        return None
-    if _host_matches(hostname, ("indeed.com",)) and not re.fullmatch(
-        r"https://www\.indeed\.com/viewjob\?jk=[A-Za-z0-9]+", posting_key(url)
-    ):
-        return None
     try:
         if _host_matches(hostname, ("myworkdayjobs.com",)):
             posting = _workday_description(url, row, alternate=alternate)
             if posting is not None:
                 return posting
         markup, page_url = _read_public(url)
-        return parse_posting_page(markup, page_url, row, alternate=alternate) if markup else None
+        if not markup:
+            return None
+        posting = parse_posting_page(markup, page_url, row, alternate=alternate)
+        if not posting:
+            _record("page_unverified")
+        return posting
     except (requests.RequestException, ValueError, LookupError, RecursionError):
+        _record("fetch_error")
         return None
+
+
+def _posting_cache_key(row):
+    return (posting_key(row.get("job_url")), posting_key(row.get("job_url_direct")),
+            _words(row.get("title")), _words(row.get("company")))
+
+
+def use_feed_description(row, cache):
+    """Pin only complete original text so later passes cannot repeat an optional fetch."""
+    posting = source_description(row)
+    if posting.quality == "source":
+        cache[_posting_cache_key(row)] = posting
+    return posting
 
 
 def resolve_posting_description(row, cache=None, *, find_employer=False):
@@ -353,7 +455,7 @@ def resolve_posting_description(row, cache=None, *, find_employer=False):
     original = text(row.get("job_url"))
     direct = text(row.get("job_url_direct"))
     read_direct = _public_url(direct, _ATS_HOSTS) and posting_key(direct) != posting_key(original)
-    key = (posting_key(original), posting_key(direct), _words(row.get("title")), _words(row.get("company")))
+    key = _posting_cache_key(row)
     if cache is not None and key in cache:
         return cache[key] or source
     can_find_employer = find_employer and key[0].startswith("https://www.linkedin.com/jobs/view/")
@@ -364,8 +466,12 @@ def resolve_posting_description(row, cache=None, *, find_employer=False):
         verified = fetch_posting_description(direct, row, alternate=True)
     if verified is None and original and (source.quality != "source" or can_find_employer):
         verified = fetch_posting_description(original, row)
-        if can_find_employer and verified and verified.employer_link:
-            verified = fetch_posting_description(verified.employer_link, row, alternate=True) or verified
+        if verified and verified.employer_link and (can_find_employer or verified.quality == "missing"):
+            fallback = verified if verified.quality == "verified" and source.quality != "source" else None
+            if read_direct and posting_key(verified.employer_link) == key[1]:
+                verified = fallback
+            else:
+                verified = fetch_posting_description(verified.employer_link, row, alternate=True) or fallback
         elif source.quality == "source" and verified and verified.quality != "closed":
             # Retain complete feed text unless an employer posting was verified.
             verified = None

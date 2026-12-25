@@ -196,7 +196,9 @@ NEUTRAL_TRUST_MULTIPLIER = 1.00
 #  - Other (1.00x): Everything else. DevOps, SRE, platform, analyst, etc. —
 #    not negative, just unboosted. Those roles still ride the region weight.
 _AI_ROLE_PATTERNS = (
+    r"الذكاء الاصطناعي|تعلم الآلة|التعلم الآلي",
     r"\bai\s+(?:engineer|developer|scientist|intern|researcher|architect|lead)\b",
+    r"\b(?:ai|ml)\s+(?:platform|infrastructure)\s+engineer\b",
     r"\bartificial\s+intelligence\b",
     r"\bml\s+(?:engineer|ops|intern|developer|researcher|scientist)\b",
     r"\bmlops\b",
@@ -279,11 +281,11 @@ def infer_role_tier(row):
 PATH_MATCH_WEIGHT = 1.20
 
 PATH_ROLE_PATTERNS = {
-    "backend": (r"\bback[\s\-]?end\b", r"\bserver[\s\-]?side\b", r"\bapis?\b",
+    "backend": (r"مهندس برمجيات|مطور برمجيات|مطور (?:النظم|الواجهات الخلفية)", r"\bback[\s\-]?end\b", r"\bserver[\s\-]?side\b", r"\bapis?\b",
                 r"\bmicroservices?\b", r"\bnode(?:\.js)?\b", r"\bdjango\b",
-                r"\bfastapi\b", r"\bspring\b", r"\bpython\s+developer\b",
+                r"\bfastapi\b", r"\bspring\b", r"\bpython\s+developer\b", r"\bruby on rails\b",
                 r"\bsoftware\s+engineers?\b"),
-    "frontend": (r"\bfront[\s\-]?end\b", r"\breact\b", r"\bvue\b", r"\bangular\b",
+    "frontend": (r"مطور (?:واجهات أمامية|الواجهات الأمامية)", r"\bfront[\s\-]?end\b", r"\breact\b", r"\bvue\b", r"\bangular\b",
                  r"\bnext\.?js\b", r"\bui\s+(?:developer|engineer)\b",
                  r"\bweb\s+(?:developer|engineer)\b"),
     "fullstack": (r"\bfull[\s\-]?stack\b", r"\bsoftware\s+engineers?\b",
@@ -293,18 +295,18 @@ PATH_ROLE_PATTERNS = {
     "ai_ml": _AI_ROLE_PATTERNS,
     "data_science": (r"\bdata\s+scien(?:tist|ce)\b", r"\bmachine\s+learning\b",
                      r"\bstatistician\b", r"\bapplied\s+scientist\b"),
-    "data_analysis": (r"\bdata\s+analyst\b", r"\banalytics\b",
+    "data_analysis": (r"محلل(?:/ة|ة)? (?:بيانات|[إا]حصائي)", r"\bdata\s+analyst\b", r"\banalytics\b",
                       r"\bbusiness\s+(?:intelligence|analyst)\b", r"\bbi\s+(?:analyst|developer)\b"),
-    "data_engineering": (r"\bdata\s+engineer\b", r"\betl\b", r"\bdata\s+pipelines?\b",
+    "data_engineering": (r"مهندس بيانات", r"\bdata\s+engineer\b", r"\betl\b", r"\bdata\s+pipelines?\b",
                          r"\b(?:data\s+)?warehouse\b", r"\bspark\b", r"\banalytics\s+engineer\b"),
-    "devops": (r"\bdevops\b", r"\bsre\b", r"\bsite\s+reliability\b",
+    "devops": (r"\bobservability\b", r"\bdevops\b", r"\bsre\b", r"\bsite\s+reliability\b",
                r"\bplatform\s+engineer\b", r"\bcloud\s+engineer\b",
                r"\binfrastructure\s+engineer\b", r"\bkubernetes\b"),
     "qa": (r"\bqa\b", r"\bquality\s+assurance\b", r"\btest\s+(?:engineer|automation)\b",
            r"\bsdet\b", r"\bautomation\s+engineer\b"),
-    "security": (r"\bsecurity\s+(?:engineer|analyst)\b", r"\bappsec\b", r"\binfosec\b",
+    "security": (r"أمن (?:المعلومات|سيبراني)|الأمن السيبراني", r"\bsecurity\s+(?:engineer|analyst)\b", r"\bappsec\b", r"\binfosec\b",
                  r"\bpenetration\s+tester\b", r"\bcyber\s*security\b"),
-    "embedded": (r"\bembedded\b", r"\bfirmware\b", r"\brtos\b", r"\biot\b",
+    "embedded": (r"\bembedded\b", r"\bfirmware\b", r"\brtos\b", r"\biot\b", r"\blinux kernel engineer\b",
                  r"\bhardware\s+engineer\b"),
     "game": (r"\bgame\s+(?:developer|engineer|programmer)\b", r"\bunity\b",
              r"\bunreal\b", r"\bgameplay\b"),

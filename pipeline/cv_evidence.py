@@ -1,0 +1,210 @@
+"""Recover literal evidence without treating an inferred skill as a CV fact."""
+import re
+from html import unescape
+
+_ALIASES = {
+    "llms": "llm", "powerbi": "power bi", "reactnative": "react native", "springboot": "spring boot",
+    "postgresql": "postgres", "node.js": "nodejs", "react.js": "react",
+    "vue.js": "vue", "next.js": "nextjs", "k8s": "kubernetes",
+    "c sharp": "c#", "golang": "go",
+    "restful": "rest", "gcp": "google cloud",
+}
+_TERMS = set("""
+python postgres docker linux ubuntu java javascript typescript ruby rust scala php kotlin swift
+fastapi django flask spring laravel sql mysql sqlite mongodb redis dynamodb supabase
+react vue angular nodejs nextjs graphql rest express flutter android ios
+pandas numpy spark airflow snowflake dbt kafka databricks lightgbm pytorch tensorflow
+scikit-learn langchain faiss pgvector rag llm huggingface transformers
+aws azure git kubernetes terraform ansible jenkins bash github gitlab pytest selenium playwright
+etl pyspark tableau powerbi oracle elasticsearch swiftui reactnative nestjs angularjs symfony grpc
+nginx prometheus grafana openshift springboot junit sqlalchemy rabbitmq opencv keras cuda
+figma html css embedded firmware verilog matlab cybersecurity c++ c# .net ci/cd
+""".split()) | {
+    "google cloud", "machine learning", "computer vision", "natural language processing",
+    "data engineering", "power bi", "data pipelines", "semantic search", "retrieval augmented generation",
+    "react native", "spring boot", "deep learning", "unit testing", "penetration testing", "ruby on rails",
+}
+_SUPPORTING = {"git", "github", "gitlab", "ci/cd", "rest"}
+_SKILL = re.compile(r"(?<![\w+#])(?:" +
+                    "|".join(map(re.escape, sorted(_TERMS | set(_ALIASES), key=lambda k: (-len(k), k)))) +
+                    r")(?![\w+#])", re.I)
+_DENIAL = re.compile(
+    r"\b(?:no|never|not|without|lack(?:ing|s)?|unfamiliar|haven['’]t|don['’]t|didn['’]t|"
+    r"planning to|plan to|want to|learning to|hope to|interested in learning|aspiring|"
+    r"desired|wanted|not yet|will learn|looking to learn|would like to learn|intend to learn)\b", re.I)
+_ACTION = re.compile(
+    r"\b(?:I build|I develop|built|implemented|created|developed|deployed|maintained|tested|trained|integrated|"
+    r"designed|automated|wrote|optimized|shipped|debugged|delivered|migrated|engineered|"
+    r"programmed|using|utilized|used)\b", re.I)
+_ROLE = re.compile(
+    r"\b(?:develop|build|implement|create|use|using|maintain|design|deploy|train|knowledge|"
+    r"proficiency|experience|familiarity|skills?|requirements?|required|expertise|"
+    r"proficient|software delivery|working with|deliver|write|strong|hands.on|test|integrate)\b", re.I)
+
+
+def skills(s):
+    hits = {m[0].casefold() for m in _SKILL.finditer(s)}
+    if re.search(r"\bGo(?:lang)?\b(?=,|/| and | programming| developer| engineer)", s):
+        hits.add("go")
+    return {_ALIASES.get(term, term) for term in hits}
+
+
+_INDIRECT = re.compile(
+    r"\b(?:(?:our |my )?(?:clients?|customers?|partners?) (?:requires?|uses?|needs?|wanted|asked|used)|"
+    r"(?:our team|the team|my colleagues?|my teammates?) (?:built|developed|used|implemented)|"
+    r"seeking|training in|want to learn|optional|nice to have|preferred)\b", re.I)
+_SKILLS_LIST = re.compile(r"^(?:technical )?(?:skills|technologies|languages|tools|stack)\s*:", re.I)
+
+
+def positive(quote, source):
+    # A literal substring can silently drop "never" at the start of a clause.
+    if not quote or _DENIAL.search(quote):
+        return False
+    # Preserve section boundaries when an excerpt lies on a single line.
+    phrase = " ".join(quote.casefold().split())
+    lines = [" ".join(line.casefold().split()) for line in source.splitlines()]
+    literal = re.compile(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)")
+    body = next((line for line in lines if literal.search(line)), " ".join(lines))
+    occurrence = literal.search(body)
+    if not occurrence:
+        return False
+    i = occurrence.start()
+    left = re.split(r"[.!?;]\s+", body[:i])[-1]
+    right = re.split(r"[.!?;](?:\s+|$)", body[i + len(phrase):])[0]
+    context = left + phrase + ("" if phrase.endswith((".", "!", "?")) else right)
+    return not (_DENIAL.search(context) or _INDIRECT.search(context) or _SKILLS_LIST.match(context))
+
+
+def direct_support(cv_quote, role_quote, cv, body):
+    common = (skills(cv_quote) & skills(role_quote)) - _SUPPORTING
+    return bool(common and not _SKILLS_LIST.match(cv_quote)
+                and positive(cv_quote, cv.partition("=== PUBLIC GITHUB PROJECTS ===")[0])
+                and positive(role_quote, body))
+
+
+def _lines(source, action):
+    for raw in re.split(r"\n|(?<=[.!?])\s+", source):
+        line = raw.strip(" -*•◦")
+        if not (8 <= len(line) <= 170) or _DENIAL.search(line) or _INDIRECT.search(line):
+            continue
+        if re.search(r"https?://|@|\+?\d[\d -]{8,}\d|(?:our (?:customers|clients|partners)|we work |preferred|optional|nice to have)", line, re.I):
+            continue
+        terms = skills(line)
+        if terms:
+            yield line, terms, bool(action.search(line))
+
+
+# Some parsers flatten qualification bullets into one long paragraph. Keep
+# the actual words of each requirement so recovered evidence stays quotable.
+_ROLE_BREAK = re.compile(
+    r"(?i:(?<!\bno)(?<!\bnot)(?<!\bwithout))\s+(?=(?:Experience (?:with|in|using)|Professional or academic|Confidence to|"
+    r"Track record of|Proficiency in|Strong|Ability to|Excellent|Knowledge of|"
+    r"Familiarity with|Exceptional|Undergraduate|Personal projects|Passion for|"
+    r"Professional written|Nice[- ]to[- ]have|Additional skills|What we|We offer)\b)")
+# A preferred distribution narrows a preference, not the requirement to use Linux.
+_LINUX_PREFERENCE = re.compile(r"(?<=Linux) \((?:Debian|Ubuntu)(?: or (?:Debian|Ubuntu))? preferred\)", re.I)
+
+
+def _duties(body):
+    from pipeline.core_match import _OPTIONAL_SECTION, _SECTION_END
+
+    # Preserve required sections after a preference list and never combine
+    # excerpts from opposite sides of a removed section.
+    optional = False
+    headings = rf"({_OPTIONAL_SECTION.pattern}|{_SECTION_END.pattern})"
+    for section in re.split(headings, unescape(body), flags=re.I):
+        if _OPTIONAL_SECTION.fullmatch(section.casefold()):
+            optional = True
+        elif _SECTION_END.fullmatch(section.casefold()):
+            optional = False
+        elif not optional:
+            section = re.sub(r"[ \t]+", " ", section)
+            lines = _ROLE_BREAK.sub("\n", _LINUX_PREFERENCE.sub("\n", section))
+            for quote, terms, duty in _lines(lines, _ROLE):
+                if duty:
+                    yield quote, terms
+
+
+_CATEGORY = re.compile(r"^(?:programming|engineering|frameworks|languages|tools|ml|llm apps)\s*:?\s+", re.I)
+
+
+def _cv_lines(cv):
+    """Pair a project's technology line with the adjacent work bullet only."""
+    for quote, terms, action in _lines(cv, _ACTION):
+        if action or _SKILLS_LIST.match(quote):
+            yield quote, terms, action
+    lines = cv.splitlines()
+    in_skills = False
+    for i, line in enumerate(lines):
+        line = line.strip()
+        if line.casefold() in {"technical skills", "skills"}:
+            in_skills = True
+            continue
+        if not line or len(line) > 170 or not skills(line):
+            in_skills = False
+            continue
+        if in_skills and _CATEGORY.match(line) and positive(line, cv):
+            # Secondary evidence only. Never display a skill list as work.
+            yield line, skills(line), False
+            continue
+        in_skills = False
+        if i + 1 == len(lines) or len(skills(line)) < 2:
+            continue
+        if not all(_SKILL.fullmatch(token.strip()) for token in line.split(",")):
+            continue
+        work = lines[i + 1].strip()
+        quote = line + " " + work
+        bullet = re.match(r"^[•◦*-]\s+(.+)", work)
+        if not bullet or len(quote) > 170 or re.search(r"https?://|@|\d{8,}", work):
+            continue
+        describes_work = _ACTION.match(bullet[1]) or re.match(r"(?:Answers|Ranks|Analyzes|Processes|Extracts)\b", bullet[1])
+        if describes_work and positive(quote, cv):
+            yield quote, skills(line), True
+
+
+def recover(cv, body, cv_hint, role_hint):
+    """Require two distinct technologies and an action in both documents.
+
+    Accept the second technology from an explicit CV skills list, but always
+    display a project or work excerpt. Reject fabricated technical hints.
+    """
+    cv = cv.partition("=== PUBLIC GITHUB PROJECTS ===")[0]
+    if not cv or not body or _DENIAL.search(cv_hint) or _DENIAL.search(role_hint):
+        return "", ""
+    if skills(cv_hint) - skills(cv) or skills(role_hint) - skills(body):
+        return "", ""
+    cv_lines = list(_cv_lines(cv))
+    roles = list(_duties(body))
+    cv_terms = set().union(*(terms for _, terms, _ in cv_lines))
+    # Alternatives within a single clause supply one signal. Two distinct
+    # requirements (e.g. language and operating system) can both offer choices.
+    groups = set()
+    for role, requested in roles:
+        # "Python or Java and have built systems with LLMs" has a
+        # language choice plus a distinct work requirement. Preserve
+        # alternatives within each clause and quote the original text.
+        clauses = re.split(
+            r"\s+and\s+(?=(?:you\s+)?(?:have|has)\s+(?:built|used|developed|deployed|implemented)\b)",
+            role, flags=re.I,
+        )
+        for clause in clauses:
+            common = (cv_terms & requested & skills(clause)) - _SUPPORTING
+            if re.search(r"\b(?:or|one of)\b", clause, re.I):
+                if common:
+                    groups.add(frozenset(common))
+            else:
+                groups.update(frozenset([term]) for term in common)
+    if not any(a.isdisjoint(b) for a in groups for b in groups):
+        return "", ""
+    candidates = []
+    for snippet, terms, action in cv_lines:
+        if not action:
+            continue
+        for role, requested in roles:
+            shared = terms & requested
+            if shared - _SUPPORTING:
+                candidates.append((len(shared), snippet, role))
+    if not candidates:
+        return "", ""
+    _, cv_quote, role_quote = max(candidates, key=lambda item: item[0])
+    return cv_quote, role_quote

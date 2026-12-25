@@ -21,7 +21,7 @@ Public API endpoints used:
   Ashby:       GET https://api.ashbyhq.com/posting-api/job-board/{token}?includeCompensation=true
   Workday:     POST https://{tenant}.{cluster}.myworkdayjobs.com/wday/cxs/{tenant}/{site}/jobs
                (token is encoded as "tenant|cluster|site" — see _parse_workday_token)
-  FactorialHR: GET https://api.factorialhr.com/resources/atsapi/v1/jobs?slug={token}
+  FactorialHR: public tenant board at https://{token}.factorial.com/
                (used by many EU SMBs incl. Palestinian Innotech)
 
 Jina Reader fallback (Wave 2):
@@ -99,9 +99,20 @@ _ATS_DETECTORS = [
     ("workable",   re.compile(r"workable\.com/(?:n/)?([a-zA-Z0-9\-_]+)/jobs",                          re.IGNORECASE)),
     ("bamboohr",   re.compile(r"([a-zA-Z0-9\-_]+)\.bamboohr\.com",                                     re.IGNORECASE)),
     ("smartrecruiters", re.compile(r"careers\.smartrecruiters\.com/([a-zA-Z0-9\-_]+)",                 re.IGNORECASE)),
-    # FactorialHR — common among EU SMBs. URL form: {slug}.factorialhr.com[/...]
-    ("factorialhr", re.compile(r"([a-zA-Z0-9\-_]+)\.factorialhr\.com",                                  re.IGNORECASE)),
 ]
+
+
+def _factorial_tenant(url):
+    """Only tenant board links, never asset URLs or a platform-wide hostname."""
+    match = re.fullmatch(
+        r"https://([a-z0-9][a-z0-9-]{0,62})\.factorial(?:hr)?\.com"
+        r"(?:/|/job_posting/[\w-]+/?)?(?:[?#].*)?", str(url), re.I,
+    )
+    if match:
+        token = match[1].lower()
+        if token not in {"www", "api", "cdn", "app", "static", "assets", "help", "support"}:
+            return token
+    return None
 
 # Workday URLs look like `{tenant}.wd{N}.myworkdayjobs.com/{lang}/{site}` (optional
 # lang segment). We need all three pieces — tenant, cluster, site — so we handle
@@ -152,20 +163,33 @@ def detect_ats_from_html(html):
         m = pattern.search(html)
         if m:
             return (ats_name, m.group(1))
+    if "factorial" in html.lower():
+        from bs4 import BeautifulSoup
+        soup = BeautifulSoup(html, "html.parser")
+        tenants = {_factorial_tenant(a.get("href") or a.get("src"))
+                   for a in soup.select("a[href], iframe[src]")}
+        tenants.discard(None)
+        if len(tenants) == 1:
+            return "factorialhr", tenants.pop()
     return (None, None)
 
 
-def fetch_careers_page(url):
+def fetch_careers_page(url, *, health=None):
     """One-shot HTTP GET of the careers page. Returns body text or empty string."""
     if not url:
         return ""
     import requests  # lazy — keeps imports cheap for tests that don't need HTTP
+    from pipeline.board_health import BoardHealth
+    report = BoardHealth("careers", health)
     try:
         r = requests.get(url, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT})
-        if r.status_code == 200:
+        if report.accepted(r) and r.text.strip():
             return r.text
-    except Exception as e:
-        logger.warning("ATS detect: fetch failed for %s: %s", url, str(e)[:120])
+        if r.status_code == 200:
+            report.counts["unsupported"] += 1
+    except Exception:
+        report.counts["failed"] += 1
+    report.finish([])
     return ""
 
 
@@ -202,7 +226,7 @@ def _normalize_job(title, company, location, job_url, description, date_posted, 
     }
 
 
-def fetch_greenhouse_jobs(token, company_name):
+def fetch_greenhouse_jobs(token, company_name, *, reader=None):
     """https://boards-api.greenhouse.io/v1/boards/{token}/jobs?content=true (public, no auth).
 
     The `content=true` query param makes Greenhouse inline each job's full
@@ -210,6 +234,8 @@ def fetch_greenhouse_jobs(token, company_name):
     """
     import requests
     url = f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs?content=true"
+    if reader is not None:
+        return reader(url, parse_greenhouse_payload, company_name, "greenhouse")
     try:
         r = requests.get(url, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT})
         r.raise_for_status()
@@ -245,7 +271,7 @@ def parse_greenhouse_payload(payload, company_name):
             description=_clean_greenhouse_content(j.get("content", "")),
             description_completeness="full",
             job_type=advertised_job_type(employment),
-            date_posted=j.get("updated_at", "") or j.get("first_published", ""),
+            date_posted=j.get("first_published") or "",
         ))
     return out
 
@@ -263,10 +289,12 @@ def _clean_greenhouse_content(content):
     return clean_description(_html.unescape(content))
 
 
-def fetch_lever_jobs(token, company_name):
+def fetch_lever_jobs(token, company_name, *, reader=None):
     """https://api.lever.co/v0/postings/{token}?mode=json (public, no auth)."""
     import requests
     url = f"https://api.lever.co/v0/postings/{token}?mode=json"
+    if reader is not None:
+        return reader(url, parse_lever_payload, company_name, "lever")
     try:
         r = requests.get(url, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT})
         r.raise_for_status()
@@ -299,7 +327,20 @@ def parse_lever_payload(payload, company_name):
             description="\n".join(filter(None, sections)),
             description_completeness="full",
             date_posted=_lever_ms_to_iso(j.get("createdAt")),
+            job_type=advertised_job_type(cats.get("commitment")),
         ))
+        # Some Lever boards advertise a global label alongside a finite
+        # list of countries. Preserve any narrower locations for review.
+        locations = cats.get("allLocations")
+        if isinstance(locations, list):
+            others = [x.strip() for x in locations if isinstance(x, str) and x.strip()
+                      and x.strip().casefold() != out[-1]["location"].strip().casefold()]
+            if others:
+                out[-1]["secondary_locations"] = others
+        valid_locations = locations is None or (isinstance(locations, list)
+                                                and all(isinstance(x, str) and x.strip() for x in locations))
+        if j.get("workplaceType") == "remote" and valid_locations:
+            out[-1]["is_remote"] = True
     return out
 
 
@@ -350,10 +391,12 @@ def parse_workable_payload(payload, company_name, token=""):
     return out
 
 
-def fetch_ashby_jobs(token, company_name):
+def fetch_ashby_jobs(token, company_name, *, reader=None):
     """https://api.ashbyhq.com/posting-api/job-board/{token}?includeCompensation=true (public, no auth)."""
     import requests
     url = f"https://api.ashbyhq.com/posting-api/job-board/{token}?includeCompensation=true"
+    if reader is not None:
+        return reader(url, parse_ashby_payload, company_name, "ashby")
     try:
         r = requests.get(url, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT})
         r.raise_for_status()
@@ -389,9 +432,18 @@ def parse_ashby_payload(payload, company_name):
             job_url=j.get("jobUrl", "") or j.get("applyUrl", ""),
             description=j.get("descriptionPlain", "") or j.get("descriptionHtml", "") or "",
             description_completeness="full",
-            date_posted=j.get("publishedAt", "") or j.get("updatedAt", ""),
+            date_posted=j.get("publishedAt") or "",
             job_type=advertised_job_type(j.get("employmentType")),
         ))
+        places = []
+        for item in j.get("secondaryLocations") or []:
+            place = item.get("location") or item.get("name") if isinstance(item, dict) else item
+            if isinstance(place, str) and place.strip():
+                places.append(place.strip())
+        if places:
+            out[-1]["secondary_locations"] = places
+        if j.get("isRemote") is True and j.get("workplaceType") in ("Remote", None):
+            out[-1]["is_remote"] = True
     return out
 
 
@@ -454,24 +506,187 @@ def parse_workday_payload(payload, company_name, tenant="", cluster="", site="")
     return out
 
 
-def fetch_factorialhr_jobs(token, company_name):
-    """https://api.factorialhr.com/resources/atsapi/v1/jobs?slug={token}.
+def _factorial_posting(page, slug, url, company):
+    """Require one role body and a live apply link for this exact requisition."""
+    from pipeline.core_posting import clean_description, source_description
 
-    Public endpoint, no auth. Many EU SMBs use FactorialHR — including the
-    Palestinian company Innotech we kept getting ghost-listings for. Hitting
-    the live API instead of scraping the indexed HTML kills the stale-listing
-    problem because the endpoint only returns currently-open positions.
-    """
+    titles = page.select("h1")
+    bodies = page.select("div.styledText")
+    if (len(titles) != 1 or len(bodies) != 1
+            or not page.find("a", href=f"/apply/{slug}")):
+        return None
+    metadata = [item.get_text(" ", strip=True) for item in page.select("li.flex")
+                if bodies[0] not in item.parents]
+    location = next((item for item in metadata if re.search(
+        r"\b(?:Ramallah|Nablus|Palestine|Gaza|Hebron|Jenin|Bethlehem|Jerusalem)\b", item, re.I)), "")
+    types = {kind for value in metadata if (kind := advertised_job_type(value))}
+    job = _normalize_job(titles[0].get_text(" ", strip=True), company, location, url,
+                         clean_description(str(bodies[0])), "", types.pop() if len(types) == 1 else None,
+                         "full")
+    job["source"] = "ats_factorial"
+    if job["title"] and source_description(job).quality == "source":
+        return job
+    return None
+
+
+def _factorial_links(board, base):
+    pattern = re.compile(rf"(?:{re.escape(base)}|/)job_posting/([\w-]+-\d+)/?")
+    for link in board.select("a[href]"):
+        if match := pattern.fullmatch(link["href"]):
+            yield f"{base}job_posting/{match[1]}", match[1]
+
+
+def _birdie_links(board, base):
+    for link in board.select("a[href]"):
+        match = re.fullmatch(r"(?:https://www\.birdie-mena\.com)?/careers/([\w-]+)/?", link["href"])
+        labels = list(link.stripped_strings)
+        if match and len(labels) >= 2 and labels[0] == "OPEN":
+            yield f"{base}/{match[1]}", labels[1]
+
+
+def _birdie_posting(page, title, url, company):
+    from pipeline.core_posting import clean_description
+
+    sections = page.select("main .career")
+    if len(sections) != 1:
+        return None
+    section = sections[0]
+    heading = section.select_one("h1")
+    if (not heading or heading.get_text(" ", strip=True) != title
+            or next(section.stripped_strings, "") != "OPEN"
+            or not page.find("link", rel="canonical", href=url)):
+        return None
+    body = clean_description(str(section))
+    if "Responsibilities" not in body or not re.search(r"Qualifications|Requirements", body):
+        return None
+    job = _normalize_job(title, company, "", url, body, "",
+                         advertised_job_type(list(section.stripped_strings)[1]),
+                         "full")
+    job["source"] = "ats_birdie"
+    return job
+
+
+def _klinico_links(board, base):
+    for link in board.select("a[href]"):
+        match = re.fullmatch(r"/careers/([a-z0-9-]+)/?", link["href"])
+        title = link.select_one("h2")
+        if match and title and title.get_text(strip=True):
+            yield f"{base}/{match[1]}", title.get_text(" ", strip=True)
+
+
+def _klinico_posting(page, title, url, company):
+    """Keep the hiring criteria and their section headings, omit form fields."""
+    articles = page.select("main article")
+    if len(articles) != 1 or not page.find("link", rel="canonical", href=url.replace("://www.", "://")):
+        return None
+    article = articles[0]
+    headings = article.select("h1")
+    if (len(headings) != 1 or headings[0].get_text(" ", strip=True) != title
+            or not article.select_one("section form")
+            or not any(h.get_text(" ", strip=True) == "You probably fit if" for h in article.select("h2"))):
+        return None
+    for form in article.select("section:has(form)"):
+        form.decompose()
+    location = next((s for s in article.stripped_strings if re.fullmatch(
+        r"Ramallah(?:,? or remote(?: within [^.!?]{1,60})?)?", s, re.I)), "")
+    kind = "internship" if re.search(r"\bintern(?:ship)?\b", title, re.I) else None
+    job = _normalize_job(title, company, location, url, article.get_text("\n", strip=True), "", kind, "full")
+    job["source"] = "ats_klinico"
+    return job
+
+
+def _harri_links(board, base):
+    for link in board.select("a[href]"):
+        match = re.fullmatch(r"(?:https://harri\.com)?/careers_palestine/job/((\d+)-[\w-]+)", link["href"])
+        if match:
+            yield f"{base}/job/{match[1]}", match[2]
+
+
+def _harri_posting(page, job_id, url, company):
+    from pipeline.core_jobsps import parse_jobposting_ld
+    from pipeline.core_posting import job_postings
+
+    records = list(job_postings(page))
+    if len(records) != 1 or not page.find("link", rel="canonical", href=url):
+        return None
+    record = records[0]
+    org = record.get("hiringOrganization")
+    if not isinstance(org, dict) or org.get("sameAs") != "https://harri.com/careers_palestine":
+        return None
+    job = parse_jobposting_ld(str(page), url, 60, expected_id=job_id, source="ats_harri")
+    if job:
+        for key in ("experienceRequirements", "skills"):
+            value = record.get(key)
+            if isinstance(value, str) and value not in job["description"]:
+                job["description"] += f"\n{key}: {value}"
+    return job
+
+
+_DIRECT_BOARDS = {
+    "https://www.klinico.co/careers": ("klinico", _klinico_links, _klinico_posting),
+    "https://www.birdie-mena.com/careers": ("birdie", _birdie_links, _birdie_posting),
+    "https://harri.com/careers_palestine": ("harri", _harri_links, _harri_posting),
+}
+
+
+def _direct_jobs(base, company_name, report, discover, parse):
+    """Only follow exact employer requisitions, with per-board limits."""
     import requests
-    url = f"https://api.factorialhr.com/resources/atsapi/v1/jobs?slug={token}"
-    try:
-        r = requests.get(url, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
-        r.raise_for_status()
-        payload = r.json()
-    except Exception as e:
-        logger.warning("ATS factorialhr: %s fetch failed: %s", company_name, str(e)[:120])
-        return []
-    return parse_factorialhr_payload(payload, company_name, token=token)
+    from bs4 import BeautifulSoup
+    from pipeline.core_posting import source_description
+
+    def read(url):
+        try:
+            response = requests.get(url, headers={"User-Agent": USER_AGENT},
+                                    timeout=HTTP_TIMEOUT, allow_redirects=False)
+        except requests.RequestException:
+            report.counts["failed"] += 1
+            return None
+        if report.accepted(response):
+            return BeautifulSoup(response.text, "html.parser")
+        return None
+
+    deadline = time.monotonic() + 30
+    board = read(base)
+    if board is None:
+        return report.finish([])
+    links = dict(discover(board, base))
+    report.counts["discovered"] = len(links)
+    if not links and not re.search(r"\bno (?:open positions|job openings|vacancies)\b",
+                                   board.get_text(" ", strip=True), re.I):
+        report.counts["unsupported"] += 1
+    jobs = []
+    for index, (url, key) in enumerate(links.items()):
+        if report.stop:
+            break
+        if index >= 20 or time.monotonic() >= deadline:
+            report.counts["limited"] += len(links) - index
+            break
+        page = read(url)
+        if page is None:
+            continue
+        try:
+            job = parse(page, key, url, company_name)
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError):
+            report.counts["unsupported"] += 1
+            continue
+        if job and source_description(job).quality == "source":
+            jobs.append(job)
+        else:
+            report.counts["unsupported"] += 1
+    return report.finish(jobs)
+
+
+def fetch_factorialhr_jobs(token, company_name, *, health=None):
+    """Read the public tenant board directly. The old API returns 404."""
+    from pipeline.board_health import BoardHealth
+
+    report = BoardHealth("factorial", health)
+    base = f"https://{token}.factorial.com/"
+    if not token or _factorial_tenant(base) != token:
+        report.counts["unsupported"] += 1
+        return report.finish([])
+    return _direct_jobs(base, company_name, report, _factorial_links, _factorial_posting)
 
 
 def parse_factorialhr_payload(payload, company_name, token=""):
@@ -765,8 +980,10 @@ def extract_text_from_html(html):
     try:
         from bs4 import BeautifulSoup
         soup = BeautifulSoup(html, "html.parser")
-        for tag in soup(["script", "style", "noscript", "svg"]):
+        for tag in soup(["script", "style", "noscript", "svg", "select"]):
             tag.decompose()
+        for item in soup.select("[data-common--options-widget-target], [data-faceted-search-count], nav, footer"):
+            item.decompose()
         text = soup.get_text(separator=" ")
     except Exception as e:
         logger.warning("BS4 extraction failed: %s", str(e)[:120])
@@ -850,11 +1067,18 @@ def _gemini_structure_jobs(text_content, careers_url, company_name, gemini_api_k
     try:
         from google import genai                   # lazy — keeps QA imports cheap
         from pipeline.core_llm import throttle_gemini  # share the Gemini 15-RPM budget
-        client = genai.Client(api_key=gemini_api_key)
+        # Bound a slow page extraction so other employers keep their turn.
+        client = genai.Client(api_key=gemini_api_key, http_options={
+            "timeout": 20_000, "retry_options": {"attempts": 1},
+        })
         # Pace this on the SAME per-account bucket as the verdict path, so the
         # two Flash Lite paths never burst the shared per-minute limit between them.
         throttle_gemini(gemini_api_key)
-        response = client.models.generate_content(model=model, contents=prompt)
+        from pipeline.review_dispatch import active, contact_free, public_call
+        if active():
+            prompt = contact_free(prompt)
+        response = public_call("public_text", model, prompt,
+            lambda: client.models.generate_content(model=model, contents=prompt))
         text = getattr(response, "text", "") or ""
         # Tally this call into the usage tracker. These careers-page extraction
         # calls were previously invisible to the dashboard — they're the bulk of
@@ -959,8 +1183,52 @@ def _itg_openings(html, careers_url, company):
     return jobs
 
 
+def _employer_board(html, careers_url, company):
+    """Read only explicit role links on known boards. None means unknown layout."""
+    from bs4 import BeautifulSoup
+    from urllib.parse import urljoin, urlsplit
+
+    base = careers_url.rstrip("/")
+    teamtailor = base == "https://foothill.na.teamtailor.com/jobs"
+    vatrin = base == "https://vatrin.app/en/careers"
+    if not html or not (teamtailor or vatrin):
+        return None
+    soup = BeautifulSoup(html, "html.parser")
+    jobs = {}
+    for link in soup.select("a[href]"):
+        try:
+            url = urljoin(base, link["href"])
+            target = urlsplit(url)
+        except ValueError:
+            continue
+        if target.scheme != "https" or target.netloc != urlsplit(base).netloc:
+            continue
+        if teamtailor and re.fullmatch(r"/jobs/\d+[-\w]*/?", target.path):
+            title = link.select_one("[data-job-title], h2, h3, .job-title") or link
+            name = next(title.stripped_strings, "")
+        elif vatrin and re.fullmatch(r"/careers/[a-z0-9-]+/?", target.path):
+            name = next(link.stripped_strings, "")
+        else:
+            continue
+        if len(name) < 5 or len(name) > 140:
+            continue
+        job = _normalize_job(name, company, "", url, "", "")
+        job.update(source="careers_summary")
+        jobs[url] = job
+    if jobs:
+        return list(jobs.values())
+    if any(re.fullmatch(r"no (?:open positions right now|available jobs)[.!]?",
+                        h.get_text(" ", strip=True), re.I) for h in soup.select("h1,h2,h3")):
+        return []
+    return None
+
+
+_KNOWN_CAREERS = {"https://www.itgsoftware.com/careers", "https://itgsoftware.com/careers",
+                  "https://foothill.na.teamtailor.com/jobs", "https://vatrin.app/en/careers"}
+
+
 def extract_jobs_from_careers_page(careers_url, company_name, gemini_api_key,
-                                   html=None, model="gemini-3.1-flash-lite"):
+                                   html=None, model="gemini-3.1-flash-lite", *, health=None):
     """Two-tier fallback for careers pages with no detectable ATS.
 
     Tier 1: BeautifulSoup extract on the supplied `html` (or freshly fetched if
@@ -975,7 +1243,7 @@ def extract_jobs_from_careers_page(careers_url, company_name, gemini_api_key,
     day reuse the result instead of re-calling Gemini — even an empty result is
     cached, since a page with no openings is the common case for small companies.
     """
-    if not careers_url or not gemini_api_key:
+    if not careers_url or not (gemini_api_key or careers_url.rstrip("/") in _KNOWN_CAREERS):
         return []
 
     cached = careers_cache_get(careers_url)
@@ -987,14 +1255,23 @@ def extract_jobs_from_careers_page(careers_url, company_name, gemini_api_key,
         return [{"source": "careers_summary", **job} for job in cached]
 
     if html is None:
-        html = fetch_careers_page(careers_url)
+        html = fetch_careers_page(careers_url, health=health)
+    if not html:
+        # Never route a denial or transport failure through the rendering proxy.
+        return []
 
+    jobs = _employer_board(html, careers_url, company_name)
+    if jobs is not None:
+        careers_cache_set(careers_url, jobs)
+        return jobs
     jobs = []
-    if html and careers_url.rstrip("/") == "https://www.itgsoftware.com/careers":
+    if careers_url.rstrip("/") in {"https://www.itgsoftware.com/careers", "https://itgsoftware.com/careers"}:
         jobs = _itg_openings(html, careers_url, company_name)
         if jobs:
             careers_cache_set(careers_url, jobs)
             return jobs
+    if not gemini_api_key:
+        return []
     bs_text = extract_text_from_html(html)
     if len(bs_text) >= BS_MIN_USEFUL_CHARS:
         jobs = _gemini_structure_jobs(bs_text, careers_url, company_name, gemini_api_key,
@@ -1075,7 +1352,7 @@ def _asal_openings(company):
 
 
 def get_jobs_for_company(company_name, careers_url, cache=None,
-                         gemini_api_key=None, jina_fallback=False):
+                         gemini_api_key=None, jina_fallback=False, *, health=None):
     """Detect (if needed) the ATS for one company and return its current jobs.
 
     Returns a list of normalized job dicts. Empty list if no ATS detected,
@@ -1089,12 +1366,33 @@ def get_jobs_for_company(company_name, careers_url, cache=None,
     Side effect: when this triggers a fresh detection, the cache is updated
     in memory. Callers should `cache.save()` once at the end of the run.
     """
-    if str(careers_url).rstrip("/") == "https://careers.asaltech.com":
+    base = str(careers_url).rstrip("/")
+    from pipeline.palestine_employers import DIRECT, MONITORS, monitor
+    if careers_url in MONITORS:
+        return monitor(careers_url, company_name, health)
+    if careers_url in DIRECT:
+        from pipeline.board_health import BoardHealth
+        name, discover, parse = DIRECT[careers_url]
+        return _direct_jobs(careers_url, company_name, BoardHealth(name, health), discover, parse)
+    if base in _DIRECT_BOARDS:
+        from pipeline.board_health import BoardHealth
+        name, discover, parse = _DIRECT_BOARDS[base]
+        return _direct_jobs(base, company_name, BoardHealth(name, health), discover, parse)
+    if base == "https://careers.asaltech.com":
         openings = _asal_openings(company_name)
         if openings is not None:
             return openings
     cache = cache if cache is not None else AtsCache()
     cached = cache.get(company_name)
+    # The workbook still contains the legacy board address. Prefer its
+    # trusted tenant over a cached miss or a stale asset-host detection.
+    tenant = _factorial_tenant(careers_url)
+    if tenant:
+        cache.set(company_name, "factorialhr", tenant)
+        return fetch_factorialhr_jobs(tenant, company_name, health=health)
+    if cached and cached.get("ats") == "factorialhr" and not _factorial_tenant(
+            f"https://{cached.get('token')}.factorial.com/"):
+        cached = None
 
     if cached and cached.get("ats") and cached.get("token"):
         ats = cached["ats"]; token = cached["token"]
@@ -1102,11 +1400,15 @@ def get_jobs_for_company(company_name, careers_url, cache=None,
         # We tried before and found no ATS. The custom-page fallback still runs
         # because pages legitimately gain new postings between runs. No cached
         # HTML, so the tiered extractor will fetch fresh.
-        if jina_fallback and gemini_api_key:
-            return extract_jobs_from_careers_page(careers_url, company_name, gemini_api_key)
+        if (jina_fallback and gemini_api_key) or base in _KNOWN_CAREERS:
+            return extract_jobs_from_careers_page(careers_url, company_name,
+                                                   gemini_api_key if jina_fallback else None,
+                                                   health=health)
         return []
     else:
-        html = fetch_careers_page(careers_url)
+        html = fetch_careers_page(careers_url, health=health)
+        if not html:
+            return []
         ats, token = detect_ats_from_html(html)
         cache.set(company_name, ats, token)
         if not ats:
@@ -1116,8 +1418,10 @@ def get_jobs_for_company(company_name, careers_url, cache=None,
                 logger.info("ATS not detected for %s", company_name)
             # Pass the already-fetched HTML so Tier 1 (BS4) is free of an
             # extra HTTP call. Tier 2 (Jina) only fires for true SPAs.
-            if jina_fallback and gemini_api_key:
-                return extract_jobs_from_careers_page(careers_url, company_name, gemini_api_key, html=html)
+            if (jina_fallback and gemini_api_key) or base in _KNOWN_CAREERS:
+                return extract_jobs_from_careers_page(careers_url, company_name,
+                                                       gemini_api_key if jina_fallback else None,
+                                                       html=html, health=health)
             return []
         logger.info("ATS detected for %s: %s/%s", company_name, ats, token)
 

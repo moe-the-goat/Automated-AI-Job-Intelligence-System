@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import re
 import time
+from urllib.parse import quote
 
 import requests
 import pandas as pd
@@ -166,22 +167,83 @@ def _himalayas_page(url):
         return pd.DataFrame()
 
 
+def _palestine_hiring_signals(rows):
+    """An explicit PS listing by the same board tenant can support a lead only."""
+    def tenant(row):
+        match = re.match(r"https://himalayas\.app/companies/([a-z0-9-]+)/jobs/[^/?]+", str(row.get("job_url")))
+        return (match[1], str(row["company"]).strip().casefold()) if match and row.get("company") else None
+
+    published = {}
+    for row in rows:
+        key = tenant(row)
+        if key and "Palestine" in {x.strip() for x in str(row.get("hiring_scope")).split(",")}:
+            published[key] = row["job_url"]
+    for row in rows:
+        other = published.get(tenant(row))
+        if other and not row["hiring_scope"] and other.split("?")[0] != row["job_url"].split("?")[0]:
+            row["palestine_board_reference"] = other
+    return pd.DataFrame(rows)
+
+
 def fetch_himalayas_jobs(limit=100):
     """Keep the general feed and add a Palestine + worldwide engineering search.
 
-    Both public endpoints cap each page at 20. A search hit is discovery only.
+    Each page caps at 20. A dedicated junior page avoids a senior-heavy first
+    page crowding out early-career roles. A search hit is discovery only.
     Every user still needs independent evidence of workplace eligibility.
     """
     base = "https://himalayas.app/jobs/api"
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         pages = list(pool.map(_himalayas_page, [
+            f"{base}/search?country=PS&sort=recent&q=engineer&seniority=Entry-level",
             f"{base}/search?country=PS&q=engineer&sort=recent",
             f"{base}?limit={min(limit, 20)}",
+            f"{base}/search?country=PS&q=developer&sort=recent&seniority=Entry-level",
+            f"{base}/search?country=PS&q=data&sort=recent&seniority=Entry-level",
+            f"{base}/search?country=PS&q=junior&sort=recent",
         ]))
-    merged = pd.concat(pages, ignore_index=True)
+    # Preserve the original feed order. Supplemental keyword searches return
+    # unrelated sales and operations jobs, so screen them before embedding.
+    from pipeline.core_posting import source_description
+    from pipeline.core_shortlist import candidate_path_matches
+    from pipeline.region_weighting import PATH_LABELS
+
+    def relevant(row):
+        description = source_description(row)
+        body = description.body if description.quality == "source" else ""
+        return bool(candidate_path_matches(row.get("title"), body, PATH_LABELS))
+
+    expanded = [row for page in pages[3:] for row in page.to_dict("records") if relevant(row)]
+    merged = pd.concat([*pages[:3], pd.DataFrame(expanded)], ignore_index=True)
     if merged.empty:
         return merged
-    return merged.drop_duplicates("job_url").head(limit).reset_index(drop=True)
+    # An exact listing can appear as an excerpt on the search page and as
+    # full text on the general feed. Never borrow text across hiring scopes.
+    by_url = {}
+    for row in merged.to_dict("records"):
+        key = row["job_url"]
+        first = by_url.setdefault(key, row)
+        if first is row or not key:
+            continue
+        if all(first[field] == row[field] for field in ("title", "company", "hiring_scope", "date_posted")):
+            if source_description(first).quality != "source" and source_description(row).quality == "source":
+                first.update(description=row["description"], description_completeness="full")
+
+    rows = list(by_url.values())
+    if len(rows) > limit:
+        # Supplemental junior results come last. Rescue relevant entry roles
+        # under the cap, keeping the normal order when all candidates fit.
+        def priority(row):
+            if not re.search(r"\b(?:junior|entry[- ]level|graduate|intern(?:ship)?|trainee)\b",
+                             row.get("title") or "", re.I) or not relevant(row):
+                return 2
+            scope = {country.strip().casefold() for country in row["hiring_scope"].split(",")}
+            if scope & {"palestine", "worldwide", "global"}:
+                return 0
+            return 1 if not row["hiring_scope"] else 2
+
+        rows.sort(key=priority)
+    return _palestine_hiring_signals(rows[:limit])
 
 
 def parse_himalayas_payload(payload):
@@ -216,36 +278,275 @@ def parse_himalayas_payload(payload):
     return pd.DataFrame(parsed)
 
 
-def fetch_international_employer_jobs():
-    """Direct employer boards add coverage independently of scraped aggregators."""
-    from pipeline.core_ats import fetch_ashby_jobs, fetch_greenhouse_jobs
+# Public ATS boards with cross-border hiring on individual roles.
+# One board request per shared collection, no detail scraping or extra model calls.
+_INTERNATIONAL_BOARDS = {
+    "Resonance": "Resonance",
+    "stratos": "STRATOS Technologies",
+    "refractal": "Refractal",
+    "seamflow": "Seamflow",
+    "railway": "Railway",
+    "goaly": "Goaly",
+    "cartesia": "Cartesia",
+    "andromedasurgical": "Andromeda Surgical",
+    "fal-ai": "fal",
+    "superpower": "Superpower",
+    "wayve": "Wayve",
+    "frontier-health": "Frontier Health",
+    "dulo-technologies": "Dulo Technologies",
+    "Agave": "Agave",
+    "riplo": "Riplo",
+    "sequence": "Sequence",
+    "callosum": "Callosum",
+    "conduct": "Conduct",
+    "reflectionai": "Reflection AI",
+    "periodic-labs": "Periodic Labs",
+    "simplestudy": "SimpleStudy",
+    "sim": "Sim",
+    "ThinkingMachines": "Thinking Machines Lab",
+    "Applied Compute": "Applied Compute",
+    "dedalus-labs": "Dedalus Labs",
+    "merciv": "Merciv",
+    "Gray Swan AI": "Gray Swan AI",
+    "makermaker.ai": "MakerMaker",
+    "parallel": "Parallel",
+    "inferact": "Inferact",
+    "sonder": "Sonder",
+    "cotidal": "Cotidal",
+    "elorian-ai-inc": "Elorian AI",
+    "metaview": "Metaview",
+    "openart": "OpenArt",
+    "Preference-Model": "Preference Model",
+    "kos.ai": "KOS AI",
+    "NewOrbit": "NewOrbit Space",
+    "Fab2": "fab2",
+    "tavi": "Tavi",
+    "thundercompute": "Thunder Compute",
+    "reactor": "Reactor",
+    "PrimeIntellect": "Prime Intellect",
+    "bespokelabs": "Bespoke Labs",
+    "orpex": "Orpex",
+    "scoreplay": "ScorePlay",
+    "ankar": "Ankar",
+    "tryroam": "Roam",
+    "enactintelligence": "Enact Intelligence",
+}
 
-    boards = [
+_GREENHOUSE_BOARDS = {
+    "nuancelabs": "Nuance Labs",
+    "thealleninstitute": "Allen Institute for AI",
+    "cobblestoneenergy": "Cobblestone Energy",
+    "riverai": "River AI",
+    "flexport": "Flexport",
+    "monzo": "Monzo",
+    "chowbus": "Chowbus",
+    "integratedbiosciencesinc": "Integrated Biosciences",
+    "zeals": "ZEALS",
+    "appier": "Appier",
+    "paypay": "PayPay",
+    "verve": "Verve",
+    "gsacapital": "GSA Capital",
+    "haizelabs": "Haize Labs",
+}
+
+_LEVER_BOARDS = {
+    "woven-by-toyota": "Woven by Toyota",
+    "collabora": "Collabora",
+    "vrchat": "VRChat",
+    "futureof-life": "Future of Life Institute",
+    "mujininc": "Mujin",
+}
+
+
+def _international_url(token):
+    board = re.escape(quote(token, safe=""))
+    if token in _GREENHOUSE_BOARDS:
+        return re.compile(rf"https://job-boards\.greenhouse\.io/{board}/jobs/[0-9]+/?", re.I)
+    if token in _LEVER_BOARDS:
+        return re.compile(rf"https://jobs\.lever\.co/{board}/[\w-]+/?", re.I)
+    return re.compile(rf"https://jobs\.ashbyhq\.com/{board}/[\w-]+/?", re.I)
+
+
+def _international_openings(token, rows):
+    """Only admit listed, complete postings with a plausible international route.
+
+    Do not convert office locations into remote labels. Sponsorship and workplace
+    eligibility still go through the normal per-candidate checks downstream.
+    """
+    from pipeline.core_match import (
+        EARLY_CAREER, _NO_GLOBAL_REMOTE, _NO_SPONSOR, _WORLDWIDE, _sponsor_evidence, posting_key,
+    )
+    from pipeline.core_posting import source_description
+
+    matches_url = _international_url(token).fullmatch
+    explicit = set()
+    openings = {}
+    for row in rows:
+        url = posting_key(row.get("job_url"))
+        research_intern = (token == "thealleninstitute"
+                           and re.match(r"Research Internship, (?:Open Ecosystem|Robotics)\b", row.get("title") or "", re.I))
+        if re.search(r"\b(?:mechanical|electrical|packaging|process|industrial) engineer(?:ing)? intern",
+                     row.get("title") or "", re.I):
+            continue
+        if (not url or not matches_url(row.get("job_url") or "")
+                or not (research_intern or re.search(
+                    r"\b(?:engineer|engineering|developer|(?:data|research) scientist|member of technical staff|programmer)\b",
+                    row.get("title") or "", re.I))
+                or re.search(r"\b(?:talent|sales|recruiter|manager|director|head|community)\b",
+                             row["title"], re.I)):
+            continue
+        posting = source_description(row)
+        if posting.quality != "source":
+            continue
+        location = row.get("location") or ""
+        remote = row.get("is_remote") is True and not row.get("secondary_locations")
+        global_label = re.fullmatch(
+            r"(?:Remote(?: - |, ))?(?:Global|Worldwide|Anywhere(?: \(Open Globally\))?)", location, re.I)
+        global_title = (token in _LEVER_BOARDS and location.casefold() == "remote"
+                        and re.search(r"\(Remote/Anywhere\)$", row["title"], re.I))
+        greenhouse_world = (token in _GREENHOUSE_BOARDS and not row.get("secondary_locations")
+                            and re.fullmatch(r"Worldwide [-–] Remote", location, re.I))
+        if greenhouse_world or (remote and (global_label or global_title)):
+            row = dict(row, is_remote=True, hiring_scope="Worldwide")
+            explicit.add(url)
+        elif (remote and location.casefold() == "remote" and _WORLDWIDE.search(posting.body)
+              and not _NO_GLOBAL_REMOTE.search(posting.body)):
+            # Preserve the original label. Country and office restrictions
+            # in the description still need the normal eligibility checks.
+            explicit.add(url)
+        elif _NO_SPONSOR.search(posting.body):
+            continue
+        elif _sponsor_evidence(posting.body):
+            explicit.add(url)
+        elif not re.search(r"\b(?:visas? (?:sponsorships?|and relocation support)|sponsor (?:work )?visas?)\b",
+                           posting.body, re.I):
+            continue
+        openings.setdefault(url, row)
+
+    def priority(row):
+        title = row["title"]
+        if EARLY_CAREER.search(title):
+            return 0
+        if re.search(r"\b(?:senior|staff|lead|principal|sr)\b", title, re.I):
+            return 3
+        # Multidisciplinary employers also list large numbers of mechanical,
+        # electrical and field roles. Reserve room for software before capping.
+        return 1 if re.search(r"\b(?:software|backend|frontend|full[- ]?stack|platform|data|cloud|"
+                              r"security|devops|machine learning|AI|ML|research)\b", title, re.I) else 2
+
+    # Limit the contribution of any one board without losing graduate postings
+    # solely because they are listed after a block of experienced positions.
+    # Prefer the newest within each tier, irrespective of vendor sort order.
+    ordered = sorted(openings.values(), key=lambda row: str(row.get("date_posted") or ""), reverse=True)
+    # Leave ambiguous offers available for review without letting them
+    # crowd out an explicit route for the same employer.
+    return sorted(ordered, key=lambda r: (posting_key(r["job_url"]) not in explicit, priority(r)))[:12]
+
+
+def employer_boards():
+    """Direct employer boards add coverage independently of scraped aggregators."""
+    from pipeline.core_ats import fetch_ashby_jobs, fetch_greenhouse_jobs, fetch_lever_jobs
+    from pipeline.international_careers import CAREERS, fetch_careers_jobs
+
+    return [
         (fetch_greenhouse_jobs, "gitlab", "GitLab"),
         (fetch_greenhouse_jobs, "wikimedia", "Wikimedia Foundation"),
         (fetch_greenhouse_jobs, "mozilla", "Mozilla"),
         (fetch_greenhouse_jobs, "canonical", "Canonical"),
         (fetch_ashby_jobs, "supabase", "Supabase"),
+        (fetch_ashby_jobs, "trust-wallet", "Trust Wallet"),
+        (fetch_lever_jobs, "coinmarketcap", "CoinMarketCap"),
+        (fetch_ashby_jobs, "ElevenLabs", "ElevenLabs"),
+        (fetch_ashby_jobs, "cohere", "Cohere"),
+        *((fetch_ashby_jobs, token, name) for token, name in _INTERNATIONAL_BOARDS.items()),
+        *((fetch_greenhouse_jobs, token, name) for token, name in _GREENHOUSE_BOARDS.items()),
+        *((fetch_lever_jobs, token, name) for token, name in _LEVER_BOARDS.items()),
+        *((fetch_careers_jobs, token, name) for token, (name, _) in CAREERS.items()),
     ]
+
+
+def _board_counts(rows, now):
+    """Aggregate new feed snapshots without recording descriptions or user data."""
+    from collections import Counter
+    from datetime import datetime, timedelta
+    from pipeline.core_match import classify_posting_location
+
+    counts = Counter()
+    for row in rows:
+        try:
+            published = datetime.fromisoformat(row["date_posted"].replace("Z", "+00:00"))
+            age = now - published
+            label = "unknown" if age < timedelta() else "fresh" if age <= timedelta(hours=72) else "older"
+        except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+            label = "unknown"
+        counts[label] += 1
+        if label == "fresh" and re.search(r"\b(?:engineer|engineering|developer|scientist|member of technical staff|programmer)\b",
+                                         row.get("title") or "", re.I):
+            if row.get("hiring_scope") == "Worldwide":
+                counts["fresh_tech_worldwide"] += 1
+            else:
+                counts["fresh_tech_" + classify_posting_location(row)[0]] += 1
+    return dict(counts)
+
+
+def board_openings(token, rows):
+    """Apply only public, profile-independent rules before sharing a board."""
+    from datetime import datetime, timezone
+    scoped = token in _INTERNATIONAL_BOARDS or token in _GREENHOUSE_BOARDS or token in _LEVER_BOARDS
+    if scoped:
+        rows = _international_openings(token, rows)
+    elif token in {"ElevenLabs", "cohere"}:
+        # Ashby uses primary "Remote" or "Middle East" labels alongside
+        # narrower secondary locations. Preserve both for eligibility.
+        rows = [
+            row for row in rows
+            if row.get("is_remote") is True
+            and re.fullmatch(r"Remote|Middle East|MENA|EMEA|Palestine|Worldwide",
+                             (row.get("location") or "").strip(), re.I)
+            and row.get("title") and row.get("job_url")
+            and not re.search(r"\btalent (?:network|pool|community)\b", row["title"], re.I)
+        ]
+    global_remote_only = token in {"trust-wallet", "coinmarketcap"}
+    if global_remote_only:
+        # Require both a global location and a remote work mode on
+        # the actual posting. Ignore generic talent network forms.
+        rows = [
+            row for row in rows
+            if row.get("is_remote") is True and not row.get("secondary_locations")
+            and re.fullmatch(r"(?:Remote - )?Global", row.get("location") or "", re.I)
+            and not re.search(r"\btalent (?:network|pool|community)\b", row.get("title") or "", re.I)
+        ]
+    for row in rows:
+        row["source"] = "ats_" + token.lower().replace(" ", "-")
+        # Only exact requisition labels count. EMEA or company-wide
+        # distributed work policies never imply worldwide eligibility.
+        if scoped:
+            continue
+        if global_remote_only or re.fullmatch(
+            r"Home based - Worldwide|Remote, Global", row.get("location") or "", re.I,
+        ):
+            row.update(is_remote=True, hiring_scope="Worldwide")
+    logger.info("Employer snapshot %s: %s", token, _board_counts(rows, datetime.now(timezone.utc)))
+    return rows
+
+
+def fetch_international_employer_jobs(boards=None):
+    """Direct fallback for previews and unavailable shared snapshots."""
+    if boards is None:
+        boards = employer_boards()
 
     def read_board(spec):
         fetch, token, company = spec
         try:
-            rows = fetch(token, company)
-            for row in rows:
-                row["source"] = f"ats_{token}"
-                # Only exact requisition labels count. EMEA or company-wide
-                # distributed work policies never imply worldwide eligibility.
-                if re.fullmatch(r"Home based - Worldwide|Remote, Global", row.get("location") or "", re.I):
-                    row.update(is_remote=True, hiring_scope="Worldwide")
+            rows = board_openings(token, fetch(token, company))
             logger.info("Employer ATS %s: %d postings.", company, len(rows))
             return rows
         except Exception as exc:
             logger.warning("Unable to parse %s board: %s", company, exc)
             return []
 
-    # Two bounded waves instead of sequential requests. Preserve source order.
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    # Bound simultaneous requests and preserve source order.
+    with ThreadPoolExecutor(max_workers=4) as pool:
         jobs = [job for rows in pool.map(read_board, boards) for job in rows]
     return pd.DataFrame(jobs)
 
@@ -321,6 +622,17 @@ def fetch_wwr_jobs():
         return pd.DataFrame()
 
 
+def _wwr_countries(value):
+    """WWR publishes flag-prefixed countries even on 'Anywhere' listings."""
+    value = re.sub(r"(?:\band\s+)?[\U0001f1e6-\U0001f1ff]{2}", ",", value)
+    names = value.split(",")
+    aliases = {
+        "United Kingdom of Great Britain and Northern Ireland": "United Kingdom",
+        "United States of America": "United States",
+    }
+    return ", ".join(aliases.get(name.strip(), name.strip()) for name in names if name.strip())
+
+
 def parse_wwr_feed(feed):
     """Pure parser. Accepts either a feedparser FeedParserDict or a stub dict."""
     parsed = []
@@ -339,12 +651,14 @@ def parse_wwr_feed(feed):
         # Keep explicit restrictions and require independent positive evidence.
         if region.casefold().strip() in {"anywhere in the world", "anywhere", "worldwide", "global"}:
             region = ""
+        countries = (entry.get("country") if isinstance(entry, dict) else getattr(entry, "country", "")) or ""
+        scope = _wwr_countries(countries) or region
         parsed.append({
             "title": title,
             "company": company,
             "source": "wwr",
-            "location": "Remote" if not region else f"Remote - {region}",
-            "hiring_scope": region,
+            "location": "Remote" if not scope else f"Remote - {scope}",
+            "hiring_scope": scope,
             "is_remote": True,
             "job_url": link,
             "description": summary,

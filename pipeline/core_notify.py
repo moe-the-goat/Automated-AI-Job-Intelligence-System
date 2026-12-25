@@ -663,15 +663,66 @@ def _fit_badge(row):
     return " · ".join(parts)
 
 
+def _location_groups(jobs):
+    """Group only first-party variants within one digest section.
+
+    Each requisition keeps its own eligibility, score and link. A duplicate
+    city is ambiguous, so keep the original order and separate cards then.
+    """
+    from urllib.parse import urlsplit
+    from pipeline.core_match import posting_key, text
+
+    keys, groups = [], {}
+    for index, row in enumerate(jobs):
+        key = index
+        title = text(row.get("title")) or "Job opening"
+        company = text(row.get("company"))
+        location = text(row.get("location"))
+        source = text(row.get("source"))
+        link = posting_key(row.get("job_url"))
+        if source.startswith("ats_") and text(row.get("title")) and company and location and urlsplit(link).path:
+            city = location.split(",")[0].strip()
+            title = re.sub(rf"\s+(?:[-–—|]\s*{re.escape(city)}|\({re.escape(city)}\))$",
+                           "", title, flags=re.I)
+            site = urlsplit(link)
+            key = (source, site.netloc, site.path.split("/")[1], company.casefold(), title.casefold(),
+                   text(row.get("job_type")), text(row.get("hiring_route")), text(row.get("logistics_fit")))
+        keys.append((key, title))
+        groups.setdefault(key, []).append(row)
+    ambiguous = {key for key, group in groups.items()
+                 if len({text(r.get("location")).casefold() for r in group}) < len(group)}
+    for (key, title), row in zip(keys, jobs):
+        group = groups[key]
+        if len(group) == 1 or key in ambiguous:
+            yield text(row.get("title")) or "Job opening", [row]
+        elif group[0] is row:
+            yield title, group
+
+
 def format_match_digest(matches, leads, feedback_url=None, today=None, *, saved_count=None, min_match=0):
     """Render the same evidence and URLs in mobile-friendly HTML and plain text."""
     from html import escape
     from pipeline.core_match import is_internship, posting_key, text
 
+    # Preserve ranking within each group. Review leads never become matches
+    # solely because their listed workplace is compatible.
+    from pipeline.retrieval import still_hiring_label
+    fresh = [r for r in matches if not still_hiring_label(r)]
+    open_matches = [r for r in matches if still_hiring_label(r)]
+    open_leads = [r for r in leads if still_hiring_label(r)]
+    located, uncertain = [], []
+    for lead in leads:
+        if still_hiring_label(lead):
+            continue
+        bucket = located if lead.get("logistics_fit") in (75, 100) else uncertain
+        bucket.append(lead)
     sections = (
-        ("Internships", [r for r in matches if is_internship(r)]),
-        ("Jobs", [r for r in matches if not is_internship(r)]),
-        ("Worth checking", leads),
+        ("Internships", [r for r in fresh if is_internship(r)]),
+        ("Jobs", [r for r in fresh if not is_internship(r)]),
+        ("Still hiring · Matches", open_matches),
+        ("Worth checking · Workplace identified", located),
+        ("Still hiring · Worth checking", open_leads),
+        ("Worth checking · Verify hiring location", uncertain),
     )
     count = len(matches)
     stamp = (today or datetime.now(ZoneInfo("Asia/Jerusalem")).date()).strftime("%b %d")
@@ -680,14 +731,14 @@ def format_match_digest(matches, leads, feedback_url=None, today=None, *, saved_
         else f"{len(leads)} job lead{'s' if len(leads) != 1 else ''} to check · {stamp}"
     )
     introduction = (
-        f"{count} role{'s' if count != 1 else ''} with location evidence and CV overlap."
+        f"{count} posting{'s' if count != 1 else ''} with location evidence and CV overlap."
         if count else "Today's scan found leads that need a closer look."
     )
     if count and leads:
         subject = subject.replace(" · ", f" + {len(leads)} review lead{'s' if len(leads) != 1 else ''} · ", 1)
     shown = count + len(leads)
     if saved_count and saved_count > shown:
-        introduction += f" Showing {shown} of {saved_count} saved jobs at your {min_match}% email minimum."
+        introduction += f" Showing {shown} of {saved_count} saved jobs at your {min_match}% email minimum. Other leads remain on your dashboard."
     introduction += " CV fit estimates skills and experience. Check eligibility separately."
     plain = ["JOB ALERTS", introduction]
     body = [f'<h1 style="font-size:25px;margin:0 0 6px;color:#142438">Job Alerts</h1>'
@@ -697,39 +748,47 @@ def format_match_digest(matches, leads, feedback_url=None, today=None, *, saved_
             continue
         body.append(f'<h2 style="margin:23px 0 10px;font-size:19px;color:#142438">{heading}</h2>')
         plain.append(f"\n{heading.upper()}")
-        for row in jobs:
-            title = text(row.get("title")) or "Job opening"
-            line = " · ".join(filter(None, (text(row.get("company")), text(row.get("location")))))
-            excerpt = _role_excerpt(row)
-            note = text(row.get("match_note"))
-            if note == "The CV fit needs a closer look.":
-                note = "No direct CV overlap verified."
-            details = [
-                f"From the posting · {excerpt}" if excerpt else "",
-                text(row.get("eligibility_note")),
-                text(row.get("gap_note")),
-                note,
-                text(row.get("compensation")) if row.get("compensation") != "Not stated" else "",
-            ]
-            details = list(filter(None, details))
-            url = text(row.get("verified_posting_url")) or text(row.get("job_url"))
-            actionable = bool(posting_key(url))
-            badge = _fit_badge(row)
-            action = "Employer careers page" if row.get("source") == "careers_page" else "View posting"
-            plain.extend((f"\n{title} · {badge}", line, *details))
-            if actionable:
-                plain.append(url)
+        for title, variants in _location_groups(jobs):
+            plain.append(f"\n{title}")
             body.append(
                 '<div style="background:#ffffff;border:1px solid #dbe4ee;border-radius:12px;'
                 'padding:16px;margin:0 0 10px;color:#142438;">'
-                f'<p style="font-size:12px;font-weight:bold;color:#116051;margin:0 0 4px">{badge}</p>'
                 f'<h3 style="font-size:17px;margin:0 0 4px">{escape(title)}</h3>'
-                f'<p style="font-size:13px;color:#435569;margin:0 0 9px">{escape(line)}</p>'
-                + "".join(f'<p style="font-size:14px;margin:4px 0">{escape(item)}</p>' for item in details)
-                + (f'<p style="margin:10px 0 0"><a style="color:#15447c;font-weight:bold" '
-                   f'href="{escape(url, quote=True)}">{action}</a></p>' if actionable else "")
-                + "</div>"
             )
+            for row in variants:
+                line = " · ".join(filter(None, (text(row.get("company")), text(row.get("location")))))
+                excerpt = _role_excerpt(row)
+                note = text(row.get("match_note"))
+                if note == "The CV fit needs a closer look.":
+                    note = "No direct CV overlap verified."
+                details = [
+                    still_hiring_label(row),
+                    text(row.get("eligibility_note")),
+                    f"From the posting · {excerpt}" if excerpt else "",
+                    text(row.get("gap_note")),
+                    note,
+                    text(row.get("compensation")) if row.get("compensation") != "Not stated" else "",
+                ]
+                details = list(filter(None, details))
+                url = text(row.get("verified_posting_url")) or text(row.get("job_url"))
+                actionable = bool(posting_key(url))
+                badge = _fit_badge(row)
+                if jobs is uncertain:
+                    badge = "Location unconfirmed · " + badge
+                elif jobs is located or jobs is open_leads:
+                    badge = "Review requirements · " + badge
+                action = "Employer careers page" if row.get("source") == "careers_page" else "View posting"
+                plain.extend((line, badge, *details))
+                if actionable:
+                    plain.append(url)
+                body.append(
+                    f'<p style="font-size:12px;font-weight:bold;color:#116051;margin:12px 0 4px">{badge}</p>'
+                    f'<p style="font-size:13px;color:#435569;margin:0 0 9px">{escape(line)}</p>'
+                    + "".join(f'<p style="font-size:14px;margin:4px 0">{escape(item)}</p>' for item in details)
+                    + (f'<p style="margin:10px 0 0"><a style="color:#15447c;font-weight:bold" '
+                       f'href="{escape(url, quote=True)}">{action}</a></p>' if actionable else "")
+                )
+            body.append("</div>")
     if feedback_url and posting_key(feedback_url):
         feedback_label = "Rate your matches" if count else "Rate these leads"
         body.append(f'<p><a href="{escape(feedback_url, quote=True)}">{feedback_label}</a></p>')

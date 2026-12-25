@@ -176,8 +176,8 @@ def test_reserve_idle_gap_resets_baseline():
 
 
 def test_min_interval_scales_with_rpm():
-    # Higher RPM → shorter minimum gap. Groq (30) is far quicker than Cerebras (5).
-    assert _min_interval("Cerebras") > _min_interval("Gemini") > _min_interval("Groq")
+    assert _min_interval("Cerebras") > _min_interval("Groq") > _min_interval("Gemini")
+    assert _min_interval("Groq") >= 6
 
 
 def test_throttle_spaces_two_calls_on_same_account():
@@ -258,7 +258,7 @@ def test_careers_structuring_routes_through_gemini_throttle():
             return _Resp()
 
     class _Client:
-        def __init__(self, api_key=None):
+        def __init__(self, api_key=None, http_options=None):
             self.models = _Models()
 
     fake_genai = types.SimpleNamespace(Client=_Client)

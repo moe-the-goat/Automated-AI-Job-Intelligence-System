@@ -78,7 +78,10 @@ from pipeline.core_notify import MATCH_DISPLAY_THRESHOLD, format_match_digest
 from pipeline.core_llm import verdict_provider_run
 from pipeline.core_match import is_internship, listing_key, mandatory_mismatch, posting_key, text as posting_text
 from pipeline.core_posting import clean_description, source_description
-from pipeline.core_shortlist import enrich_shortlist_candidates, evaluable_candidates, shortlist_metadata, split_shortlist
+from pipeline.core_shortlist import shortlist_metadata, split_shortlist
+from pipeline.evaluation_queue import SECONDARY_SLOT_LIMIT, evaluate_queue
+from pipeline import review_dispatch, review_work
+from pipeline.funnel import Funnel, before_ranking, digest_leads
 # Transport: Gmail SMTP (sends to any recipient, no domain needed). Replaced
 # Resend, which required a verified custom domain to reach arbitrary addresses.
 from pipeline.core_email_smtp import send_email as send_email_transport
@@ -89,7 +92,9 @@ from pipeline.core_supabase import (
     load_job_embedding_history,
     save_job_embedding_history,
 )
-from pipeline.run_mode import preview, search_mode
+from pipeline.run_mode import preview, search_mode, sample_preview
+from pipeline.retrieval import employer_windows, select_open_roles, hybrid_rank, still_hiring_label
+from pipeline.open_role_turns import admissions, load_turns, save_turn
 from pipeline.core_feedback_supabase import (
     count_feedback_entries,
     RAG_FEEDBACK_THRESHOLD,
@@ -113,7 +118,7 @@ AI_EVAL_TOP_N = 55                  # matched to the legacy global scraper so th
                                     # finalized-job count is comparable (was 30 —
                                     # too few cleared the bar, ~8-9 vs the old ~20+)
 WILDCARD_COUNT = 5
-LOWER_RANKED_EVAL_LIMIT = 25        # matched to scraper.py (was 15)
+LOWER_RANKED_EVAL_LIMIT = SECONDARY_SLOT_LIMIT
 DESCRIPTION_EXCERPT_CHARS = 1000    # persisted to job_results so Tab B survives URL rot
 
 # Minimum ABSOLUTE CV-similarity a GLOBAL job must clear to be worth an AI
@@ -168,13 +173,21 @@ INCLUDE_LOCAL_SOURCES = True
 # N times per cron tick. Cache by name within a single run() invocation so
 # 5 users = 1 fetch.
 class _ApiCache:
-    def __init__(self):
+    def __init__(self, client=None):
+        from pipeline.core_posting import ProbeBudget
+        self.probe_budget = ProbeBudget()
+        self.discovery_retry = {}
+        self.client = client
         self._cache: dict = {}
 
     def get(self, name: str, fetch_fn):
         if name not in self._cache:
             try:
-                self._cache[name] = fetch_fn()
+                if name == "Employer ATS" and self.client is not None and not preview.get():
+                    from pipeline.employer_inventory import batch_id, shared_jobs
+                    self._cache[name] = shared_jobs(self.client, batch_id())
+                else:
+                    self._cache[name] = fetch_fn()
                 logger.info("API cache: %s fetched (%d rows).", name, len(self._cache[name]))
             except Exception as e:
                 logger.warning("API cache: %s fetch failed: %s. Treating as empty.", name, e)
@@ -207,7 +220,7 @@ class _LocalJobsCache:
             logger.info("Local cache: loaded %d job(s) from %s.", len(self._jobs), self._from_file)
             return self._jobs
         try:
-            gemini_key = os.environ.get("GEMINI_API_KEY", "")
+            gemini_key = "" if sample_preview() else os.environ.get("GEMINI_API_KEY", "")
             jobs, st = collect_local_raw_jobs(gemini_key=gemini_key)
             self._jobs = jobs
             logger.info(
@@ -341,7 +354,7 @@ def _shard_slice(csv: str, shard_index: int, shard_count: int) -> str:
 def _run_ai_loop(df, cv_text, *,
                  provider, cerebras_key=None, groq_key=None,
                  gemini_key=None, preferences_for=None, experience_level="entry",
-                 target_paths="", description_cache=None):
+                 target_paths="", description_cache=None, router=None):
     """Same shape as scraper._run_ai_loop, copied (not imported) so we don't
     introduce an entry-point-to-entry-point dependency. See scraper.py for
     the full design notes — the contract is identical.
@@ -360,6 +373,9 @@ def _run_ai_loop(df, cv_text, *,
     leads, descriptions, eligibility_notes, match_notes, gap_notes, evidence = [], [], [], [], [], []
     description_qualities, locations, posting_urls = [], [], []
     failed_calls, verdicts_received, review_priorities, path_fits = [], [], [], []
+    evidence_sources = []
+    attribution = {key: [] for key in ('review_provider', 'review_model', 'review_model_source')}
+    explanations = []
     skip_categories = []
     prescreen_skipped = 0
 
@@ -367,7 +383,6 @@ def _run_ai_loop(df, cv_text, *,
         is_viable, reason = quick_viability_check(row, experience_level=experience_level, legacy_geo=False)
         if not is_viable:
             prescreen_skipped += 1
-            logger.info("[SKIP] %-55s -> %s", str(row.get('title', ''))[:55], reason)
             result = skipped_result(reason)
             evaluated = True
         else:
@@ -382,11 +397,31 @@ def _run_ai_loop(df, cv_text, *,
                     row, cv_text, cerebras_key, groq_key, preferences_for=preferences_for,
                     experience_level=experience_level, target_paths=target_paths,
                     description_cache=description_cache,
+                    **({"router": router} if router is not None else {}),
                 )
 
+        if not evaluated:
+            # Never copy exception messages, credentials or request bodies to the report.
+            detail = str(result.get("verdict", "")).lower()
+            reason = next((label for token, label in (
+                ("429", "Rate limit"), ("402", "Provider billing or quota issue"),
+                ("quota", "Provider quota"), ("unavailable", "Provider accounts unavailable"),
+                ("timeout", "Provider timeout"), ("timed out", "Provider timeout"),
+                ("json", "Invalid model response"),
+            ) if token in detail), "Provider or evaluation error")
+            reasons = (reason + " before a verdict",)
+        elif not result.get("verdict_received"):
+            reasons = (result["verdict"],)
+        else:
+            reasons = result.get("blockers", ())
+        for key, values in attribution.items():
+            values.append(result.get(key, "") if evaluated and result.get("verdict_received") else "")
+        evidence_sources.append(result.get("evidence_source", ""))
+        explanations.append(reasons)
         skip_categories.append(result.get("skip_category", "") if is_viable else "pre_screen")
         path_fits.append(result.get("path_fit", row.get("path_fit", True)))
-        verdicts.append(result["verdict"])
+        label = still_hiring_label(row)
+        verdicts.append("\n".join(filter(None, (label, result["verdict"]))))
         valid_mask.append(result["is_valid"])
         match_pcts.append(result["match_percentage"])
         tech_fits.append(result["tech_fit"])
@@ -414,6 +449,11 @@ def _run_ai_loop(df, cv_text, *,
                 provider, prescreen_skipped, len(df))
     logger.info("Posting descriptions (%s): %s", provider, dict(Counter(description_qualities)))
     out = df.copy()
+    out["evidence_source"] = evidence_sources
+    out["blockers"] = explanations
+    out["review_route"] = provider
+    for key, values in attribution.items():
+        out[key] = values
     out['skip_category'] = skip_categories
     out['ai_verdict'] = verdicts
     out['match_percentage'] = match_pcts
@@ -467,27 +507,29 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
             is_remote=bool(search.get("is_remote", True)),
             results_wanted=int(search.get("results_wanted", 30)),
             hours_old=int(search.get("hours_old", 24)),
-            country_indeed=search.get("country_indeed", "USA"),
+            country_indeed=(search.get("country_indeed") or "USA") if "indeed" in sites else "USA",
         )
-        try:
+        # A failed or throttled discovery site must not discard another
+        # site's results. Keep the requested per-site cap and never retry
+        # an already successful site after an unrelated failure.
+        for site in dict.fromkeys(sites):
+            if api_cache.discovery_retry.get(site, 0) > time.monotonic():
+                continue
             try:
-                jobs = scrape_jobs(**options)
-            except ValueError as error:
-                if "indeed" not in sites or "invalid country string" not in str(error).lower():
-                    raise
-                remaining = [site for site in sites if site != "indeed"]
-                logger.warning("Indeed country unsupported for '%s'. Other boards: %s", term, remaining)
-                if not remaining:
-                    continue
-                jobs = scrape_jobs(**{**options, "site_name": remaining})
-            if not jobs.empty and "site" in jobs.columns:
-                jobs = jobs.copy()
-                # Indeed returns the inline description attached to each job key.
-                jobs.loc[jobs["site"].eq("indeed"), "description_completeness"] = "full"
-            logger.info("JobSpy '%s' in '%s': %d jobs.", term, location, len(jobs))
-            all_dfs.append(jobs)
-        except Exception as e:
-            logger.warning("JobSpy '%s' in '%s' failed: %s", term, location, e)
+                jobs = scrape_jobs(**{**options, "site_name": [site],
+                                     "country_indeed": options["country_indeed"] if site == "indeed" else "USA"})
+                if not jobs.empty and "site" in jobs.columns:
+                    jobs = jobs.copy()
+                    jobs.loc[jobs["site"].eq("indeed"), "description_completeness"] = "full"
+                logger.info("JobSpy %s: %d jobs.", site, len(jobs))
+                all_dfs.append(jobs)
+            except Exception as exc:
+                response = getattr(exc, "response", None)
+                if getattr(response, "status_code", None) in (403, 429, 503):
+                    from pipeline.core_posting import _retry_seconds
+                    delay = _retry_seconds(response.headers.get("Retry-After") or 300)
+                    api_cache.discovery_retry[site] = time.monotonic() + delay
+                logger.warning("JobSpy %s unavailable (%s).", site, type(exc).__name__)
 
     # 2) Shared public APIs (cached across users this tick)
     api_hours_old = int(user_row.get("api_hours_old", 72))
@@ -504,20 +546,22 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
         raw = api_cache.get(name, fetch_fn)
         if raw.empty:
             continue
-        filtered = filter_api_jobs(raw, hours_old=api_hours_old)
+        filtered = (employer_windows(raw, api_hours_old, filter_api_jobs) if name == "Employer ATS"
+                    else filter_api_jobs(raw, hours_old=api_hours_old))
         if not filtered.empty:
             all_dfs.append(filtered)
 
     # 3) YC Work at a Startup — only if Gemini key is set
     yc_key = os.environ.get("GEMINI_API_KEY", "")
-    if yc_key:
+    if yc_key and not sample_preview():
         yc_raw = api_cache.get("YC", lambda: fetch_yc_workatastartup_jobs(gemini_api_key=yc_key))
         if not yc_raw.empty:
             all_dfs.append(yc_raw)
 
     if not all_dfs:
         return pd.DataFrame()
-    return pd.concat(all_dfs, ignore_index=True)
+    from pipeline.employer_inventory import prefer_requisitions
+    return prefer_requisitions(pd.concat(all_dfs, ignore_index=True))
 
 
 def _source_yield(frame):
@@ -593,7 +637,7 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
 
 def _build_preferences_provider(user_id: str, feedback_embed_key: str):
     """Decide RAG vs digest for one user, return (preferences_for_callable, mode_label)."""
-    entry_count = (count_feedback_entries(user_id) if preview.get() else
+    entry_count = (count_feedback_entries(user_id) if preview.get() or review_dispatch.active() else
                    ensure_feedback_embeddings(user_id, feedback_embed_key, min_entries=RAG_FEEDBACK_THRESHOLD))
 
     if entry_count >= RAG_FEEDBACK_THRESHOLD:
@@ -891,6 +935,8 @@ def _finalize_run(client, run_id: int, *,
             except Exception as e2:
                 e = e2
         logger.error("UPDATE runs failed for run %s: %s", run_id, e)
+        if review_dispatch.active():
+            raise RuntimeError("Review completion could not be confirmed") from None
 
 
 def _persist_job_results(client, run_id: int, user_id: str,
@@ -918,6 +964,7 @@ def _jobs_to_rows(df: pd.DataFrame, run_id: int, user_id: str, *, ai_evaluated: 
     for _, row in df.iterrows():
         description = str(row.get("description", "") or "")
         review_notes = "\n".join(filter(None, (
+            still_hiring_label(row),
             posting_text(row.get("eligibility_note")),
             posting_text(row.get("gap_note")),
             posting_text(row.get("match_note")),
@@ -1230,6 +1277,12 @@ def _apply_similarity_floor(df, job_embeddings, floor):
         drop_mask &= df["origin"].astype(str).str.lower() != "local"
     if "_complete_source" in df.columns and "path_fit" in df.columns:
         drop_mask &= df["_complete_source"] | ~df["path_fit"]
+    # A small, bounded rescue for strong lexical matches with verified
+    # workplace evidence. Never weaken the threshold for unsupported rows.
+    if {"_lexical", "has_location_evidence", "_complete_source", "path_fit"} <= set(df):
+        rescue = df.loc[drop_mask & df["_complete_source"] & df["path_fit"]
+                        & df["has_location_evidence"] & df["_lexical"].gt(0)]
+        drop_mask.loc[rescue.nlargest(3, "_lexical").index] = False
     if not drop_mask.any():
         return df
     return df[~drop_mask].reset_index(drop=True)
@@ -1246,7 +1299,18 @@ def _budget_allows_run(used: int, *, admin_override: bool = False) -> bool:
 
 @verdict_provider_run()
 @search_mode
-def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
+def _run_for_user(user, client, api_cache, *, dry_run, **kwargs):
+    steps = _search_steps(user, client, api_cache, dry_run=dry_run, **kwargs)
+    while True:
+        try:
+            delay = next(steps)
+        except StopIteration as done:
+            return done.value
+        if delay:
+            time.sleep(delay)
+
+
+def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                   local_cache=None, trigger: str = "scheduled",
                   admin_override: bool = False, job_embed_cache=None,
                   shard_index: int = 0, shard_count: int = 1):
@@ -1276,7 +1340,10 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
     # midnight Jerusalem; at/over the cap we skip WITHOUT creating a run row
     # (so the skip itself doesn't burn a slot). This is the authoritative
     # enforcement point — the dashboard's count is only a mirror.
-    used = _runs_used_today(client, user_id)
+    managed = not dry_run and review_dispatch.active()
+    user = dict(user)
+    resume = user.pop("_resume_id", None) if managed else None
+    used = 0 if resume else _runs_used_today(client, user_id)
     if used is None and not admin_override:
         # Preserve the due time so the next tick can retry the count.
         return False
@@ -1304,15 +1371,15 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             user_id, used, MAX_RUNS_PER_DAY,
         )
 
-    run_id = None
-    if not dry_run:
+    run_id = resume
+    if not dry_run and not resume:
         run_id = _insert_run(client, user_id, trigger=trigger)
         if run_id is None:
             logger.error("Could not create run row for %s — skipping.", user_id)
             return False
 
     # Only the scheduled worker owns the cadence and failure retry time.
-    owns_schedule = not dry_run and trigger == "scheduled"
+    owns_schedule = not dry_run and not resume and trigger == "scheduled"
     if owns_schedule:
         # Anchor the next run to the user's SCHEDULED time, not when this tick
         # actually fired — so a late fire (e.g. scheduled 10:00, fired 11:00)
@@ -1322,6 +1389,10 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             _compute_next_run_anchored(user.get("next_run_at"), user["frequency_hours"]),
         )
 
+    work = review_work.Work(client, user, run_id) if managed else None
+    state = work.claim() if resume else None
+    if resume and not state:
+        return
     tracker = SupabaseJobTracker(user_id, client=client)
     stats = {"scraped": 0, "filtered": 0, "ai_evaluated": 0, "approved": 0, "lower_ranked": 0}
     # Email-delivery outcome (Tier D). Defaults to "none" (no email this run) and
@@ -1352,158 +1423,206 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 preference_cache[key] = preference_provider(row) if preference_provider else ""
             return preference_cache[key]
 
-        # 2. Scrape — global (per-user searches + public APIs) and shared local.
-        # Tag provenance HERE, before the merge, so the origin survives the
-        # URL-dedup concat and lands in job_results (task W1 — the web app
-        # splits Local vs Global/Remote sections on this). The local rows'
-        # fine-grained `source` (ddg_linkedin / telegram / jobs_ps …) is
-        # collapsed to one 'local' value; source itself stays worker-side.
-        global_jobs = _scrape_for_user(user, api_cache)
-        if not global_jobs.empty:
-            global_jobs["origin"] = "global"
-        local_jobs = pd.DataFrame()
-        if local_cache is not None:
-            raw_local = local_cache.get()
-            if raw_local:
-                local_jobs = pd.DataFrame(raw_local)
-                local_jobs["origin"] = "local"
-        stats["scraped"] = int(len(global_jobs) + len(local_jobs))
-        if global_jobs.empty and local_jobs.empty:
-            logger.info("User %s: no jobs scraped this tick.", user_id)
-            if not dry_run:
+        audit = Funnel()
+        if state and not work.stale(state):
+            ai_set, lower_ranked, description_cache = review_work.restore(
+                state, tracker, load_blocked_companies(user_id, client))
+            admitted, stats = state["admitted"], state["stats"]
+            trusted_embeddings = {}
+            if ai_set.empty and lower_ranked.empty:
+                work.begin_delivery()
                 _finalize_run(client, run_id, status="success", **stats)
-                tracker.save()
-            return
-
-        # 3. Deterministic filters (tracker drops seen URLs first). Global jobs
-        # get the aggressive firehose filter; local jobs get the lighter local=True
-        # filter (pre-vetted companies, Arabic-safe). Then merge for ranking.
-        filtered_parts = []
-        if not global_jobs.empty:
-            g = apply_pipeline_filters(global_jobs, tracker=tracker, experience_level=experience_level, preserve_postings=True)
-            logger.info("User %s: global jobs %d scraped → %d survived filtering.",
-                        user_id, len(global_jobs), len(g))
-            if not g.empty:
-                filtered_parts.append(g)
-        if not local_jobs.empty:
-            l = apply_pipeline_filters(local_jobs, tracker=tracker, local=True, experience_level=experience_level, preserve_postings=True)
-            # Local is the differentiator — log scraped→survived so a big gap here
-            # (jobs lost AFTER scraping) is visible vs a collection shortfall.
-            logger.info("User %s: local jobs %d scraped → %d survived filtering.",
-                        user_id, len(local_jobs), len(l))
-            if not l.empty:
-                filtered_parts.append(l)
-
-        if not filtered_parts:
-            logger.info("User %s: 0 jobs survived the pre-filters.", user_id)
-            if not dry_run:
-                _finalize_run(client, run_id, status="success", **stats)
-                tracker.save()
-            return
-        combined = _prepare_candidates(
-            pd.concat(filtered_parts, ignore_index=True), user, experience_level,
-            blocked_companies=load_blocked_companies(user_id, client),
-        )
-        description_cache = {}
-        if not combined.empty:
-            combined = enrich_shortlist_candidates(combined, paths, user["cv_text"], description_cache)
-            before = len(combined)
-            combined = evaluable_candidates(combined)
-            logger.info("Skipped %d cached missing descriptions before ranking.", before - len(combined))
-        stats["filtered"] = int(len(combined))
-        if combined.empty:
-            if not dry_run:
-                _finalize_run(client, run_id, status="success", **stats)
-            return
-
-        # 4. CV embedding pre-rank
-        # All providers AUTO-DISCOVER their accounts (base → MULTI_ legacy →
-        # _2/_3…), so adding an account is just a new secret — no code change.
-        # core_llm round-robins across the comma-joined set and rate-limits each
-        # account independently, so every account adds real headroom.
-        # When sharded, each shard takes a DISJOINT slice of every provider's
-        # accounts so parallel shards never contend for the same account's RPM.
-        cerebras_key = _shard_slice(
-            _discover_keys("CEREBRAS_API_KEY", "MULTI_CEREBRAS_API_KEY"), shard_index, shard_count)
-        groq_key = _shard_slice(
-            _discover_keys("GROQ_API_KEY", "MULTI_GROQ_API_KEY"), shard_index, shard_count)
-        # Gemini Flash Lite (lower-ranked verdicts) — rotated across accounts.
-        gemini_key = _shard_slice(_discover_keys("GEMINI_API_KEY"), shard_index, shard_count)
-        # Gemini embeddings (CV + job pre-rank) — its own account pool; the
-        # embedding RPD is the capacity bottleneck, so a 2nd embed account here is
-        # the highest-leverage scale-up. Falls back to the verdict keys if no
-        # dedicated embed key is set.
-        gemini_embed_key = _shard_slice(
-            _discover_keys("GEMINI_EMBED_API_KEY"), shard_index, shard_count) or gemini_key
-
-        combined, job_embeddings = attach_similarity(
-            combined, user["cv_text"], gemini_embed_key,
-            job_embed_cache=job_embed_cache, paths=paths,
-        )
-        complete_urls = set(combined.loc[combined["_complete_source"], "job_url"])
-        trusted_embeddings = {url: vector for url, vector in job_embeddings.items() if url in complete_urls}
-
-        # Identical wording can belong to different requisitions. Use semantic
-        # similarity as a ranking signal and leave URL/requisition checks to dedup.
-        history = load_job_embedding_history(user_id, client=client)
-        if history and trusted_embeddings:
-            distinct = drop_semantic_duplicates(combined, trusted_embeddings, history=history)
-            possible_reposts = combined[~combined["job_url"].isin(distinct["job_url"])]
-            if not possible_reposts.empty:
-                combined = pd.concat([distinct, possible_reposts], ignore_index=True)
-                logger.info("User %s: deprioritized %d possible repost(s).", user_id, len(possible_reposts))
-
-        # 4c. Relevance floor — drop GLOBAL jobs too textually-dissimilar to the CV
-        # to be worth an AI verdict. Ranking only ORDERS; this GATES, so a thin day
-        # can't fill the top-N with unrelated jobs that then clear the 55% floor.
-        # Guarded (no-op on embedding outage) and exempts local jobs; the log line
-        # prints the similarity spread so SIMILARITY_FLOOR can be tuned from real data.
-        if SIMILARITY_FLOOR > 0 and job_embeddings and "similarity" in combined.columns:
-            sims = pd.to_numeric(combined["similarity"], errors="coerce").dropna()
-            before = len(combined)
-            combined = _apply_similarity_floor(combined, job_embeddings, SIMILARITY_FLOOR)
-            dropped = before - len(combined)
-            if not sims.empty:
-                logger.info(
-                    "User %s: similarity floor %.2f — sim [%.3f..%.3f] median %.3f; dropped %d/%d.",
-                    user_id, SIMILARITY_FLOOR, sims.min(), sims.max(), sims.median(), dropped, before,
-                )
-
-        # 5. Split into AI-eval set + lower-ranked
-        if combined.empty:
-            if not dry_run:
-                _finalize_run(client, run_id, status="success", **stats)
-            return
-        top_n = max(1, int(user.get("ai_eval_top_n") or AI_EVAL_TOP_N))
-        ai_set, lower_ranked = split_shortlist(combined, top_n, WILDCARD_COUNT, paths)
-
-        # 6. Top section, reusing descriptions already checked before ranking.
-        ai_set = _run_ai_loop(
-            ai_set, user["cv_text"],
-            provider="cerebras_groq",
-            cerebras_key=cerebras_key, groq_key=groq_key,
-            preferences_for=preferences_for,
-            experience_level=experience_level, target_paths=target_paths,
-            description_cache=description_cache,
-        )
-        # 7. Lower-ranked — Gemini Flash Lite
-        retry_limit = 5 if ai_set["verdict_received"].any() else LOWER_RANKED_EVAL_LIMIT
-        retries = ai_set[ai_set["evaluation_failed"]].head(retry_limit)
-        eval_slice = pd.concat([retries, lower_ranked], ignore_index=True).head(LOWER_RANKED_EVAL_LIMIT)
-        if gemini_key and not eval_slice.empty:
-            eval_slice = _run_ai_loop(
-                eval_slice, user["cv_text"],
-                provider="gemini",
-                gemini_key=gemini_key,
-                preferences_for=preferences_for,
-                experience_level=experience_level, target_paths=target_paths,
-                description_cache=description_cache,
-            )
-            scored = pd.concat([
-                ai_set[~ai_set["posting_key"].isin(eval_slice["posting_key"])], eval_slice,
-            ], ignore_index=True)
+                return
+            groq_key = _shard_slice(_discover_keys("GROQ_API_KEY", "MULTI_GROQ_API_KEY"),
+                                    shard_index, shard_count)
         else:
-            scored = ai_set
+            # 2. Scrape — global (per-user searches + public APIs) and shared local.
+            # Tag provenance HERE, before the merge, so the origin survives the
+            # URL-dedup concat and lands in job_results (task W1 — the web app
+            # splits Local vs Global/Remote sections on this). The local rows'
+            # fine-grained `source` (ddg_linkedin / telegram / jobs_ps …) is
+            # collapsed to one 'local' value; source itself stays worker-side.
+            global_jobs = _scrape_for_user(user, api_cache)
+            if not global_jobs.empty:
+                global_jobs["origin"] = "global"
+            local_jobs = pd.DataFrame()
+            if local_cache is not None:
+                raw_local = local_cache.get()
+                if raw_local:
+                    local_jobs = pd.DataFrame(raw_local)
+                    local_jobs["origin"] = "local"
+            stats["scraped"] = int(len(global_jobs) + len(local_jobs))
+            if global_jobs.empty and local_jobs.empty:
+                logger.info("User %s: no jobs scraped this tick.", user_id)
+                if resume:
+                    work.begin_delivery()
+                if not dry_run:
+                    _finalize_run(client, run_id, status="success", **stats)
+                    tracker.save()
+                return
+
+            # 3. Deterministic filters (tracker drops seen URLs first). Global jobs
+            # get the aggressive firehose filter; local jobs get the lighter local=True
+            # filter (pre-vetted companies, Arabic-safe). Then merge for ranking.
+            filtered_parts = []
+            if not global_jobs.empty:
+                g = apply_pipeline_filters(global_jobs, tracker=tracker, experience_level=experience_level, preserve_postings=True)
+                logger.info("User %s: global jobs %d scraped → %d survived filtering.",
+                            user_id, len(global_jobs), len(g))
+                if not g.empty:
+                    filtered_parts.append(g)
+            if not local_jobs.empty:
+                l = apply_pipeline_filters(local_jobs, tracker=tracker, local=True, experience_level=experience_level, preserve_postings=True)
+                # Local is the differentiator — log scraped→survived so a big gap here
+                # (jobs lost AFTER scraping) is visible vs a collection shortfall.
+                logger.info("User %s: local jobs %d scraped → %d survived filtering.",
+                            user_id, len(local_jobs), len(l))
+                if not l.empty:
+                    filtered_parts.append(l)
+
+            audit.stage(global_jobs, "collected")
+            audit.stage(local_jobs, "collected")
+            if not filtered_parts:
+                logger.info("User %s: 0 jobs survived the pre-filters.", user_id)
+                if resume:
+                    work.begin_delivery()
+                if not dry_run:
+                    _finalize_run(client, run_id, status="success", **stats)
+                    tracker.save()
+                return
+            combined = _prepare_candidates(
+                pd.concat(filtered_parts, ignore_index=True), user, experience_level,
+                blocked_companies=load_blocked_companies(user_id, client),
+            )
+            audit.stage(combined, "prepared")
+            has_older = "still_hiring" in combined and combined["still_hiring"].eq(True).any()
+            turns = load_turns(client, user_id) if has_older else {}
+            top_n = max(1, int(user.get("ai_eval_top_n") or AI_EVAL_TOP_N))
+            combined = select_open_roles(combined, user["cv_text"], experience_level, history=turns,
+                                         paths=paths, primary_slots=top_n + WILDCARD_COUNT)
+            admitted = admissions(combined)
+            audit.stage(combined, "window")
+            description_cache = {}
+            probe_limit = 12 if sample_preview() else min(120, 2 * (top_n + WILDCARD_COUNT + LOWER_RANKED_EVAL_LIMIT))
+            combined = before_ranking(combined, paths, user["cv_text"], experience_level,
+                                      description_cache, audit, limit=probe_limit,
+                                      budget=getattr(api_cache, 'probe_budget', None))
+            logger.info("Source quality before ranking: %s", dict(audit.counts))
+            stats["filtered"] = int(len(combined))
+            if combined.empty:
+                if dry_run:
+                    from pipeline.preview_report import show_report
+                    show_report(combined, combined, funnel=audit)
+                else:
+                    if resume:
+                        work.begin_delivery()
+                    _finalize_run(client, run_id, status="success", **stats)
+                    save_turn(client, user_id, run_id, admitted)
+                return
+
+            if sample_preview():
+                combined, _ = split_shortlist(combined, 12, 0, paths)
+                logger.info("Sample preview: %d roles before embedding; generative source extraction disabled.",
+                            len(combined))
+
+            # 4. CV embedding pre-rank
+            # All providers AUTO-DISCOVER their accounts (base → MULTI_ legacy →
+            # _2/_3…), so adding an account is just a new secret — no code change.
+            # core_llm round-robins across the comma-joined set and rate-limits each
+            # account independently, so every account adds real headroom.
+            # When sharded, each shard takes a DISJOINT slice of every provider's
+            # accounts so parallel shards never contend for the same account's RPM.
+            cerebras_key = _shard_slice(
+                _discover_keys("CEREBRAS_API_KEY", "MULTI_CEREBRAS_API_KEY"), shard_index, shard_count)
+            groq_key = _shard_slice(
+                _discover_keys("GROQ_API_KEY", "MULTI_GROQ_API_KEY"), shard_index, shard_count)
+            if os.getenv("VERDICT_GROQ_PRIMARY") == "true" and groq_key:
+                cerebras_key = ""
+            # Gemini Flash Lite (lower-ranked verdicts) — rotated across accounts.
+            gemini_key = _shard_slice(_discover_keys("GEMINI_API_KEY"), shard_index, shard_count)
+            # Gemini embeddings (CV + job pre-rank) — its own account pool; the
+            # embedding RPD is the capacity bottleneck, so a 2nd embed account here is
+            # the highest-leverage scale-up. Falls back to the verdict keys if no
+            # dedicated embed key is set.
+            gemini_embed_key = _shard_slice(
+                _discover_keys("GEMINI_EMBED_API_KEY"), shard_index, shard_count) or gemini_key
+
+            combined, job_embeddings = attach_similarity(
+                combined, user["cv_text"], gemini_embed_key,
+                job_embed_cache=job_embed_cache, paths=paths,
+            )
+            combined = hybrid_rank(combined, user["cv_text"])
+            complete_urls = set(combined.loc[combined["_complete_source"], "job_url"])
+            trusted_embeddings = {url: vector for url, vector in job_embeddings.items() if url in complete_urls}
+
+            # Identical wording can belong to different requisitions. Use semantic
+            # similarity as a ranking signal and leave URL/requisition checks to dedup.
+            history = load_job_embedding_history(user_id, client=client)
+            if history and trusted_embeddings:
+                distinct = drop_semantic_duplicates(combined, trusted_embeddings, history=history)
+                possible_reposts = combined[~combined["job_url"].isin(distinct["job_url"])]
+                if not possible_reposts.empty:
+                    combined = pd.concat([distinct, possible_reposts], ignore_index=True)
+                    logger.info("User %s: deprioritized %d possible repost(s).", user_id, len(possible_reposts))
+
+            # 4c. Relevance floor — drop GLOBAL jobs too textually-dissimilar to the CV
+            # to be worth an AI verdict. Ranking only ORDERS; this GATES, so a thin day
+            # can't fill the top-N with unrelated jobs that then clear the 55% floor.
+            # Guarded (no-op on embedding outage) and exempts local jobs; the log line
+            # prints the similarity spread so SIMILARITY_FLOOR can be tuned from real data.
+            if SIMILARITY_FLOOR > 0 and job_embeddings and "similarity" in combined.columns:
+                sims = pd.to_numeric(combined["similarity"], errors="coerce").dropna()
+                before = len(combined)
+                combined = _apply_similarity_floor(combined, job_embeddings, SIMILARITY_FLOOR)
+                dropped = before - len(combined)
+                if not sims.empty:
+                    logger.info(
+                        "User %s: similarity floor %.2f — sim [%.3f..%.3f] median %.3f; dropped %d/%d.",
+                        user_id, SIMILARITY_FLOOR, sims.min(), sims.max(), sims.median(), dropped, before,
+                    )
+
+            # Only use complete postings that have passed the same eligibility
+            # and language checks as the model loop. No late replacement budget.
+            audit.stage(combined, "ranked")
+            if combined.empty:
+                logger.info("No postings remained after similarity screening.")
+                if resume:
+                    work.begin_delivery()
+                if not dry_run:
+                    _finalize_run(client, run_id, status="success", **stats)
+                    save_turn(client, user_id, run_id, admitted)
+                    tracker.save()
+                return
+            ai_set, lower_ranked = split_shortlist(combined, top_n, WILDCARD_COUNT, paths)
+            logger.info("Reserve before evaluation: %d candidates, %d complete", len(lower_ranked),
+                        int(lower_ranked["_complete_source"].eq(True).sum()))
+
+            if managed:
+                lower_ranked = lower_ranked.head(LOWER_RANKED_EVAL_LIMIT)
+                work.start(ai_set, lower_ranked, admitted, stats, replace=bool(resume))
+
+        # Keep both providers productive during transient rate limits.
+        def evaluate(frame, **route):
+            return _run_ai_loop(
+                frame, user["cv_text"], preferences_for=preferences_for,
+                experience_level=experience_level, target_paths=target_paths,
+                description_cache=description_cache, **route,
+            )
+
+        if managed:
+            router = review_dispatch.Router(client, user_id, groq_key)
+            def flush():
+                _flush_llm_usage(client, user_id, run_id)
+            flush()
+            scored = yield from review_work.evaluate_turns(
+                ai_set, lower_ranked, evaluate, router, work, flush, audit)
+            if scored is None:
+                return
+        else:
+            scored = evaluate_queue(
+                ai_set, lower_ranked, evaluate, audit, secondary_limit=LOWER_RANKED_EVAL_LIMIT,
+                cerebras_key=cerebras_key, groq_key=groq_key, gemini_key=gemini_key,
+            )
         stats["ai_evaluated"] = int(scored["verdict_received"].sum())
         logger.info(
             "Shortlist: %d candidates, %d verdicts, %d provider failures, %d skipped, "
@@ -1512,8 +1631,6 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             int((~scored["verdict_received"] & ~scored["evaluation_failed"]).sum()),
             int(scored["is_valid"].sum()), int(scored["review_lead"].sum()),
         )
-        if not stats["ai_evaluated"] and scored["evaluation_failed"].any():
-            raise RuntimeError("No AI provider returned a verdict for the shortlisted jobs.")
         scored["display_key"] = scored["verified_posting_url"].map(posting_key).replace("", pd.NA).fillna(scored["posting_key"])
         valid_top = (
             scored[scored["is_valid"]].sort_values("match_percentage", ascending=False, kind="stable")
@@ -1522,16 +1639,34 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         lower_ranked = scored[
             scored["review_lead"] & ~scored["display_key"].isin(valid_top["display_key"])
         ].sort_values(
-            ["path_fit", "review_priority", "match_percentage"], ascending=False, kind="stable"
+            ["path_fit", "logistics_fit", "review_priority", "has_cv_evidence", "match_percentage"], ascending=False, kind="stable"
         ).drop_duplicates("display_key")
         # Attribute a duplicate to its winning copy, matching the saved order.
         unique = pd.concat([valid_top, lower_ranked, scored]).drop_duplicates("display_key")
         logger.info("Unique shortlist outcomes by source: %s", _source_yield(unique))
+        configured_floor = user.get("min_match_percentage")
+        min_match = MATCH_DISPLAY_THRESHOLD if configured_floor is None else int(configured_floor)
+        email_top = _filter_by_min_match(valid_top, min_match)
+        email_lower = digest_leads(lower_ranked, min_match)
+        audit.stage(scored, "selected")
+        audit.stage(scored[scored["verdict_received"]], "scored")
+        audit.stage(valid_top, "confirmed")
+        audit.stage(lower_ranked, "review")
+        digest = pd.concat([email_top, email_lower])
+        audit.stage(digest, "email")
+        logger.info("Source quality after review: %s", dict(audit.counts))
+        if dry_run:
+            from pipeline.preview_report import show_report
+            show_report(scored, unique, min_match=min_match, email_keys=set(digest["posting_key"]), funnel=audit)
+        if not stats["ai_evaluated"] and scored["evaluation_failed"].any():
+            raise RuntimeError("No AI provider returned a verdict for the shortlisted jobs.")
         if dry_run:
             logger.info("Preview only: %d confirmed, %d review leads. No results saved or emails sent.",
                         len(valid_top), len(lower_ranked))
             return
         # Published counts and email must reflect the durable result set.
+        if managed:
+            work.begin_delivery()
         persisted = _persist_job_results(client, run_id, user_id, valid_top, lower_ranked)
         if persisted != len(valid_top) + len(lower_ranked):
             raise RuntimeError("Could not save all job results.")
@@ -1542,10 +1677,6 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         # 9. Send email (skipped on --dry-run). Honor the user's min-match floor
         # for the EMAIL ONLY — every result is still persisted above, so the
         # dashboard shows the full set for review/feedback; the digest is curated.
-        configured_floor = user.get("min_match_percentage")
-        min_match = MATCH_DISPLAY_THRESHOLD if configured_floor is None else int(configured_floor)
-        email_top = _filter_by_min_match(valid_top, min_match)
-        email_lower = _filter_by_min_match(lower_ranked, min_match)
         if min_match > 0:
             logger.info(
                 "User %s: min_match=%d%% → emailing %d/%d top + %d/%d lower-ranked.",
@@ -1589,7 +1720,10 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 logger.warning("User %s: email send failed — run success, email FAILED: %s",
                                user_id, email_error)
 
-        kept_keys = set(valid_top.loc[~valid_top["posting_key"].isin(email_top["posting_key"]), "display_key"])
+        # Dashboard-only results have already been presented. A failed
+        # email must still be retryable, so only mark its rows on success.
+        saved = pd.concat([valid_top, lower_ranked])
+        kept_keys = set(saved.loc[~saved["posting_key"].isin(digest["posting_key"]), "display_key"])
         if email_status == "sent":
             kept_keys.update(email_top["display_key"])
             kept_keys.update(email_lower["display_key"])
@@ -1605,8 +1739,25 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         _finalize_run(client, run_id, status="success", **stats,
                       email_status=email_status, email_error=email_error)
         tracker.save()
+        if email_status != "failed" and admitted:
+            save_turn(client, user_id, run_id, admitted, scored.loc[scored["verdict_received"], "posting_key"])
 
+    except review_work.LostLease:
+        logger.warning("Review lease expired. Leaving delivery to the current owner.")
+        return False
     except Exception as e:
+        if managed:
+            logger.error("Managed search interrupted (%s).", type(e).__name__)
+            if work.delivering:
+                logger.error("Delivery needs reconciliation before any retry.")
+                return False
+            if work.saved:
+                try:
+                    work.pause(300)
+                    return False
+                except Exception:
+                    logger.warning("Review checkpoint unavailable.")
+                    return False
         logger.error("User %s: pipeline crashed: %s\n%s", user_id, e, traceback.format_exc())
         if dry_run:
             return False
@@ -1628,7 +1779,14 @@ def _run_for_user(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         # a crashed run's spent calls are counted. Never raises into the loop.
         if dry_run:
             from pipeline.core_llm_usage import get_tracker
-            get_tracker().snapshot_and_reset()
+            for usage in get_tracker().snapshot_and_reset():
+                logger.info(
+                    "Preview usage %s/%s: %d attempts, %d failed, %d reported tokens (%d reports), "
+                    "last observed remaining request/token headers %s/%s at %s",
+                    usage["provider"], usage["model"], usage["requests"], usage["requests_failed"],
+                    usage["tokens"], usage["token_reports"], usage["remaining_requests"],
+                    usage["remaining_tokens"], usage["observed_at"],
+                )
         else:
             _flush_llm_usage(client, user_id, run_id)
 
@@ -1672,13 +1830,18 @@ def main(argv: Optional[list] = None) -> int:
         args.skip_due_check = True
 
     configure_logging()
+    if args.dry_run and os.getenv("GITHUB_ACTIONS") == "true":
+        # Keep title/score pairs and provider exceptions out of public preview logs.
+        import logging
+        for module in ("pipeline.core_ai", "pipeline.core_llm"):
+            logging.getLogger(module).disabled = True
 
     # Normalize shard params defensively (a bad matrix value shouldn't crash).
     shard_count = args.shard_count if args.shard_count and args.shard_count > 0 else 1
     shard_index = args.shard_index if 0 <= args.shard_index < shard_count else 0
 
     # Stage 1 of the sharded workflow: scrape local jobs once and hand off via a
-    # file (uploaded as an artifact). No Supabase / users needed here.
+    # file (uploaded as an artifact). No user profiles needed here.
     if args.collect_local_only:
         out = args.local_jobs_file or "data/local_jobs.json"
         if not INCLUDE_LOCAL_SOURCES:
@@ -1699,7 +1862,15 @@ def main(argv: Optional[list] = None) -> int:
         except Exception as e:
             logger.error("collect-local failed: %s — preserving the most recent snapshot.", e)
             return 1
-        return 0 if _dump_local_jobs(out, jobs) else 1
+        if not _dump_local_jobs(out, jobs):
+            return 1
+        if os.getenv("JOB_ALERTS_SHARED_COLLECTION") == "1" and os.getenv("GITHUB_RUN_ID"):
+            try:
+                from pipeline.employer_inventory import batch_id, record_local
+                record_local(get_service_client(), batch_id(), jobs)
+            except Exception as exc:
+                logger.warning("Local indexing unavailable (%s). Snapshot ready.", type(exc).__name__)
+        return 0
 
     try:
         client = get_service_client()
@@ -1712,6 +1883,21 @@ def main(argv: Optional[list] = None) -> int:
     except Exception as e:
         logger.critical("Could not load users or their search queries: %s", e)
         return 1
+    managed = not args.dry_run and review_dispatch.active()
+    if managed:
+        try:
+            if shard_index == 0:
+                review_work.cleanup(client)
+            if not args.user_id and not args.skip_due_check:
+                users = review_work.pending_users(client, users, lambda uid: _load_due_users(
+                    client, only_user_id=uid, skip_due_check=True))
+            else:
+                # An outstanding run already owns its delivery and daily search slot.
+                users = [u for u in users if not client.table("review_work").select("run_id")
+                         .eq("user_id", u["user_id"]).limit(1).execute().data]
+        except Exception as exc:
+            logger.error("Review queue preflight failed (%s). No searches started.", type(exc).__name__)
+            return 1
     # Keep only the users that belong to THIS shard (disjoint across shards). A
     # targeted --user-id run still routes to its hash-assigned shard, so the other
     # shards no-op rather than double-processing.
@@ -1722,7 +1908,7 @@ def main(argv: Optional[list] = None) -> int:
     if not users:
         return 0
 
-    api_cache = _ApiCache()
+    api_cache = _ApiCache(client)
     # Shared local-market jobs: loaded from the collect-local artifact when sharded
     # (so shards don't each re-scrape), otherwise scraped once on first use.
     local_cache = (
@@ -1746,7 +1932,14 @@ def main(argv: Optional[list] = None) -> int:
         logger.warning("--admin-override ignored: it requires --user-id.")
     tick_start = time.time()
     failed_users = 0
-    for user in users:
+    if managed:
+        failed_users = review_work.round_robin([
+            _search_steps(u, client, api_cache, dry_run=False, local_cache=local_cache,
+                          trigger=trigger, admin_override=admin_override, job_embed_cache=job_embed_cache,
+                          shard_index=shard_index, shard_count=shard_count)
+            for u in users
+        ])
+    for user in ([] if managed else users):
         user_start = time.time()
         logger.info("--- Starting user %s (%s) ---", user["user_id"], trigger)
         outcome = _run_for_user(

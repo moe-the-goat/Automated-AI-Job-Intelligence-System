@@ -3,8 +3,9 @@ import re
 
 import pandas as pd
 
+from pipeline.core_filter import _is_english_description
 from pipeline.core_match import classify_posting_location, mandatory_mismatch, text
-from pipeline.core_posting import posting_context, resolve_posting_description
+from pipeline.core_posting import posting_context, resolve_posting_description, source_description
 from pipeline.region_weighting import PATH_LABELS, matches_career_path
 
 
@@ -12,12 +13,12 @@ PREFETCH_LIMIT = 8
 _ROUTES = ("local", "remote", "international")
 _GENERAL_ROLE = re.compile(
     r"^(?:(?:junior|graduate|entry[- ]level|associate) )?"
-    r"(?:software (?:engineer|developer|engineering)|engineer|developer|software)"
+    r"(?:software (?:engineer|developer|engineering)|forward deployed engineer|engineer|developer|software)"
     r"(?: (?:intern(?:ship)?|i|graduate))?$", re.I,
 )
 _DUTY = re.compile(
     r"^(?:you(?:'ll| will) (?:help )?(?:to )?)?(?:build|design|develop|implement|train|deploy|"
-    r"maintain|test|work on|research|evaluate|contribute to)\b", re.I,
+    r"ship|maintain|test|work on|research|evaluate|contribute to)\b", re.I,
 )
 
 
@@ -28,6 +29,13 @@ def candidate_path_matches(title, body, paths):
     if body and _GENERAL_ROLE.fullmatch(title):
         duties = [line.strip(" -*•") for line in re.split(r"\n|(?<=[.!?])\s+", body)]
         duties = [line for line in duties if _DUTY.match(line)]
+    if body and re.fullmatch(r"مبرمج(?:/ة|ة)?", title):
+        # A generic programmer title needs actual server/data duties.
+        if re.search(r"كتابة الشيفرة|تطوير البرمجيات", body) and re.search(r"قواعد (?:البيانات|المعلومات)|واجهات برمجة", body):
+            duties.append("backend")
+    if body and re.search(r"\bintegration (?:trainee|intern|developer)\b", title, re.I):
+        if re.search(r"\bAPI integration\b", body, re.I) and re.search(r"\b(?:SQL|Python)\b", body, re.I):
+            duties.append("API integration")
     content = "\n".join((title, *duties))
     return tuple(path for path in paths if matches_career_path(content, (path,)))
 
@@ -37,14 +45,14 @@ def shortlist_metadata(row, paths, body):
     matches = candidate_path_matches(row.get("title"), body, paths)
     return {
         "hiring_route": route,
-        "has_location_evidence": bool(route),
+        "has_location_evidence": route in _ROUTES,
         "selected_paths": tuple(paths),
         "path_matches": matches,
         "path_fit": not paths or bool(matches),
     }
 
 
-def _choose_coverage(pool, paths, budget):
+def choose_coverage(pool, paths, budget, *, ready=None):
     """Reserve one result per route and path from a bounded share of slots."""
     chosen = []
     covered_paths = set()
@@ -53,7 +61,10 @@ def _choose_coverage(pool, paths, budget):
             return chosen
         candidates = [(index, paths) for index, hiring_route, paths in pool if hiring_route == route]
         if candidates:
-            index, matches = max(candidates, key=lambda item: len(set(item[1]) - covered_paths))
+            index, matches = max(candidates, key=lambda item: (
+                ready[item[0]] if ready is not None else False,
+                len(set(item[1]) - covered_paths),
+            ))
             chosen.append(index)
             covered_paths.update(matches)
     for path in paths:
@@ -80,7 +91,7 @@ def enrich_shortlist_candidates(frame, paths, cv_text, cache, *, limit=PREFETCH_
             prospects.append((index, row["hiring_route"], row["path_matches"]))
     prospects.sort(key=lambda item: rows[item[0]]["_complete_source"])
 
-    chosen = _choose_coverage(prospects, paths, max(0, limit // 2))
+    chosen = choose_coverage(prospects, paths, max(0, limit // 2))
     # Use the remaining fetches on candidates with a plausible route to
     # discovery, including generic roles with an employer link.
     priority = sorted(
@@ -88,7 +99,7 @@ def enrich_shortlist_candidates(frame, paths, cv_text, cache, *, limit=PREFETCH_
             not rows[item[0]]["_complete_source"],
             bool(text(rows[item[0]].get("job_url_direct"))),
             rows[item[0]]["path_fit"],
-            not item[1],
+            item[1] == "regional",
         ), reverse=True,
     )
     for index, _, _ in priority:
@@ -119,19 +130,123 @@ def enrich_shortlist_candidates(frame, paths, cv_text, cache, *, limit=PREFETCH_
 
 
 def evaluable_candidates(frame):
-    """Keep unprobed roles and partial leads, skipping only known misses."""
-    if "_missing_body" not in frame:
+    """Screen complete global bodies before embeddings, keeping unresolved roles."""
+    if "_missing_body" in frame:
+        frame = frame.loc[~frame["_missing_body"].eq(True)]
+    if {"origin", "_complete_source", "description"} <= set(frame.columns):
+        known = frame["origin"].eq("global") & frame["_complete_source"].eq(True)
+        if "job_url_direct" in frame:
+            # An employer page may supersede an aggregator's translation.
+            known &= ~frame["job_url_direct"].map(text).astype(bool)
+        if known.any():
+            keep = ~known
+            keep.loc[known] = frame.loc[known, "description"].map(_is_english_description)
+            frame = frame.loc[keep]
+    return frame.reset_index(drop=True)
+
+
+def prepare_reserve(frame, paths, cv, cache, *, limit=12):
+    """Resolve missing bodies before truncation, so the next candidate can compete.
+
+    Spend the existing refill probe budget on ranked rows even when there is
+    no overflow yet. Resolution uses the same cache as both evaluators.
+    """
+    if frame.empty or cache is None or not limit:
         return frame
-    return frame.loc[~frame["_missing_body"].eq(True)].reset_index(drop=True)
+    missing = [i for i, row in enumerate(frame.to_dict("records"))
+               if not row.get("_complete_source") and source_description(row).quality == "missing"]
+    if not missing:
+        return frame
+    # Prefer rows with an employer link. Stable ties follow hybrid rank.
+    subset = frame.iloc[missing].copy()
+    subset["_reserve_pos"] = missing
+    if "job_url_direct" in subset:
+        subset = subset.sort_values("job_url_direct", key=lambda s: s.map(lambda x: bool(text(x))),
+                                    ascending=False, kind="stable")
+    batch = subset.head(limit)
+    checked = enrich_shortlist_candidates(batch, paths, cv, cache, limit=limit)
+    checked = evaluable_candidates(checked)
+    replacements = {int(row.pop("_reserve_pos")): row for row in checked.to_dict("records")}
+    probed = set(batch["_reserve_pos"])
+    rows = [replacements.get(i, row) for i, row in enumerate(frame.to_dict("records"))
+            if i not in probed or i in replacements]
+    return pd.DataFrame(rows) if rows else frame.iloc[0:0]
+
+
+def refill_missing(selected, remaining, cache, limit=12, *, screen=None):
+    """Try exact listing and employer first. Replace misses only with full bodies.
+
+    Reuse the same resolver cache in scoring. Unfilled slots stay visible as
+    skips. Never spend a second model call or expand the selected set.
+    """
+    if remaining.empty or selected.empty or cache is None or "_complete_source" not in remaining:
+        return selected, remaining
+    ready = remaining.loc[remaining["_complete_source"].eq(True)]
+    if ready.empty:
+        return selected, remaining
+    swaps = {}
+    probes = 0
+    screened = {}
+    spare_checks = 0
+
+    def usable(row):
+        key = row["posting_key"]
+        if key not in screened:
+            screened[key] = screen(row)
+        return screened[key]
+
+    for pos, row in enumerate(selected.to_dict("records")):
+        if ready.empty or spare_checks >= limit:
+            break
+        missing = source_description(row).quality == "missing"
+        if not missing and (not screen or not row.get("_complete_source")):
+            continue
+        if missing and probes >= limit:
+            continue
+        # Do not displace an explicit route with an unverified remote job.
+        eligible = ready
+        if row.get("path_fit"):
+            eligible = eligible.loc[eligible["path_fit"].eq(True)]
+        if row.get("has_location_evidence"):
+            eligible = eligible.loc[eligible["hiring_route"].eq(row["hiring_route"])]
+        if eligible.empty:
+            continue
+        if missing:
+            probes += 1
+            posting = resolve_posting_description(row, cache, find_employer=True)
+            if posting.quality not in {"missing", "closed"} and (not screen or usable(row)):
+                continue
+        elif usable(row):
+            continue
+        for idx, spare in eligible.iterrows():
+            if spare_checks >= limit:
+                break
+            spare_checks += 1
+            ready = ready.drop(idx)
+            if not screen or usable(spare.to_dict()):
+                swaps[pos] = idx
+                break
+    if not swaps:
+        return selected, remaining
+    filled = selected.copy()
+    for pos, idx in swaps.items():
+        filled.iloc[pos] = remaining.loc[idx, filled.columns]
+    return filled, remaining.drop(list(swaps.values()))
 
 
 def split_shortlist(frame, top_n, wildcard_count, paths):
     """Fill the primary budget with covered routes/paths, then normal ranked choices."""
     # Within equally relevant paths and routes, prioritize roles we can
     # substantiate. Preserve the embedding order within each evidence tier.
-    order = ["path_fit", "has_location_evidence"]
-    order.extend(key for key in ("type_fit", "_complete_source") if key in frame)
-    frame = frame.sort_values(order, ascending=False, kind="stable").reset_index(drop=True)
+    # Regional hiring is a useful lead for both evaluation passes, never
+    # country evidence. Keep the guaranteed route slots for verified routes.
+    frame = frame.assign(_regional=frame["hiring_route"].eq("regional"))
+    order = ["path_fit"]
+    if "_no_known_gap" in frame:
+        order.append("_no_known_gap")
+    order.extend(["has_location_evidence", "_regional"])
+    order.extend(key for key in ("type_fit", "_complete_source", "_early", "_current_window") if key in frame)
+    frame = frame.sort_values(order, ascending=False, kind="stable").drop(columns="_regional").reset_index(drop=True)
     if len(frame) <= top_n:
         return frame, frame.iloc[0:0]
 
@@ -144,7 +259,10 @@ def split_shortlist(frame, top_n, wildcard_count, paths):
     # Leave the majority of the primary budget to overall ranking. Very small
     # budgets still have space to cover the routes represented in the pool.
     reserve_budget = min(top_n, max(min(top_n, len(_ROUTES)), top_n // 3))
-    reserved = _choose_coverage(pool, paths, reserve_budget)
+    # Covering multiple paths is only a tie-breaker within an evidence tier.
+    # A teaser cannot be approved until verified, even if its title fits twice.
+    ready = frame["_complete_source"].eq(True).tolist() if "_complete_source" in frame else None
+    reserved = choose_coverage(pool, paths, reserve_budget, ready=ready)
     reserved_set = set(reserved)
     primary = reserved + [index for index in frame.index if index not in reserved_set][:top_n - len(reserved)]
     primary.sort()
