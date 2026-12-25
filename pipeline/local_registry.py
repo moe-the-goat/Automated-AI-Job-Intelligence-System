@@ -28,10 +28,25 @@ HOSTED = {
     "Quizplus": "https://www.jobs.ps/en/employers/quizplus",
     "Universe Telecom": "https://www.jobs.ps/en/employers/universe-telecom",
     "Safarway": "https://www.jobs.ps/en/employers/safarway",
+    "IConnect Technologies": "https://www.jobs.ps/en/employers/iconnect-tech",
+    "Fratello Software House": "https://www.jobs.ps/en/employers/180909120112-5b94e15865110-fratello-software-house",
+    "ULTIMIT Company": "https://www.jobs.ps/employers/ultimitat",
+    "InterTech": "https://www.jobs.ps/employers/intertech",
+    "Experts Turnkey Solutions": "https://www.jobs.ps/en/employers/experts",
+    "Safad": "https://www.jobs.ps/en/employers/safad-engineering",
+    "iVAS Communications Ltd.": "https://www.jobs.ps/en/employers/ivas",
+    "iNET Solutions Ltd.": "https://www.jobs.ps/en/employers/inet-solutions",
+    "Global Tec.": "https://www.jobs.ps/en/employers/globaltec",
 }
 
 # Only accept matching hiring organizations on a profile's detail pages.
 PROFILE_NAMES = {
+    "ULTIMIT Company": ("ULTIMIT Advanced Turnkey Solutions",),
+    "InterTech": ("Intertech Co.",),
+    "Experts Turnkey Solutions": ("Experts TurnKey Solution",),
+    "Safad": ("Safad Engineering and Electronics LTD",),
+    "iVAS Communications Ltd.": ("iVAS Comminications & Infotech",),
+    "Global Tec.": ("Global Tec for Computer and Training",),
     "Quartz Technologies (QTZ)": ("Quartz Technologies", "شركة كوارتز تكنولوجيز"),
     "Codytek Software Solutions": ("CodyTek",),
     "NetZone Technology - نت زون": ("NetZone", "NetZone - شركة نت زون للتكنولوجيا", "شركة نت زون للتكنولوجيا"),
@@ -59,6 +74,7 @@ WATCH = {
     "EzPilot": "www.ezpilot.me",
     "Ghaim Technology Solutions - GTS": "gtsinc.ps",
     "Madad Technology": "www.madadtech.com",
+    "Reform Agency": "www.reformadv.com",
 }
 
 # Strict host allowlist for bilingual discovery. Never feed a homepage,

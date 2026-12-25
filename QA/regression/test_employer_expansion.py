@@ -10,9 +10,17 @@ from QA.analysis import international_coverage
 from pipeline import core_ats, core_jobsps as board, core_search
 from pipeline.core_filter import technical_roles
 from pipeline.core_match import classify_posting_location
-from pipeline.local_registry import HOSTED
+from pipeline.local_registry import BOARDS, HOSTED
 
 BODY = "Build and test production software in Python and SQL and own deployment and maintenance. "
+
+
+def test_unavailable_direct_sites_keep_independent_hosted_routes():
+    names = ("IConnect Technologies", "Fratello Software House")
+    companies = [{"company name": n, "jobs website": BOARDS[n]} for n in names]
+    assert board.employer_profiles(companies) == {HOSTED[n]: n for n in names}
+    companies[0]["jobs website"] = "https://example.org/new"
+    assert board.employer_profiles(companies) == {HOSTED[names[1]]: names[1]}
 
 
 def test_profiles_are_bounded_rotating_and_respect_workbook_edits():
