@@ -50,6 +50,20 @@ def linkedin_signature(row, *, excerpt=False):
     return company, title, location, sha256(body.encode()).digest()
 
 
+def _history_key(value):
+    raw = text(value)
+    if raw.startswith(("urn:ja:linkedin:", "urn:ja:url:")):
+        return raw
+    key = posting_key(raw)
+    if len(key.encode()) > 1800:
+        return "urn:ja:url:" + sha256(key.encode()).hexdigest()
+    return key
+
+
+def _repost_key(signature):
+    return "urn:ja:linkedin:" + sha256(repr(signature).encode()).hexdigest()
+
+
 def _read_history(client, table, columns, user_id, timestamp=None, since=None):
     offset = 0
     while True:
@@ -136,7 +150,7 @@ class SupabaseJobTracker:
         try:
             seen = {
                 key for row in _read_history(self._client, "seen_jobs", "job_url", self.user_id)
-                if (key := posting_key(row.get("job_url")))
+                if (key := _history_key(row.get("job_url")))
             }
             # Historical dashboard results include leads, failed deliveries,
             # and rows saved before a tracker write was interrupted. Recover
@@ -145,7 +159,7 @@ class SupabaseJobTracker:
             columns = "job_url,title,company,location,description_excerpt"
             for row in _read_history(self._client, "job_results", columns, self.user_id):
                 if key := posting_key(row.get("job_url")):
-                    seen.add(key)
+                    seen.add(_history_key(key))
                     if role := listing_key(dict(row, source="careers_page")):
                         seen.add(role)
                     if signature := linkedin_signature(row, excerpt=True):
@@ -160,13 +174,20 @@ class SupabaseJobTracker:
             raise RuntimeError("Could not load complete job history.") from exc
 
     def is_seen(self, url: Optional[str]) -> bool:
-        return posting_key(url) in self.seen_urls
+        return _history_key(url) in self.seen_urls
 
     def is_repost(self, row):
-        return linkedin_signature(row, excerpt=True) in self.reposts
+        signature = linkedin_signature(row, excerpt=True)
+        return signature in self.reposts or bool(signature and _repost_key(signature) in self.seen_urls)
+
+    def remember_reposts(self, rows):
+        # Rejections have no dashboard row from which to recover this identity.
+        for row in rows:
+            if signature := linkedin_signature(row, excerpt=True):
+                self.mark_seen(_repost_key(signature))
 
     def mark_seen(self, url: Optional[str]) -> None:
-        url = posting_key(url)
+        url = _history_key(url)
         if not url:
             return
         if url not in self.seen_urls:
@@ -190,11 +211,12 @@ class SupabaseJobTracker:
             )
             self._pending = []
         except Exception as e:
-            # Don't lose the buffer — the cron tick will retry next run.
+            # Retain the buffer so the caller can retry before discarding the tracker.
             logger.error(
                 "SupabaseJobTracker.save FAILED for user %s (%d rows queued): %s",
                 self.user_id, len(rows), e,
             )
+            return False
 
 
 # ---------------------------------------------------------------------------

@@ -1698,7 +1698,9 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         completed_urls.update(completed["display_key"])
         for url in completed_urls:
             tracker.mark_seen(url)
-        tracker.save()
+        tracker.remember_reposts(completed.to_dict("records"))
+        if tracker.save() is False:
+            tracker.save()
 
         # 9. Send email (skipped on --dry-run). Honor the user's min-match floor
         # for the EMAIL ONLY — every result is still persisted above, so the
