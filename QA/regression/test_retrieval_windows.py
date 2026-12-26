@@ -37,6 +37,17 @@ def test_open_window_uses_first_publication_and_requires_live_evidence():
     assert plain.count("Junior Backend Developer") == 2
 
 
+def test_distinct_roles_before_another_city_for_the_same_opening():
+    rows = pd.DataFrame([dict(job(i), still_hiring=True, listed_date="date unknown",
+                              location=city, hiring_route="international")
+                         for i, city in enumerate(("London", "Paris", "Berlin"))])
+    rows.loc[0, "title"] = "Junior Python Developer"
+    with patch("pipeline.retrieval.MAX_OPEN_ROLES", 2):
+        result = select_open_roles(rows, "Built Python services", "entry")
+        assert result.title.nunique() == 2
+    assert len(select_open_roles(rows, "Built Python services", "entry")) == 3
+
+
 def test_ashby_location_labels_retained():
     rows = parse_ashby_payload({"jobs":[{"location":"Remote","secondaryLocations":[
         {"location":"London"}, {"name":"Paris"}, "Berlin", None]}]}, "Example")

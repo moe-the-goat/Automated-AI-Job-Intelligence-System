@@ -75,11 +75,19 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
     # Keep junior roles first, then interleave employers within each tier.
     # Backfill unused space instead of enforcing a hard employer cap.
     employers = Counter()
+    first_locations = {}
+
     def rank(item):
         (early, _, _), idx = item
-        key = (turns[idx], early, text(frame.loc[idx].get("company")).casefold())
+        row = frame.loc[idx]
+        key = (turns[idx], early, text(row.get("company")).casefold())
+        # Keep distinct requisitions. Give another city for the same title
+        # a later place within this turn, without losing route coverage.
+        role = (key, text(row.get("title")).casefold(), text(row.get("hiring_route")))
+        location = text(row.get("location")).casefold()
+        alternate = bool(key[2] and location and first_locations.setdefault(role, location) != location)
         employers[key] += 1
-        return (turns[idx], not early, employers[key])
+        return (turns[idx], not early, alternate, employers[key])
     diversified = sorted(sorted(ranked, reverse=True), key=rank)
     chosen = []
     for turn, group in groupby(diversified, key=lambda item: turns[item[1]]):
