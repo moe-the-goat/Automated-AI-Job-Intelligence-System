@@ -6,7 +6,7 @@ import re
 
 import pandas as pd
 
-from pipeline.core_match import EARLY_CAREER, text, experience_gap
+from pipeline.core_match import EARLY_CAREER, _EXPECTED_UNDERGRAD, text, experience_gap, is_internship
 from pipeline.core_shortlist import choose_coverage
 from pipeline.cv_evidence import skills
 from pipeline.open_role_turns import BASE_OPEN_ROLES, fingerprint
@@ -14,6 +14,22 @@ from pipeline.open_role_turns import BASE_OPEN_ROLES, fingerprint
 # Older jobs must come from a current first-party published jobs response.
 # The cap applies after seen, role, authorization and employer filters.
 MAX_OPEN_ROLES = 20  # Also bounded by app migration 0034.
+
+
+def _delivery_topics(value, *, candidate):
+    """Ranking evidence only. A skills list doesn't demonstrate delivery."""
+    topics = set()
+    for line in re.split(r"\n|(?<=[.!?])\s+", value):
+        if not re.search(r"\b(?:shipped|deployed|launched|released|live)\b", line, re.I):
+            continue
+        if re.search(r"\b(?:never|not|no|without|haven['’]t|plan to|want to)\b", line, re.I):
+            continue
+        if not candidate and not re.search(r"\b(?:you|experience|candidates?)\b", line, re.I):
+            continue
+        topics.update(skills(line))
+        if re.search(r"\b(?:AI|LLMs?|machine learning|artificial intelligence)\b", line, re.I):
+            topics.add("ai")
+    return topics
 
 
 def employer_windows(raw, hours, filter_fn):
@@ -53,6 +69,9 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
         spare = primary_slots - int((~older & priority).sum())
         limit = min(limit, max(BASE_OPEN_ROLES, spare))
     profile = skills(cv)
+    resume = cv.partition("\n\n=== PUBLIC GITHUB PROJECTS ===")[0] if level == "entry" else ""
+    years = {match[1] for match in _EXPECTED_UNDERGRAD.finditer(resume)}
+    delivered = _delivery_topics(resume, candidate=True)
     ranked = []
     turns = {}
     for idx, row in frame[older].iterrows():
@@ -70,7 +89,12 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
         previous = history.get(fingerprint(row)) if history else None
         turns[idx] = (1 + int(previous[0]), previous[1]) if previous else (0, 0)
         listed = text(row["listed_date"])
-        ranked.append(((level == "entry" and junior, min(6, overlap),
+        early = level == "entry" and junior
+        cohort = re.search(r"\b(?:graduate|new grad)(?: class of)?[ -]+(20\d\d)\b", row["title"], re.I)
+        aligned = early and (
+            (cohort is not None and years == {cohort[1]} and not is_internship(row))
+            or bool(delivered & _delivery_topics(body, candidate=False)))
+        ranked.append(((early, aligned, min(6, overlap),
                         "" if listed == "date unknown" else listed), idx))
     # Keep junior roles first, then interleave employers within each tier.
     # Backfill unused space instead of enforcing a hard employer cap.
@@ -78,7 +102,7 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
     first_locations = {}
 
     def rank(item):
-        (early, _, _), idx = item
+        (early, *_), idx = item
         row = frame.loc[idx]
         key = (turns[idx], early, text(row.get("company")).casefold())
         # Keep distinct requisitions. Give another city for the same title
