@@ -12,6 +12,7 @@ from pipeline.core_posting import job_postings, posting_expired, posting_records
 
 
 CAREERS = {
+    "softwire": ("Softwire", "https://www.softwire.com/careers/open-roles"),
     "complear": ("Complear", "https://complear.com/careers"),
     "pandalogic": ("Pandalogic", "https://www.pandalogic.us/careers"),
     "neofelis": ("NeoFelis Labs", "https://www.neofelislabs.co.uk/careers"),
@@ -38,12 +39,16 @@ def _text(node):
     return " ".join(node.stripped_strings) if node else ""
 
 
-def _page(url):
+def _html(url):
     response = requests.get(url, timeout=(3, 5), headers={"User-Agent": USER_AGENT}, allow_redirects=False)
     response.raise_for_status()
     if response.status_code != 200:
         raise ValueError("Unexpected career page status")
-    page = BeautifulSoup(response.content, "html.parser", from_encoding="utf-8")
+    return BeautifulSoup(response.content, "html.parser", from_encoding="utf-8")
+
+
+def _page(url):
+    page = _html(url)
     # Pandalogic streams the actual articles after a loading placeholder,
     # without canonical links. Only accept its fixed host and named pages.
     if url.startswith("https://www.pandalogic.us/careers"):
@@ -249,6 +254,39 @@ def _neofelis_role(page, url, title, company):
     return row if source_description(row).quality == "source" else None
 
 
+def _softwire(index):
+    # The site renders its vacancies from embedded slugs. Never fetch a URL
+    # supplied by the index. Verify the intake again on the application form.
+    data = " ".join(tag.get_text() for tag in _html(index).select("script")).replace('\\"', '"')
+    years = set(re.findall(r'"slug":"graduate-consultant-software-engineer-(20\d\d)"', data))
+    if not years:
+        raise ValueError("No recognized Softwire graduate intake")
+    rows = []
+    for year in sorted(years, reverse=True)[:2]:
+        url = f"{index}/graduate-consultant-software-engineer-{year}"
+        main = _html(url).main
+        title = f"Graduate Consultant Software Engineer {year}"
+        if not main or _text(main.h1) != title:
+            raise ValueError("Unexpected graduate intake")
+        body = _text(main)
+        location = "London | Cambridge | Manchester"
+        links = {a["href"] for a in main.select("a[href]") if _text(a) == "Apply Now"}
+        if ("This is a permanent role" not in body or "Location " + location not in body
+                or re.search(r"applications (?:are )?closed|no longer accepting", body, re.I)
+                or len(links) != 1):
+            continue
+        link = links.pop()
+        if not re.fullmatch(r"https://online\.softwire\.com/apply/form\?vacancyCode=[a-zA-Z0-9]+", link):
+            continue
+        form = _html(link).select_one('form#application[action="/apply/submit"]')
+        if _text(form and form.select_one("strong")) != f"Consultant software engineer {year} UK":
+            continue
+        rows.append(dict(company="Softwire", title=title, job_url=url, location=location,
+                         description=body, description_completeness="full", date_posted="",
+                         is_remote=False, job_type="fulltime", job_type_is_inferred=False))
+    return rows
+
+
 def fetch_careers_jobs(token, company, *, reader=None):
     """A changed detail must be noticed even if the index is unchanged."""
     if reader is not None:
@@ -256,6 +294,8 @@ def fetch_careers_jobs(token, company, *, reader=None):
     expected, index = CAREERS[token]
     if company != expected:
         raise ValueError("Unexpected employer")
+    if token == "softwire":
+        return _softwire(index)
     page = _page(index)
     links = list(dict.fromkeys(_links(token, index, page if token == "pandalogic" else page.main)))
     if not links:

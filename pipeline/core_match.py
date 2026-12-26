@@ -113,7 +113,7 @@ _REMOTE = re.compile(r"\b(?:remote|telecommut\w*|work from home)\b|عن ب[ُ]?�
 _CONDITIONAL_SCOPE = re.compile(
     r"\b(?:select(?:ed)? countries|eligible countries|approved countries|countries where we|"
     r"within (?:our|the) hiring regions|only (?:in|from) (?:these|the following)|"
-    r"except(?: for)?|excluding(?! internships, research and/or teaching assistant roles)|"
+    r"except(?! the final one are conducted remotely\b)(?: for)?|excluding(?! internships, research and/or teaching assistant roles)|"
     r"must (?:be (?:based|located)|reside) in|"
     r"(?:only|limited) to candidates (?:in|from))\b", re.I
 )
@@ -388,6 +388,13 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
         r"\bwork(?:ing)? (?:remotely )?from anywhere (?:within|in) (?:the )?"
         r"(United States|USA|U\.S\.A?|United Kingdom|Canada|Australia|India|Germany)\b", body, re.I)
     sponsorship = _sponsor_evidence(body) and not _NO_SPONSOR.search(body)
+    if (text(row.get("company")) == "Softwire" and "This is a permanent role" in body
+            and re.fullmatch(r"https://www\.softwire\.com/careers/open-roles/graduate-consultant-software-engineer-20\d\d",
+                             text(row.get("job_url")))
+            and "For permanent roles, Softwire offers visa sponsorship for non-UK nationals and will cover "
+                "application costs for a Skilled Worker visa" in " ".join(body.split())
+            and not _NO_SPONSOR.search(body)):
+        sponsorship = True
     if (not sponsorship and re.search(r"\bJapan\b", location, re.I)
             and re.search(r"\bfor international candidates, [^\n.!?]{1,55} Japan office provides visa sponsorship "
                           r"to ensure a smooth transition to Japan\.", body, re.I)
