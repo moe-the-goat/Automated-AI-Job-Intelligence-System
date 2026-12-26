@@ -12,6 +12,9 @@ from pipeline.core_posting import job_postings, posting_expired, posting_records
 
 
 CAREERS = {
+    "yc-terrakotta": ("Terrakotta", "https://www.ycombinator.com/companies/terrakotta/jobs"),
+    "yc-rudus": ("Rudus", "https://www.ycombinator.com/companies/rudus/jobs"),
+    "yc-karumi": ("Karumi", "https://www.ycombinator.com/companies/karumi/jobs"),
     "tpp": ("TPP", "https://tpp-careers.com/roles/"),
     "softwire": ("Softwire", "https://www.softwire.com/careers/open-roles"),
     "complear": ("Complear", "https://complear.com/careers"),
@@ -327,6 +330,9 @@ def fetch_careers_jobs(token, company, *, reader=None):
     expected, index = CAREERS[token]
     if company != expected:
         raise ValueError("Unexpected employer")
+    if token.startswith("yc-"):
+        from pipeline.yc_graduates import sponsored_jobs
+        return sponsored_jobs(index, company, _html)
     if token == "tpp":
         return _tpp(index)
     if token == "softwire":

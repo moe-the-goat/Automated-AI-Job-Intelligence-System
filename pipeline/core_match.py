@@ -388,6 +388,10 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
         r"\bwork(?:ing)? (?:remotely )?from anywhere (?:within|in) (?:the )?"
         r"(United States|USA|U\.S\.A?|United Kingdom|Canada|Australia|India|Germany)\b", body, re.I)
     sponsorship = _sponsor_evidence(body) and not _NO_SPONSOR.search(body)
+    if (body.startswith("Visa: Will sponsor\n") and not _NO_SPONSOR.search(body)
+            and re.fullmatch(r"https://www\.ycombinator\.com/companies/[\w-]+/jobs/[\w-]+",
+                             text(row.get("job_url")))):
+        sponsorship = True
     if (text(row.get("company")) == "Softwire" and "This is a permanent role" in body
             and re.fullmatch(r"https://www\.softwire\.com/careers/open-roles/graduate-consultant-software-engineer-20\d\d",
                              text(row.get("job_url")))
