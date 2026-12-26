@@ -120,14 +120,16 @@ class LostLease(Exception):
 def restore(state, tracker, blocked):
     """Recheck seen and blocked rules and retain the verified source for short deferrals."""
     from pipeline.core_posting import PostingDescription, _posting_cache_key
-    from pipeline.core_match import text
+    from pipeline.core_match import listing_key, text
     cache = {}
     blocked = {text(company).casefold() for company in blocked}
 
     def frame(rows):
         accepted = []
         for row in rows:
-            if (tracker.is_seen(row.get("job_url")) or tracker.is_seen(row.get("verified_posting_url"))
+            if (tracker.is_seen(listing_key(row)) or tracker.is_seen(row.get("verified_posting_url"))
+                    or tracker.is_seen(row.get("job_url_direct"))
+                    or tracker.is_repost(row) is True
                     or " ".join(text(row.get("company")).casefold().split()) in blocked):
                 continue
             if row.get("description_quality") in ("verified", "source") and row.get("description"):

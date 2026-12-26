@@ -18,11 +18,12 @@ Env:
   SUPABASE_SERVICE_ROLE_KEY    required — server-side, NEVER ship to the browser
 """
 
+from hashlib import sha256
 import os
 from typing import Optional
 
 from pipeline.logging_setup import get_logger
-from pipeline.core_match import posting_key
+from pipeline.core_match import listing_key, posting_key, text
 
 logger = get_logger(__name__)
 
@@ -31,16 +32,32 @@ logger = get_logger(__name__)
 # 50 times reuses the same connection pool instead of reconnecting per call.
 _CACHED_CLIENT = None
 _HISTORY_PAGE_SIZE = 500
+DESCRIPTION_EXCERPT_CHARS = 1000
 
 
-def _read_history(client, table, columns, user_id, timestamp, since):
+def linkedin_signature(row, *, excerpt=False):
+    """Catch new LinkedIn IDs with the same role, employer, location and substantial text."""
+    if not posting_key(row.get("job_url")).startswith("https://www.linkedin.com/jobs/view/"):
+        return None
+    company, title, location = (" ".join(text(row.get(k)).casefold().split())
+                                for k in ("company", "title", "location"))
+    body = text(row.get("description")) or text(row.get("description_excerpt"))
+    if excerpt:
+        body = body[:DESCRIPTION_EXCERPT_CHARS]
+    body = " ".join(body.split())
+    if not company or not title or len(body) < 300:
+        return None
+    return company, title, location, sha256(body.encode()).digest()
+
+
+def _read_history(client, table, columns, user_id, timestamp=None, since=None):
     offset = 0
     while True:
-        response = (
-            client.table(table).select(columns).eq("user_id", user_id)
-            .gte(timestamp, since).order("job_url")
-            .range(offset, offset + _HISTORY_PAGE_SIZE - 1).execute()
-        )
+        query = client.table(table).select(columns).eq("user_id", user_id)
+        if timestamp:
+            query = query.gte(timestamp, since)
+        query = query.order("id" if table == "job_results" else "job_url")
+        response = query.range(offset, offset + _HISTORY_PAGE_SIZE - 1).execute()
         page = response.data or []
         yield from page
         if len(page) < _HISTORY_PAGE_SIZE:
@@ -89,14 +106,6 @@ def reset_client_cache():
 # SupabaseJobTracker
 # ---------------------------------------------------------------------------
 
-# Cap how many seen_jobs we load per user. The table is unbounded over time,
-# but the only useful contents are URLs from runs within the lookback window
-# of the underlying job sources (LinkedIn/Indeed/APIs all surface at most ~30
-# days of history). Reading 2 years of stale rows just to dedup against
-# yesterday's batch wastes round-trip bytes.
-SEEN_JOBS_LOOKBACK_DAYS = 60
-
-
 class SupabaseJobTracker:
     """Drop-in replacement for core_filter.JobTracker, backed by `seen_jobs`.
 
@@ -105,7 +114,7 @@ class SupabaseJobTracker:
       - mark_seen(url) -> None
       - save() -> None
 
-    Loads the user's recent seen URLs into memory on construction (one SELECT)
+    Loads the user's evaluated and displayed URLs in pages on construction
     so every is_seen() during the run is O(1). New URLs are buffered and
     flushed in a single UPSERT on save().
 
@@ -125,28 +134,36 @@ class SupabaseJobTracker:
 
     def load(self):
         try:
-            from datetime import datetime, timedelta, timezone
-
-            since = (
-                datetime.now(timezone.utc) - timedelta(days=SEEN_JOBS_LOOKBACK_DAYS)
-            ).isoformat()
-            self.seen_urls = {
-                key for row in _read_history(self._client, "seen_jobs", "job_url", self.user_id, "evaluated_at", since)
+            seen = {
+                key for row in _read_history(self._client, "seen_jobs", "job_url", self.user_id)
                 if (key := posting_key(row.get("job_url")))
             }
+            # Historical dashboard results include leads, failed deliveries,
+            # and rows saved before a tracker write was interrupted. Recover
+            # role-specific keys too, since shared careers links omit them.
+            reposts = set()
+            columns = "job_url,title,company,location,description_excerpt"
+            for row in _read_history(self._client, "job_results", columns, self.user_id):
+                if key := posting_key(row.get("job_url")):
+                    seen.add(key)
+                    if role := listing_key(dict(row, source="careers_page")):
+                        seen.add(role)
+                    if signature := linkedin_signature(row, excerpt=True):
+                        reposts.add(signature)
+            self.seen_urls = seen
+            self.reposts = reposts
             logger.info(
                 "SupabaseJobTracker: loaded %d seen URL(s) for user %s.",
                 len(self.seen_urls), self.user_id,
             )
-        except Exception as e:
-            logger.warning(
-                "SupabaseJobTracker.load failed for user %s: %s. Treating as empty.",
-                self.user_id, e,
-            )
-            self.seen_urls = set()
+        except Exception as exc:
+            raise RuntimeError("Could not load complete job history.") from exc
 
     def is_seen(self, url: Optional[str]) -> bool:
         return posting_key(url) in self.seen_urls
+
+    def is_repost(self, row):
+        return linkedin_signature(row, excerpt=True) in self.reposts
 
     def mark_seen(self, url: Optional[str]) -> None:
         url = posting_key(url)
@@ -164,7 +181,6 @@ class SupabaseJobTracker:
         now = datetime.now(timezone.utc).isoformat()
         rows = [{"user_id": self.user_id, "job_url": url, "evaluated_at": now} for url in self._pending]
         try:
-            # A new delivery after the lookback must start a new suppression window.
             self._client.table("seen_jobs").upsert(
                 rows, on_conflict="user_id,job_url"
             ).execute()

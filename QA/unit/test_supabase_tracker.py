@@ -2,7 +2,7 @@
 
 Locks the contract that SupabaseJobTracker is a true drop-in for the
 file-backed JobTracker:
-  * load() pulls only this user's rows from the last 60 days,
+  * load() combines this user's seen and displayed postings across all runs,
   * is_seen / mark_seen behave like a set,
   * save() bulk-upserts buffered URLs and clears the buffer,
   * upsert failure does NOT lose the buffer (next tick retries),
@@ -117,7 +117,7 @@ class _FakeClient:
 # Tests
 # ---------------------------------------------------------------------------
 
-def test_load_filters_by_user_and_recency():
+def test_load_filters_by_user_without_expiring_still_open_postings():
     client = _FakeClient()
     client.store["seen_jobs"] = [
         {"user_id": "user-a", "job_url": "https://a/1", "evaluated_at": "2099-01-01T00:00:00+00:00"},
@@ -130,7 +130,35 @@ def test_load_filters_by_user_and_recency():
     assert tracker.is_seen("https://a/1")
     assert tracker.is_seen("https://a/2")
     assert not tracker.is_seen("https://b/1"), "must not see other users' rows"
-    assert not tracker.is_seen("https://a/old"), "stale row outside the 60-day window must be excluded"
+    assert tracker.is_seen("https://a/old")
+
+
+def test_displayed_leads_recover_missing_tracker_rows_without_merging_shared_page_roles():
+    from pipeline.core_match import listing_key
+    client = _FakeClient()
+    row = dict(user_id="u", job_url="https://a/careers", title="Junior Engineer", source="careers_page")
+    client.store["job_results"] = [
+        dict(row, job_url=f"https://a/jobs/{i}", ai_evaluated=False) for i in range(1050)
+    ] + [row, dict(row, user_id="v", job_url="https://b/other"), dict(row)]
+    tracker = SupabaseJobTracker("u", client=client)
+    assert tracker.is_seen("https://a/jobs/999?utm_source=weekly")
+    assert tracker.is_seen(listing_key(row))
+    assert not tracker.is_seen(listing_key(dict(row, title="Backend Developer")))
+    assert not tracker.is_seen("https://b/other")
+
+
+def test_missing_dashboard_history_stops_search():
+    class Unavailable(_FakeClient):
+        def table(self, name):
+            if name == "job_results":
+                raise RuntimeError("cannot read results")
+            return super().table(name)
+    try:
+        SupabaseJobTracker("u", client=Unavailable())
+    except RuntimeError as exc:
+        assert "complete job history" in str(exc)
+    else:
+        raise AssertionError("History outage should not silently requeue old jobs")
 
 
 def test_mark_seen_then_save_upserts_only_new_rows():

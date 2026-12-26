@@ -86,6 +86,7 @@ from pipeline.funnel import Funnel, before_ranking, digest_leads
 # Resend, which required a verified custom domain to reach arbitrary addresses.
 from pipeline.core_email_smtp import send_email as send_email_transport
 from pipeline.core_supabase import (
+    DESCRIPTION_EXCERPT_CHARS,
     SupabaseConfigError,
     SupabaseJobTracker,
     get_service_client,
@@ -94,8 +95,7 @@ from pipeline.core_supabase import (
 )
 from pipeline.run_mode import preview, search_mode, sample_preview
 from pipeline.retrieval import employer_windows, select_open_roles, hybrid_rank, still_hiring_label
-from pipeline.open_role_turns import admissions, fingerprint, load_turns, save_turn
-from pipeline.lead_recheck import eligible_rechecks, suppress_repeated_leads
+from pipeline.open_role_turns import admissions, load_turns, save_turn
 from pipeline.core_feedback_supabase import (
     count_feedback_entries,
     RAG_FEEDBACK_THRESHOLD,
@@ -120,7 +120,6 @@ AI_EVAL_TOP_N = 55                  # matched to the legacy global scraper so th
                                     # too few cleared the bar, ~8-9 vs the old ~20+)
 WILDCARD_COUNT = 5
 LOWER_RANKED_EVAL_LIMIT = SECONDARY_SLOT_LIMIT
-DESCRIPTION_EXCERPT_CHARS = 1000    # persisted to job_results so Tab B survives URL rot
 
 # Minimum ABSOLUTE CV-similarity a GLOBAL job must clear to be worth an AI
 # verdict. Ranking (weighted_score) only ORDERS jobs; on a thin day the top-N
@@ -1394,7 +1393,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
     state = work.claim() if resume else None
     if resume and not state:
         return
-    tracker = SupabaseJobTracker(user_id, client=client)
+    tracker = None
     stats = {"scraped": 0, "filtered": 0, "ai_evaluated": 0, "approved": 0, "lower_ranked": 0}
     # Email-delivery outcome (Tier D). Defaults to "none" (no email this run) and
     # is set to sent/failed/skipped in the email block below.
@@ -1402,6 +1401,9 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
     email_error = None
 
     try:
+        # If history cannot be read, retry later rather than spending AI
+        # credits on an entire run of potentially repeated postings.
+        tracker = SupabaseJobTracker(user_id, client=client)
         # 1. Build the RAG / digest preferences provider
         feedback_embed_key = (
             os.environ.get("GEMINI_EMBED2_API_KEY")
@@ -1425,7 +1427,6 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             return preference_cache[key]
 
         audit = Funnel()
-        rechecks = set()
         if state and not work.stale(state):
             ai_set, lower_ranked, description_cache = review_work.restore(
                 state, tracker, load_blocked_companies(user_id, client))
@@ -1473,18 +1474,6 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                             user_id, len(global_jobs), len(g))
                 if not g.empty:
                     filtered_parts.append(g)
-                # Managed resumes always enforce seen history. Do not queue
-                # exceptions there until they can be revalidated on resume.
-                if not managed and not dry_run:
-                    rechecks = eligible_rechecks(client, user, global_jobs, tracker, experience_level)
-                    if rechecks:
-                        retry = global_jobs[global_jobs["job_url"].map(posting_key).isin(rechecks)
-                                            & global_jobs["still_hiring"].eq(True)
-                                            & global_jobs["source"].str.startswith("ats_", na=False)]
-                        retry = apply_pipeline_filters(retry, experience_level=experience_level,
-                                                       preserve_postings=True)
-                        if not retry.empty:
-                            filtered_parts.append(retry)
             if not local_jobs.empty:
                 l = apply_pipeline_filters(local_jobs, tracker=tracker, local=True, experience_level=experience_level, preserve_postings=True)
                 # Local is the differentiator — log scraped→survived so a big gap here
@@ -1511,9 +1500,6 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             audit.stage(combined, "prepared")
             has_older = "still_hiring" in combined and combined["still_hiring"].eq(True).any()
             turns = load_turns(client, user_id) if has_older else {}
-            if rechecks and not combined.empty:
-                for row in combined[combined["posting_key"].isin(rechecks)].to_dict("records"):
-                    turns.pop(fingerprint(row), None)
             top_n = max(1, int(user.get("ai_eval_top_n") or AI_EVAL_TOP_N))
             combined = select_open_roles(combined, user["cv_text"], experience_level, history=turns,
                                          paths=paths, primary_slots=top_n + WILDCARD_COUNT)
@@ -1522,7 +1508,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             description_cache = {}
             probe_limit = 12 if sample_preview() else min(120, 2 * (top_n + WILDCARD_COUNT + LOWER_RANKED_EVAL_LIMIT))
             combined = before_ranking(combined, paths, user["cv_text"], experience_level,
-                                      description_cache, audit, limit=probe_limit,
+                                      description_cache, audit, limit=probe_limit, tracker=tracker,
                                       budget=getattr(api_cache, 'probe_budget', None))
             logger.info("Source quality before ranking: %s", dict(audit.counts))
             stats["filtered"] = int(len(combined))
@@ -1646,7 +1632,6 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 ai_set, lower_ranked, evaluate, audit, secondary_limit=LOWER_RANKED_EVAL_LIMIT,
                 cerebras_key=cerebras_key, groq_key=groq_key, gemini_key=gemini_key,
             )
-        suppress_repeated_leads(scored, rechecks)
         stats["ai_evaluated"] = int(scored["verdict_received"].sum())
         logger.info(
             "Shortlist: %d candidates, %d verdicts, %d provider failures, %d skipped, "
@@ -1698,6 +1683,17 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         stats["lower_ranked"] = len(lower_ranked)
         logger.info("User %s: persisted %d job_results row(s).", user_id, persisted)
 
+        # Results are already visible on the dashboard. Email transport failure
+        # must not trigger another verdict. Remember rejected verdicts too, but
+        # leave genuinely unscored jobs eligible for a later run.
+        unique_saved_keys = set(pd.concat([valid_top, lower_ranked])["display_key"])
+        completed = scored[scored["verdict_received"] | scored["display_key"].isin(unique_saved_keys)]
+        completed_urls = set(completed["posting_key"])
+        completed_urls.update(completed["display_key"])
+        for url in completed_urls:
+            tracker.mark_seen(url)
+        tracker.save()
+
         # 9. Send email (skipped on --dry-run). Honor the user's min-match floor
         # for the EMAIL ONLY — every result is still persisted above, so the
         # dashboard shows the full set for review/feedback; the digest is curated.
@@ -1744,26 +1740,15 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 logger.warning("User %s: email send failed — run success, email FAILED: %s",
                                user_id, email_error)
 
-        # Dashboard-only results have already been presented. A failed
-        # email must still be retryable, so only mark its rows on success.
-        saved = pd.concat([valid_top, lower_ranked])
-        kept_keys = set(saved.loc[~saved["posting_key"].isin(digest["posting_key"]), "display_key"])
-        if email_status == "sent":
-            kept_keys.update(email_top["display_key"])
-            kept_keys.update(email_lower["display_key"])
-        related = scored[scored["display_key"].isin(kept_keys)]
-        kept_urls = set(related["posting_key"])
-        kept_urls.update(filter(None, related["verified_posting_url"]))
-        for url in kept_urls:
-            tracker.mark_seen(url)
+        related = scored[scored["display_key"].isin(unique_saved_keys)]
+        kept_urls = set(related["posting_key"]) | unique_saved_keys
         survivors = {u: v for u, v in trusted_embeddings.items() if posting_key(u) in kept_urls and v is not None}
         if survivors:
             save_job_embedding_history(user_id, survivors, client=client)
 
         _finalize_run(client, run_id, status="success", **stats,
                       email_status=email_status, email_error=email_error)
-        tracker.save()
-        if email_status != "failed" and admitted:
+        if admitted:
             save_turn(client, user_id, run_id, admitted, scored.loc[scored["verdict_received"], "posting_key"])
 
     except review_work.LostLease:
@@ -1794,7 +1779,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         # well before the full cadence would have allowed.
         if owns_schedule:
             _set_next_run(client, user_id, _compute_retry())
-        tracker.save()
+        if tracker is not None:
+            tracker.save()
         return False
 
     finally:
