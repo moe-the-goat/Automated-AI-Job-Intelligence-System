@@ -51,7 +51,7 @@ def test_three_pass_rotation_and_per_user_isolation():
     assert list(admissions(independent).values()) == history[0]["admitted"]
 
 
-def test_pending_precedes_repeats_and_changed_content_counts_as_new():
+def test_pending_can_retry_but_scored_history_cannot_refill_empty_slots():
     rows = [role(i) for i in range(14)]
     history = {fingerprint(row): (True, -3) for row in rows}
     history[fingerprint(rows[0])] = (False, 0)
@@ -59,7 +59,7 @@ def test_pending_precedes_repeats_and_changed_content_counts_as_new():
     rows[2]["job_url"] += "?utm_source=test"
     assert fingerprint(rows[2]) == fingerprint(role(2))
     selected = select(rows, history)
-    assert selected.posting_key.tolist()[:2] == [rows[1]["posting_key"], rows[0]["posting_key"]]
+    assert selected.posting_key.tolist() == [rows[1]["posting_key"], rows[0]["posting_key"]]
     assert "is_valid" not in selected
 
 
@@ -94,7 +94,7 @@ def test_adaptive_window_protects_current_and_local_roles_and_bounded_profiles()
 def test_extra_admissions_go_only_to_unscored_eligible_jobs():
     rows = [role(i) for i in range(25)]
     history = {fingerprint(row): (True, -1) for row in rows}
-    assert len(admissions(select(rows, history))) == 10
+    assert not admissions(select(rows, history))
     for item in rows[:14]:
         history[fingerprint(item)] = (False, 0)
     assert set(admissions(select(rows, history))) == {r["posting_key"] for r in rows[:14]}

@@ -14,6 +14,7 @@ from pipeline.core_posting import (
     use_feed_description, source_description,
 )
 from pipeline.core_shortlist import shortlist_metadata
+from pipeline.core_supabase import linkedin_signature
 from pipeline.cv_evidence import skills
 
 
@@ -62,7 +63,7 @@ def _probe_order(rows, cv, level):
     return sorted(sorted(ordered, key=turn), key=host_turn)
 
 
-def before_ranking(frame, paths, cv, level, cache, audit, *, limit=60, seconds=150, budget=None):
+def before_ranking(frame, paths, cv, level, cache, audit, *, limit=60, seconds=150, budget=None, tracker=None):
     """Resolve exact postings before embedding. Never score an empty fallback."""
     if frame.empty:
         return frame
@@ -71,6 +72,9 @@ def before_ranking(frame, paths, cv, level, cache, audit, *, limit=60, seconds=1
         original = text(row.get("job_url"))
         direct = text(row.get("job_url_direct"))
         alternate = supported_posting(direct, alternate=True) and posting_key(direct) != posting_key(original)
+        if tracker is not None and ((alternate and tracker.is_seen(direct)) or tracker.is_repost(row) is True):
+            audit.counts[source(row)]["seen_direct"] += 1
+            continue
         if row["_complete_source"] and not alternate:
             ready.append(row)
         elif not alternate and (not supported_posting(original) or source(row) == "careers_page"):
@@ -142,11 +146,15 @@ def before_ranking(frame, paths, cv, level, cache, audit, *, limit=60, seconds=1
             counts[skip["skip_category"]] += 1
             continue
         key = posting_key(checked.get("verified_posting_url")) or row["posting_key"]
-        if key in seen:
+        checked.update(description=body, _complete_source=True)
+        signature = linkedin_signature(checked)
+        if (key in seen or signature in seen
+                or (tracker is not None and (tracker.is_seen(key) or tracker.is_repost(checked) is True))):
             counts["duplicate"] += 1
             continue
         seen.add(key)
-        checked.update(description=body, _complete_source=True)
+        if signature:
+            seen.add(signature)
         checked.update(shortlist_metadata(checked, paths, body))
         checked["_no_known_gap"] = not experience_gap(body, level, cv)
         checked["_early"] = level == "entry" and bool(EARLY_CAREER.search(row["title"]))

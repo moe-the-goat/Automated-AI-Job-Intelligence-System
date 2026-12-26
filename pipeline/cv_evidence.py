@@ -11,7 +11,7 @@ _ALIASES = {
     "html5": "html", "css3": "css",
 }
 _TERMS = set("""
-python postgres docker linux ubuntu java javascript typescript ruby rust scala php kotlin swift
+python postgres docker linux ubuntu java javascript typescript ruby rust scala php kotlin swift elixir
 fastapi django flask spring laravel sql mysql sqlite mongodb redis dynamodb supabase
 react vue angular nodejs nextjs graphql rest express flutter android ios
 pandas numpy spark airflow snowflake dbt kafka databricks lightgbm pytorch tensorflow

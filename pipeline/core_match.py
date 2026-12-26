@@ -56,8 +56,7 @@ _RELOCATION = re.compile(
     r"with (?:UK )?skilled worker visa sponsorship)|"
     # International applications alone do not imply that a visa is available.
     r"open to international (?:applicants|candidates) (?:ready|willing) to relocate\b[^.!?]{0,180}[.!]\s*"
-    r"we(?:['’]ll| will) (?:support you with|provide|offer) visa (?:assistance|support)|"
-    r"international applicants (?:are welcome|are encouraged to apply|may apply))\b", re.I
+    r"we(?:['’]ll| will) (?:support you with|provide|offer) visa (?:assistance|support))\b", re.I
 )
 _NO_SPONSOR = re.compile(
     r"\b(?:no (?:visa )?sponsorship|(?:visa )?sponsorship (?:is )?not (?:available|offered|provided)|"
@@ -103,7 +102,7 @@ _NO_HIRING = re.compile(
 )
 _REMOTE_CANDIDATES = re.compile(
     r"\b(?:this|the) (?:fully remote |remote )?(?:role|job|position) is open to (?:candidates|applicants) "
-    r"(?:based |located )?in ([^\n.;:]{2,75})", re.I
+    r"(?:(?:based |located |residing )?in|from) (?:the )?(?!following countries\b)([^\n.;:]{2,150})", re.I
 )
 _FOREIGN_US_CITY = re.compile(
     r"\b(?:(?:east |new )?palestine,?\s+(?:tx|texas|oh|ohio|indiana)|new palestine,\s*in|"
@@ -133,6 +132,7 @@ _ALIASES = {
     "u.s.a.": "united states", "uk": "united kingdom", "gb": "united kingdom",
     "uae": "united arab emirates", "eu only": "eu", "tr": "turkey",
     "state of palestine": "palestine", "palestinian territories": "palestine",
+    "palestinian territory": "palestine", "occupied palestinian territory": "palestine",
     "west bank": "palestine", "gaza": "palestine", "ps": "palestine",
 }
 _PALESTINE = re.compile(
@@ -303,6 +303,7 @@ _HIRING_COUNTRIES = re.compile(
     r"\b(?:we (?:are )?(?:currently )?(?:able to |can |only )?hire (?:only )?in the following(?: countries)?"
     r"|(?:this (?:remote )?(?:role|position|job) is open to (?:applicants|candidates) "
     r"(?:based |located )?(?:in|from) the following countries|eligible work locations|"
+    r"eligible countries|remote hiring locations|"
     r"countries (?:eligible|approved) for this (?:role|position|job))(?=\s*:)"
     r"|(?:eligible|approved|supported) hiring countries|hiring (?:is )?limited to(?: the following countries)?"
     r"|(?:we )?(?:only hire|hire only) (?:in|from))\s*:?\s*"
@@ -315,12 +316,14 @@ _RELOCATION_REQUIRED = re.compile(
 )
 
 
-def _listed_hiring_countries(body):
-    """Distinguish exhaustive hiring lists from a company's current staff footprint."""
-    match = _HIRING_COUNTRIES.search(body)
-    if not match:
-        return None
+def _hiring_list(body, match):
     places = match[1]
+    # Only join contiguous bullets. Never absorb the next section or a list
+    # of countries where the employer already has offices or customers.
+    if re.match(r"[-•*][ \t]+", places):
+        bullets = re.match(r"(?:\n[ \t]*[-•*][ \t]+[^\n]{1,80}){0,100}", body[match.end():])
+        places = ", ".join(re.sub(r"^[ \t]*[-•*][ \t]+", "", line).rstrip(".")
+                           for line in (places + bullets[0]).splitlines())
     if _FOREIGN_US_CITY.search(places) or re.search(r"\b(?:except|excluding|not|unless)\b", places, re.I):
         return set()
     # Some boards list US states and non-US countries under separate headings.
@@ -329,9 +332,17 @@ def _listed_hiring_countries(body):
         if not countries:
             return set()
         places = "United States, " + countries[1]
-    if re.search(r"\b(?:such as|including|for example|among others)\b", places, re.I) or places.rstrip().endswith(","):
+    if (re.search(r"\b(?:such as|including|for example|among others|subject to|if|provided that|"
+                  r"depending on|with (?:existing |valid )?work authori[sz]ation)\b", places, re.I)
+            or places.rstrip().endswith(",")):
         return set()
     return _scope_names(places.replace("*", ""))
+
+
+def _listed_hiring_countries(body):
+    """An explicit role-level list cannot broaden a narrower hiring list."""
+    lists = [_hiring_list(body, match) for match in _HIRING_COUNTRIES.finditer(body)]
+    return set.intersection(*lists) if lists else None
 
 
 def classify_posting_location(row, description=None, home_country="Palestine"):
@@ -431,8 +442,12 @@ def _location_policy(row, description, home_country):
     )
     body_includes_home = False
     if remote:
-        body_includes_home = any(home in _scope_names(m[1]) and not _FOREIGN_US_CITY.search(m[1])
-                                 for m in _REMOTE_CANDIDATES.finditer(body))
+        for invitation in _REMOTE_CANDIDATES.finditer(body):
+            places = _hiring_list(body, invitation)
+            if home in places:
+                body_includes_home = True
+            elif not places or places <= _NAMED_SCOPES:
+                return "unknown", f"The posting names {invitation[1]} for this role. Verify hiring from {home_country}.", ""
     for restriction in restrictions:
         body_scopes = _scope_names(restriction[1])
         if body_scopes and body_scopes <= (_NAMED_SCOPES | {home}):
@@ -513,7 +528,10 @@ def _location_policy(row, description, home_country):
         return "unknown", "Office attendance is mentioned. The workplace needs confirmation.", ""
     if body_includes_home and not authorization and not _NO_GLOBAL_REMOTE.search(body):
         return "eligible", f"Remote hiring area includes {home_country}.", "remote"
-    if authorization or _CONDITIONAL_SCOPE.search(_REGION_RESIDENCE.sub("", body) if region else body):
+    conditions = _REGION_RESIDENCE.sub("", body) if region else body
+    if listed and home in listed:
+        conditions = re.sub(r"\beligible countries\s*:", "", conditions, flags=re.I)
+    if authorization or _CONDITIONAL_SCOPE.search(conditions):
         return "unknown", "The posting mentions a hiring restriction. Check the eligible locations.", ""
     if remote and listed and home in listed and not _NO_GLOBAL_REMOTE.search(body):
         if re.search(r"\b(?:citizens|residents) only\b", body, re.I):
@@ -839,13 +857,35 @@ def _optional_only(quote, description):
 
 
 _DUTY_HEADING = re.compile(
-    r"\b(?:responsibilities|what you(?:['’]ll| will) do)[\s:•–—-]+"
+    r"\b(?:responsibilities|what you(?:['’]ll| will) (?:do|work on|own))[\s:•–—-]+"
     r"(?:in your first \d+ (?:days?|weeks?|months?)[\s:•–—-]+)?"
 )
 _DUTY_ACTION = re.compile(
     r"[•–— -]*(?:run|assist|build|write|develop|implement|maintain|test|design|deploy|"
-    r"support|monitor|ship|fix|review|debug|document)\b"
+    r"support|monitor|ship|fix|review|debug|document|own|learn|add|define|work with|"
+    r"collect|improve|evaluate|optimize)\b"
 )
+
+
+def _duty_list_item(phrase, description):
+    """Keep bullet boundaries when the employer omitted sentence punctuation."""
+    heading = False
+    for raw in description.splitlines():
+        line = _normalized(raw).strip("•–— -*")
+        if not line:
+            continue
+        if _DUTY_HEADING.fullmatch(line + " "):
+            heading = True
+            continue
+        if not heading:
+            continue
+        if re.fullmatch(r"in your first \d+ (?:days?|weeks?|months?)|every week", line.rstrip(":")):
+            continue
+        if not _DUTY_ACTION.match(line) or _OBLIGATION.search(line) or _SECTION_END.search(line):
+            heading = False
+        elif phrase in line:
+            return line
+    return ""
 
 
 def _future_duty_only(quote, description):
@@ -861,7 +901,11 @@ def _future_duty_only(quote, description):
     # Restrict this exception to concrete work. Future tense alone can also
     # introduce on-site attendance, travel and work authorization conditions.
     cue = re.match(r"you(?:['’]ll| will) ", clause) or _DUTY_HEADING.match(clause)
-    if cue:
+    item = _duty_list_item(phrase, description)
+    if item:
+        clause = item
+        duty = True
+    elif cue:
         duty = _DUTY_ACTION.match(clause[cue.end():])
     else:
         # ATS feeds can flatten a multi-item onboarding list. Carry its heading
@@ -875,7 +919,8 @@ def _future_duty_only(quote, description):
                 or not all(_DUTY_ACTION.match(item) for item in re.split(r"[.!?;]\s+", preceding))):
             return False
         duty = _DUTY_ACTION.match(clause)
-    return bool(duty and not _OBLIGATION.search(clause) and not re.search(
+    return bool(duty and not _OBLIGATION.search(clause)
+                and not _SECTION_END.search(_DUTY_HEADING.sub("", clause, count=1)) and not re.search(
         r"\b(?:if|unless|prior|previous|experience|expertise|proficien\w*|years?|degree|"
         r"certifi\w*|licen[cs]\w*|authori[zs]\w*|visa|clearance|travel|relocat\w*|"
         r"on[- ]site|in[- ]person|office|enroll\w*|qualifications?|requirements?|"
@@ -990,8 +1035,10 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     state, location_note, route = classify_posting_location(row, body, text(row.get("home_country")) or "Palestine")
     blocker = mandatory_mismatch(row, body, cv_text)
     clearance = _CLEARANCE_REQUIRED.search(body)
-    gap = experience_gap(body, experience_level, cv_text)
-    skill_gap = _skill_gap(body, cv_text)
+    from pipeline.qualification_evidence import qualification_gaps
+    production_gap, stack_gap = qualification_gaps(body, cv_text)
+    gap = experience_gap(body, experience_level, cv_text) or production_gap
+    skill_gap = _skill_gap(body, cv_text) or stack_gap
     posting_excerpt = (description if posting_excerpt is None else posting_excerpt) if complete else ""
     cv_excerpt = cv_text if cv_excerpt is None else cv_excerpt
     role_quote = grounded_excerpt(result.get("role_evidence"), posting_excerpt)
