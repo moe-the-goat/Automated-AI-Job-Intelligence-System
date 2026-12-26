@@ -539,6 +539,15 @@ def _location_policy(row, description, home_country):
         return "eligible", f"The employer explicitly lists {home_country} among hiring countries.", "remote"
     if remote and home in scopes:
         return "eligible", f"Remote hiring area includes {home_country}.", "remote"
+    # Some employer boards split a worldwide opening across three regional labels.
+    # Require both the full set and an explicit, role-specific first-party statement.
+    if (region and not scope and not listed and text(row.get("source")).startswith("ats_")
+            and {p.strip().casefold() for p in location.split(";")} ==
+            {"home based - americas", "home based - apac", "home based - emea"}
+            and re.search(r"\blocation:\s*this is a globally remote role\.?(?:\s*$|\n)", body, re.I)
+            and not _NO_GLOBAL_REMOTE.search(body)
+            and not re.search(r"\b(?:except|excluding|restricted to|only in|residents only)\b", body, re.I)):
+        return "eligible", "The employer explicitly describes this role as globally remote.", "remote"
     if region:
         source = "employer listing" if text(row.get("source")).startswith("ats_") else "posting"
         name = "Middle East" if region.lower() == "middle east" else region.upper()
