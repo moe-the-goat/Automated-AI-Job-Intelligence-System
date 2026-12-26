@@ -95,7 +95,7 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
             (cohort is not None and years == {cohort[1]} and not is_internship(row))
             or bool(delivered & _delivery_topics(body, candidate=False)))
         ranked.append(((early, aligned, min(6, overlap),
-                        "" if listed == "date unknown" else listed), idx))
+                        "" if listed == "date unknown" else listed, overlap), idx))
     # Keep junior roles first, then interleave employers within each tier.
     # Backfill unused space instead of enforcing a hard employer cap.
     employers = Counter()
@@ -112,7 +112,11 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
         alternate = bool(key[2] and location and first_locations.setdefault(role, location) != location)
         employers[key] += 1
         return (turns[idx], not early, alternate, employers[key])
-    diversified = sorted(sorted(ranked, reverse=True), key=rank)
+    # Preserve the capped score and recency first. Resolve remaining ties
+    # by full overlap and then URL, never the order in which boards returned.
+    ranked.sort(key=lambda item: frame.at[item[1], "job_url"])
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    diversified = sorted(ranked, key=rank)
     chosen = []
     for turn, group in groupby(diversified, key=lambda item: turns[item[1]]):
         # Extra places are for jobs still waiting for a first verdict.

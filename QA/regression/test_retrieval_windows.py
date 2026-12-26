@@ -67,6 +67,18 @@ def test_entry_competitors_use_graduation_and_project_evidence_before_keyword_co
         assert set(select_open_roles(rows, cv, "mid").posting_key) == {"1", "3"}
 
 
+def test_equal_scores_do_not_depend_on_feed_completion_order():
+    common = "Python Docker PostgreSQL Git Linux TypeScript"
+    rows = [dict(job(i, common), still_hiring=True, listed_date="date unknown",
+                 company="A" if i < 3 else "B") for i in range(1, 5)]
+    rows[1]["description"] += " FastAPI"
+    rows[2]["location"], rows[3]["location"] = "Paris", "London"
+    with patch("pipeline.retrieval.MAX_OPEN_ROLES", 2):
+        for order in (rows, rows[::-1], rows[2:] + rows[:2]):
+            result = select_open_roles(pd.DataFrame(order), common + " FastAPI", "entry")
+            assert result.posting_key.tolist() == ["2", "3"]
+
+
 def test_ashby_location_labels_retained():
     rows = parse_ashby_payload({"jobs":[{"location":"Remote","secondaryLocations":[
         {"location":"London"}, {"name":"Paris"}, "Berlin", None]}]}, "Example")
