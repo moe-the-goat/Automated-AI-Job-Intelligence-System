@@ -408,6 +408,19 @@ def apply_pipeline_filters(combined_jobs, tracker=None, local=False, experience_
         pattern = '|'.join([rf'{w}' for w in role_keywords])
         titles = combined_jobs['title'].fillna("").astype(str)
         is_tech = titles.str.lower().str.contains(pattern, na=False) | titles.map(matches_career_path)
+        # Generic developer titles need actual duties from a complete employer posting.
+        if preserve_postings and "source" in combined_jobs:
+            candidates = (titles.str.fullmatch(r"(?:Junior|Graduate) Developer", case=False)
+                          & combined_jobs["source"].astype(str).str.startswith("ats_"))
+            if candidates.any():
+                from pipeline.core_posting import source_description
+                from pipeline.core_shortlist import candidate_path_matches
+                for pos in candidates.to_numpy().nonzero()[0]:
+                    row = combined_jobs.iloc[pos]
+                    posting = source_description(row)
+                    if posting.quality == "source" and candidate_path_matches(
+                            row["title"], posting.body, ("backend", "frontend", "fullstack")):
+                        is_tech.iloc[pos] = True
         combined_jobs = combined_jobs[is_tech]
 
     # 7. Non-tech intern blockers. The "intern" catch-all in step 6 is broad —

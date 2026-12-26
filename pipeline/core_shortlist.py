@@ -28,8 +28,15 @@ def candidate_path_matches(title, body, paths):
     duties = []
     ai_evaluation = False
     if body and _GENERAL_ROLE.fullmatch(title):
-        duties = [line.strip(" -*•") for line in re.split(r"\n|(?<=[.!?])\s+", body)]
-        duties = [line for line in duties if _DUTY.match(line)]
+        lines = [line.strip(" -*•") for line in re.split(r"\n|(?<=[.!?])\s+", body)]
+        duties = [line for line in lines if _DUTY.match(line)]
+        for line in lines:
+            if re.match(r"assist with front[- ]?end and back[- ]?end development\b", line, re.I):
+                duties.extend((line, "full-stack"))
+            elif re.match(r"connect APIs\b.{0,110}\bbuild\b.{0,50}\bback[- ]?end functionality\b", line, re.I):
+                duties.append(line)
+            elif re.match(r"build (?:customer-specific |custom )?integrations\b.{0,60}\bin Python\b", line, re.I):
+                duties.append("backend")
         # A generic engineering title can describe AI evaluation work.
         # Require the actual task, not a company blurb or use of coding tools.
         ai_evaluation = any(re.match(
