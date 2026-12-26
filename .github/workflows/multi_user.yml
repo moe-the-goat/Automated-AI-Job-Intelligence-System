@@ -328,6 +328,8 @@ jobs:
           CLOUDFLARE_API_TOKEN_2: ${{ secrets.CLOUDFLARE_API_TOKEN_2 }}
           CLOUDFLARE_ACCOUNT_ID_3: ${{ secrets.CLOUDFLARE_ACCOUNT_ID_3 }}
           CLOUDFLARE_API_TOKEN_3: ${{ secrets.CLOUDFLARE_API_TOKEN_3 }}
+          CLOUDFLARE_ACCOUNT_ID_4: ${{ secrets.CLOUDFLARE_ACCOUNT_ID_4 }}
+          CLOUDFLARE_API_TOKEN_4: ${{ secrets.CLOUDFLARE_API_TOKEN_4 }}
           JOB_PREVIEW_SAMPLE: ${{ inputs.preview_sample }}
           PREVIEW_PUBLIC_KEY: ${{ github.event.inputs.user_id && github.event.inputs.preview_public_key || '' }}
           DRY_RUN: ${{ needs.gate.outputs.dry_run }}

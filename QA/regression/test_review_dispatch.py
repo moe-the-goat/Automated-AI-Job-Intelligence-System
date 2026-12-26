@@ -80,6 +80,35 @@ def test_opt_in_preview_and_profile_isolation():
             assert not d.approved_pair("one")
 
 
+def test_all_four_slots_and_groq_shards_share_provider_limits():
+    from multi_user_runner import _discover_keys, _shard_slice
+    env = dict(ENV, REVIEW_CF_PROFILES=json.dumps({str(i): i for i in range(1, 5)}),
+               GROQ_API_KEY="a", MULTI_GROQ_API_KEY="b", GROQ_API_KEY_2="c", GROQ_API_KEY_3="d")
+    for i in range(1, 5):
+        suffix = "" if i == 1 else f"_{i}"
+        env["CLOUDFLARE_ACCOUNT_ID" + suffix] = str(i)*32
+        env["CLOUDFLARE_API_TOKEN" + suffix] = f"token{i}"
+    with patch.dict("os.environ", env, clear=True), patch.object(d.requests, "post", return_value=reply()) as send:
+        keys = _discover_keys("GROQ_API_KEY", "MULTI_GROQ_API_KEY")
+        for shard, expected in enumerate(("aca", "bdb")):
+            router = d.Router(DB(), "unassigned", _shard_slice(keys, shard, 2))
+            for j, key in enumerate(expected):
+                router.review(PROMPT, j)
+                assert send.call_args.kwargs["headers"]["Authorization"] == "Bearer " + key
+        for i in range(1, 5):
+            router = d.Router(DB(), str(i), "")
+            assert router.review(PROMPT, i).provider == "Cloudflare"
+            assert str(i)*32 in send.call_args.args[0]
+            assert send.call_args.kwargs["headers"]["Authorization"] == f"Bearer token{i}"
+            assert router.db.events[0][1]["p_scope"] == "workers"
+        send.reset_mock()
+        send.return_value = reply(429)
+        router = d.Router(DB(), "4", "a,b")
+        denied(lambda: router.review(PROMPT, "a"))
+        denied(lambda: router.review(PROMPT, "b"))
+        assert send.call_count == 2
+
+
 def test_quota_fallback_exact_cache_and_no_cross_profile_reuse():
     db=DB()
     db.limits["groq"]={"wait":3600,"reason":"daily"}

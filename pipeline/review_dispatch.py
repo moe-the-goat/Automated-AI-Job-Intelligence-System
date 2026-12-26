@@ -124,7 +124,7 @@ def approved_pair(uid):
         pair = json.loads(os.getenv("REVIEW_CF_PROFILES", "{}")).get(str(uid))
     except (ValueError, AttributeError):
         return None
-    if type(pair) is not int or pair not in (1, 2, 3):
+    if type(pair) is not int or pair not in (1, 2, 3, 4):
         return None
     suffix = "" if pair == 1 else "_" + str(pair)
     acc = os.getenv("CLOUDFLARE_ACCOUNT_ID" + suffix, "").strip()
@@ -157,7 +157,8 @@ def validated(content, provider, model):
 class Router:
     def __init__(self, client, uid, groq, *, clock=now):
         self.db, self.uid, self.clock = client, uid, clock
-        self.groq = next((k.strip() for k in (groq or "").split(",") if k.strip()), None)
+        self.groq = tuple(dict.fromkeys(k.strip() for k in (groq or "").split(",") if k.strip()))
+        self.groq_index = 0
         self.pair = approved_pair(uid)
         self.wait = 0
         self.hits = 0
@@ -189,7 +190,7 @@ class Router:
             acc, token = self.pair
             url = f"https://api.cloudflare.com/client/v4/accounts/{acc}/ai/v1/chat/completions"
         else:
-            token = self.groq
+            token = self.groq[self.groq_index]
             url = "https://api.groq.com/openai/v1/chat/completions"
         provider = "Cloudflare" if cf else "Groq"
         remote = ("@cf/" if cf else "") + model
@@ -199,6 +200,9 @@ class Router:
         if not cf:
             body.update(reasoning_effort="low", reasoning_format="hidden")
         key = reserve(self.db, scope, model, units(scope, model, len(prompt.encode()) // 3 + 65, limit))
+        if not cf:
+            # Rotate admitted calls only. All keys keep the same reservation and cooldown scope.
+            self.groq_index = (self.groq_index + 1) % len(self.groq)
         self.attempts += 1
         actual = None
         outcome, delay = "invalid", 60
