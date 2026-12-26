@@ -233,7 +233,29 @@ def basic_skills_proven(quote, body, cv):
     return required <= applied
 
 
-def recover(cv, body, cv_hint, role_hint, *, long_sentences=False):
+_BEGINNER_CODING = re.compile(
+    r"\bWe (?:welcome|are (?:very much )?open to) beginners\b[^.!?;\n]{0,65}?"
+    r"\brequire (?:you to have )?some (?:coding|programming) experience[.,]", re.I)
+_LANGUAGES = set("python java javascript typescript kotlin swift c++ c# go rust scala php ruby".split())
+
+
+def _graduate_project(lines, cv, body):
+    """Accept project work when a graduate role explicitly allows any language."""
+    requirement = _BEGINNER_CODING.search(body)
+    if not requirement or not positive(requirement[0], body):
+        return "", ""
+    if not re.search(r"\byou can (?:use|get started with) any (?:mainstream )?programming language"
+                     r"(?:[.!]|, with (?:the (?:most )?common )?examples\b)", body, re.I):
+        return "", ""
+    for quote, terms, action in lines:
+        if (action and len(terms - _SUPPORTING) >= 2 and terms & _LANGUAGES
+                and re.match(r"(?:built|developed|implemented|created|wrote)\b", quote, re.I)
+                and positive(quote, cv)):
+            return quote, requirement[0].rstrip(",")
+    return "", ""
+
+
+def recover(cv, body, cv_hint, role_hint, *, long_sentences=False, graduate_cohort=False):
     """Require two distinct technologies and an action in both documents.
 
     Accept the second technology from an explicit CV skills list, but always
@@ -245,6 +267,10 @@ def recover(cv, body, cv_hint, role_hint, *, long_sentences=False):
     if skills(cv_hint) - skills(cv) or skills(role_hint) - skills(body):
         return "", ""
     cv_lines = list(_cv_lines(cv, long_sentences=long_sentences))
+    if graduate_cohort:
+        project, requirement = _graduate_project(cv_lines, cv, body)
+        if project:
+            return project, requirement
     roles = list(_duties(body, long_sentences=long_sentences))
     cv_terms = set().union(*(terms for _, terms, _ in cv_lines))
     # Alternatives within a single clause supply one signal. Two distinct

@@ -1034,7 +1034,12 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
         # Only revisit a missing excerpt when all other confirmation gates
         # pass. This local pass cannot change scores or spend a provider slot.
         if not found_cv and all(passed for passed, _ in gates):
-            found_cv, found_role = recover(cv_text, body, *hints, long_sentences=True)
+            cohort = re.search(r"\b(?:graduate|new grad)\b.*\b(20\d\d)\b", text(row.get("title")), re.I)
+            resume = cv_text.partition("=== PUBLIC GITHUB PROJECTS ===")[0]
+            aligned = bool(experience_level == "entry" and cohort and
+                           {m[1] for m in _EXPECTED_UNDERGRAD.finditer(resume)} == {cohort[1]})
+            found_cv, found_role = recover(cv_text, body, *hints, long_sentences=True,
+                                           graduate_cohort=aligned)
         if found_cv and found_role:
             cv_quote, role_quote = found_cv, found_role
             evidence = True
