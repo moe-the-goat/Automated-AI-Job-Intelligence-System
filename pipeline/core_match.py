@@ -577,6 +577,33 @@ _CLEARANCE_REQUIRED = re.compile(
 )
 
 
+_MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+_MONTH_YEAR = re.compile(
+    r"\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+    r"Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    r"\.?\s+(?:\d{1,2},?\s+)?(20\d{2})\b", re.I,
+)
+
+
+def _enrollment_ends_before_start(body, cv):
+    if not re.search(r"\bmust be in school until the end of (?:the )?internship program\b", body, re.I):
+        return False
+    if re.search(r"\b(?:recent graduates?|or equivalent|flexible start|start dates? (?:are )?flexible)\b", body, re.I):
+        return False
+    # Compare months only. A year alone or overlapping dates cannot prove a conflict.
+    def months(value):
+        return {(int(year), _MONTHS.index(month[:3].lower())) for month, year in _MONTH_YEAR.findall(value)}
+
+    graduation = [m for m in _EXPECTED_UNDERGRAD.finditer(cv)]
+    if len(graduation) != 1:
+        return False
+    end = months(graduation[0][0])
+    dates = re.findall(r"\bstart dates?:[ \t]*([^\n]+)", body, re.I)
+    if not dates or any(not months(line) for line in dates):
+        return False
+    return len(end) == 1 and max(end) < min(start for line in dates for start in months(line))
+
+
 def mandatory_mismatch(row, body, cv_text):
     """Suppress explicit blockers only when the posting and candidate evidence establish them."""
     internal = any(
@@ -591,6 +618,8 @@ def mandatory_mismatch(row, body, cv_text):
     current_undergrad = _CURRENT_UNDERGRAD.search(cv_text) or (expected and int(expected[1]) >= date.today().year)
     if not current_undergrad or re.search(_GRADUATE_LEVEL, cv_text, re.I):
         return ""
+    if expected and is_internship(row) and _enrollment_ends_before_start(body, cv_text):
+        return "Enrollment is required throughout the internship, which starts after expected graduation."
     # Treat a line-wrapped alternative as part of the same requirement.
     body = re.sub(r"\n\s*(?=or\b)", " ", body, flags=re.I)
     for line in re.split(r"\n|;|(?<=[.!?])\s+(?=[A-Z])", body):
