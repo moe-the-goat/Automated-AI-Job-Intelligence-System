@@ -1,5 +1,5 @@
 """Schedule a bounded number of verdicts while providers cool down."""
-from collections import deque
+from collections import Counter, deque
 import time
 
 import pandas as pd
@@ -16,6 +16,25 @@ def _unused_slot(result):
             and not row["evaluation_failed"] and not row.get("verdict_received", True))
 
 
+def _reserve_order(reserve):
+    """Protect strong matches and spread speculative calls across employers."""
+    flags = ["path_fit", "_no_known_gap", "has_location_evidence", "type_fit", "_complete_source"]
+    if reserve.empty or not set(flags + ["company"]) <= set(reserve):
+        return reserve
+    fit = reserve[flags].eq(True).fillna(False)
+    turns = Counter()
+    priorities = []
+    for pos, (employer, criteria) in enumerate(zip(
+            reserve.company.fillna("").astype(str), fit.itertuples(index=False, name=None))):
+        key = employer.strip().casefold()
+        turn = 0
+        if key and not all(criteria):
+            turn = turns[criteria, key]
+            turns[criteria, key] += 1
+        priorities.append((tuple(not flag for flag in criteria), turn, pos))
+    return reserve.iloc[[pos for _, _, pos in sorted(priorities)]]
+
+
 def evaluate_queue(primary, reserve, evaluate, audit, *, secondary_limit, groq_key,
                    cerebras_key, gemini_key, wait_budget=480, defer_discovery=False):
     """Run discovery during transient Groq delays, without spending extra calls.
@@ -25,6 +44,7 @@ def evaluate_queue(primary, reserve, evaluate, audit, *, secondary_limit, groq_k
     When a shared allowance can shrink during the run, defer discovery until
     all primaries have finished and all available retries have been made.
     """
+    reserve = _reserve_order(reserve)
     audit.stage(primary, "primary")
     audit.stage(reserve, "reserve")
     fallback = deque()

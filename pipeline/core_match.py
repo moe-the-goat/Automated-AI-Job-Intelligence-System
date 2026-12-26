@@ -761,6 +761,26 @@ def grounded_excerpt(quote, source):
     return ""
 
 
+_PDF_PUNCTUATION = str.maketrans("‐‑’‘", "--''")
+
+
+def _cv_excerpt(quote, source):
+    """Resolve typographic variants without changing the quoted source text."""
+    source = source.partition("=== PUBLIC GITHUB PROJECTS ===")[0]
+    literal = grounded_excerpt(quote, source)
+    if literal or not quote:
+        return literal
+    phrase = " ".join(html.unescape(text(quote)).split()).strip("\"“”")
+    if not 8 <= len(phrase) <= 170:
+        return ""
+    original = " ".join(html.unescape(source).split())
+    # One-to-one substitutions preserve offsets. Do not drop words, join
+    # across omitted prompt sections or use a fuzzy similarity score.
+    match = re.search(r"(?<!\w)" + re.escape(phrase.translate(_PDF_PUNCTUATION)) + r"(?!\w)",
+                      original.translate(_PDF_PUNCTUATION), re.I)
+    return original[match.start():match.end()] if match else ""
+
+
 def _routine_screening(quote):
     """A general hiring process notice does not establish a missing skill."""
     return bool(re.fullmatch(
@@ -975,7 +995,7 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     posting_excerpt = (description if posting_excerpt is None else posting_excerpt) if complete else ""
     cv_excerpt = cv_text if cv_excerpt is None else cv_excerpt
     role_quote = grounded_excerpt(result.get("role_evidence"), posting_excerpt)
-    cv_quote = grounded_excerpt(result.get("cv_evidence"), cv_excerpt)
+    cv_quote = _cv_excerpt(result.get("cv_evidence"), cv_excerpt)
     from pipeline.cv_evidence import basic_skills_proven, direct_support, recover
     gap_quote = grounded_excerpt(result.get("gap_evidence"), posting_excerpt)
     if gap_quote and basic_skills_proven(gap_quote, body, cv_text):
@@ -1062,6 +1082,22 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     result["blockers"] = tuple(reason for passed, reason in gates if not passed)
     result["is_valid"] = not result["blockers"]
     result["review_lead"] = bool(safe and has_link and plausible and state != "excluded" and not result["is_valid"])
+    # Keep diagnostics categorical. Never log the submitted quote or CV.
+    if complete and result["review_lead"] and not evidence:
+        from pipeline.cv_evidence import skills
+        from pipeline.logging_setup import get_logger
+        resume = cv_text.partition("=== PUBLIC GITHUB PROJECTS ===")[0]
+        if not hints[0]:
+            reason = "absent"
+        elif skills(hints[0]) - skills(resume):
+            reason = "unsupported_skill"
+        elif cv_quote:
+            reason = "grounded_but_unpaired"
+        elif _cv_excerpt(hints[0], resume):
+            reason = "outside_prompt"
+        else:
+            reason = "nonliteral_or_invalid_length"
+        get_logger(__name__).info("Evidence review: cv=%s posting_grounded=%s", reason, bool(role_quote))
     if not result["match_note"]:
         reasons = (reason for passed, reason in gates[evidence_start:] if not passed)
         result["match_note"] = ". ".join(reasons) + "." if complete else "Full job description unavailable."

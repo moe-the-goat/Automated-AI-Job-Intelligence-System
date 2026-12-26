@@ -14,6 +14,7 @@ from pipeline.open_role_turns import BASE_OPEN_ROLES, fingerprint
 # Older jobs must come from a current first-party published jobs response.
 # The cap applies after seen, role, authorization and employer filters.
 MAX_OPEN_ROLES = 20  # Also bounded by app migration 0034.
+_GENERIC_TERMS = {"git", "github", "gitlab", "rest", "ci/cd"}
 
 
 def _delivery_topics(value, *, candidate):
@@ -67,7 +68,14 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
         if "origin" in frame:
             priority |= frame["origin"].eq("local")
         priority &= frame["path_fit"].eq(True) & frame["type_fit"].eq(True) & frame["has_location_evidence"].eq(True)
-        spare = primary_slots - int((~older & priority).sum())
+        # Use the same experience check as the older candidates. A known
+        # mismatch can still be reviewed but should not claim space upfront.
+        priority &= ~older
+        complete = priority & frame["_complete_source"].eq(True)
+        if complete.any():
+            priority.loc[complete] = frame.loc[complete, "description"].map(
+                lambda body: not experience_gap(body, level, cv))
+        spare = primary_slots - int(priority.sum())
         limit = min(limit, max(BASE_OPEN_ROLES, spare))
     profile = skills(cv)
     resume = cv.partition("\n\n=== PUBLIC GITHUB PROJECTS ===")[0] if level == "entry" else ""
@@ -83,7 +91,8 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
         body = row["description"]
         if experience_gap(body, level, cv):
             continue
-        overlap = len(profile & skills(body))
+        matched = profile & skills(body)
+        overlap = len(matched)
         junior = bool(EARLY_CAREER.search(row["title"]))
         if not overlap and not junior:
             continue
@@ -95,7 +104,10 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
         aligned = early and (
             (cohort is not None and years == {cohort[1]} and not is_internship(row))
             or bool(delivered & _delivery_topics(body, candidate=False)))
-        ranked.append(((early, aligned, min(6, overlap),
+        # Within an employer, favor relevant technologies over generic
+        # tooling. Keep the first pass across different employers intact.
+        supported = aligned or bool(matched - _GENERIC_TERMS)
+        ranked.append(((early, supported, aligned, min(6, overlap),
                         "" if listed == "date unknown" else listed, overlap), idx))
     # Keep junior roles first, then interleave employers within each tier.
     # Backfill unused space instead of enforcing a hard employer cap.
@@ -150,7 +162,7 @@ def hybrid_rank(frame, cv):
     """
     if frame.empty:
         return frame
-    terms = skills(cv) - {"git", "github", "gitlab", "rest", "ci/cd"}
+    terms = skills(cv) - _GENERIC_TERMS
     if not terms:
         return frame
     docs = []

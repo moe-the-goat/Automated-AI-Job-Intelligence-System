@@ -130,7 +130,7 @@ _FRAMEWORK_PAIR = re.compile(
 _ML_FRAMEWORKS = {"pytorch", "tensorflow", "scikit-learn", "keras"}
 
 
-def _duties(body, *, long_sentences=False):
+def _required_sections(body):
     from pipeline.core_match import _OPTIONAL_SECTION, _SECTION_END
 
     # Preserve required sections after a preference list and never combine
@@ -143,15 +143,19 @@ def _duties(body, *, long_sentences=False):
         elif _SECTION_END.fullmatch(section.casefold()):
             optional = False
         elif not optional:
-            section = re.sub(r"[ \t]+", " ", section)
-            lines = _ROLE_BREAK.sub("\n", _LINUX_PREFERENCE.sub("\n", section))
-            for quote, terms, duty in _lines(lines, _ROLE, long_sentences=long_sentences):
-                if pair := _FRAMEWORK_PAIR.fullmatch(quote):
-                    # A broad mention of machine learning cannot prove use of
-                    # a framework. Keep the language as the literal anchor.
-                    yield quote, {pair["language"].casefold()}
-                elif duty:
-                    yield quote, terms
+            yield re.sub(r"[ \t]+", " ", section)
+
+
+def _duties(body, *, long_sentences=False):
+    for section in _required_sections(body):
+        lines = _ROLE_BREAK.sub("\n", _LINUX_PREFERENCE.sub("\n", section))
+        for quote, terms, duty in _lines(lines, _ROLE, long_sentences=long_sentences):
+            if pair := _FRAMEWORK_PAIR.fullmatch(quote):
+                # A broad mention of machine learning cannot prove use of
+                # a framework. Keep the language as the literal anchor.
+                yield quote, {pair["language"].casefold()}
+            elif duty:
+                yield quote, terms
 
 
 _CATEGORY_NAME = (r"(?:programming(?: languages)?|engineering|frameworks|languages|tools|"
@@ -255,8 +259,60 @@ def _graduate_project(lines, cv, body):
     return "", ""
 
 
+_MODEL_API = re.compile(
+    r"(\w+)(?:(,)| or) (\w+)(?(2) or both)[;,] (?:some )?experience with APIs and "
+    r"(?:language models|LLMs)\.?", re.I)
+_MODEL_WORK = re.compile(r"\b(?:LLMs?|(?:large )?language models?|Gemini API|GPT-\d\w*)\b", re.I)
+_PROJECT_EXAMPLE = r"(?:an? )?(?:project|hackathon entry|open-source contribution)"
+_MODEL_PROJECT = re.compile(
+    r"(?:You )?write (?:good )?code in (\w+) or (\w+) and (?:have )?built "
+    r"(?:something|a project|an application) with (?:LLMs|large language models)"
+    rf"(?:: {_PROJECT_EXAMPLE}(?:(?:, |,? or ){_PROJECT_EXAMPLE})*)?\.?", re.I)
+_SHIP_AI = re.compile(
+    r"You (?:have )?built and shipped (?:something with AI|an AI (?:project|product|application))"
+    r"(?:, whether [^.!?]+)?\.?", re.I)
+_SHIP_PRODUCT = re.compile(r"(?:Build and )?ship end-to-end product features (?:that|for) [^.!?]+\.?", re.I)
+_DELIVERED = re.compile(
+    r"^(?:(?:built|developed|implemented|created) and )?(?:shipped|launched|released|deployed to production)\b",
+    re.I)
+
+
+def _project_match(cv_lines, cv, body):
+    """Require a single work excerpt proving each part of a project requirement."""
+    for section in _required_sections(body):
+        for raw in re.split(r"\n|(?<=[.!?])\s+", section):
+            role = raw.strip(" -*•◦")
+            if len(role) > 170:
+                continue
+            pair = _MODEL_API.fullmatch(role)
+            project = _MODEL_PROJECT.fullmatch(role)
+            ai = _SHIP_AI.fullmatch(role)
+            product = _SHIP_PRODUCT.fullmatch(role)
+            if not (pair or project or ai or product) or not positive(role, body):
+                continue
+            for quote, terms, action in cv_lines:
+                if not (action and terms & _LANGUAGES and positive(quote, cv)):
+                    continue
+                if re.search(r"\b\w+\.(?:com|io|app|org|net|dev)\b|;|\b(?:or|instead|except)\b", quote, re.I):
+                    continue
+                if pair or project:
+                    languages = (pair[1], pair[3]) if pair else project.groups()
+                    options = {lang.casefold() for lang in languages}
+                    if (re.match(r"^(?:built|developed|implemented|created|integrated)\b", quote, re.I)
+                            and options <= _LANGUAGES and options & terms and _MODEL_WORK.search(quote)
+                            and (project or re.search(r"\bAPIs?\b", quote, re.I))):
+                        return quote, role
+                elif _DELIVERED.match(quote) and not re.search(r"\b(?:staging|demo|prototype|tutorial)\b", quote, re.I):
+                    if ai and re.search(r"\b(?:AI|LLM)[ -](?:agent|assistant|tool|app|product|system|chatbot)\b", quote, re.I):
+                        return quote, role
+                    if (product and re.search(r"\b(?:users|customers)\b", role, re.I)
+                            and re.search(r"\bend-to-end\b.+\bfeatures?\b.+\b(?:users|customers)\b", quote, re.I)):
+                        return quote, role
+    return "", ""
+
+
 def recover(cv, body, cv_hint, role_hint, *, long_sentences=False, graduate_cohort=False):
-    """Require two distinct technologies and an action in both documents.
+    """Require shared concrete project evidence or two distinct technologies.
 
     Accept the second technology from an explicit CV skills list, but always
     display a project or work excerpt. Reject fabricated technical hints.
@@ -294,7 +350,7 @@ def recover(cv, body, cv_hint, role_hint, *, long_sentences=False, graduate_coho
             else:
                 groups.update(frozenset([term]) for term in common)
     if not any(a.isdisjoint(b) for a in groups for b in groups):
-        return "", ""
+        return _project_match(cv_lines, cv, body)
     candidates = []
     for snippet, terms, action in cv_lines:
         if not action:
