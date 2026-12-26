@@ -1457,6 +1457,9 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 if raw_local:
                     local_jobs = pd.DataFrame(raw_local)
                     local_jobs["origin"] = "local"
+            if not global_jobs.empty and not local_jobs.empty:
+                from pipeline.employer_inventory import prefer_requisitions
+                global_jobs = prefer_requisitions(global_jobs, local_jobs)
             stats["scraped"] = int(len(global_jobs) + len(local_jobs))
             if global_jobs.empty and local_jobs.empty:
                 logger.info("User %s: no jobs scraped this tick.", user_id)

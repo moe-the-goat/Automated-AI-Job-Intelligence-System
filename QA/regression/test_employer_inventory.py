@@ -16,6 +16,29 @@ from QA.regression.test_quality_funnel import BODY, job
 
 
 SPEC = (core_ats.fetch_greenhouse_jobs, "example", "Example")
+
+
+def test_merge_only_unique_direct_pointer_for_identical_linkedin_id():
+    lead = job(12345)
+    linked = dict(lead, job_url_direct=LINK)
+    resolved = inventory.prefer_requisitions(pd.DataFrame([lead, linked]))
+    assert resolved.job_url_direct.tolist() == [LINK, LINK]
+    other = dict(linked, job_url_direct=LINK + "4")
+    ambiguous = inventory.prefer_requisitions(pd.DataFrame([lead, linked, other]))
+    assert pd.isna(ambiguous.job_url_direct.iloc[0])
+
+
+def test_independent_employer_copy_needs_unique_long_excerpt_and_same_place():
+    lead = dict(job(12345), description=BODY * 4)
+    role = dict(lead, job_url=LINK, source="ats_example", site="greenhouse",
+                description_completeness="full", description=BODY * 5)
+    def remaining(*roles):
+        return len(inventory.prefer_requisitions(pd.DataFrame([lead]), pd.DataFrame(roles)))
+    assert remaining(role) == 0
+    assert remaining(role, dict(role, job_url=LINK + "4")) == 1
+    assert remaining(dict(role, location="London")) == 1
+    assert remaining(dict(role, company="Other")) == 1
+
 LINK = "https://job-boards.greenhouse.io/example/jobs/123"
 ITEM = {"title": "Junior Backend Engineer", "absolute_url": LINK,
         "content": BODY, "location": {"name": "Remote, Global"}}
