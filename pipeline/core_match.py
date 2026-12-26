@@ -824,11 +824,27 @@ _SKILL_REQUIRED = re.compile(
     r"(?:(?:you|applicants?|candidates?) must (?:know|be proficient in|have experience (?:with|in)) "
     rf"(?P<must>{_SKILL_CHAR}{{1,90}})|experience (?:with|in) (?P<required>{_SKILL_CHAR}{{1,90}}?) is required)"
     r"(?=[.!?;\n]|$)", re.I)
+_PROFICIENCY_LIST = re.compile(
+    r"^[ \t•◦*-]*(?:you )?(?:write strong|are proficient in|have strong proficiency in) "
+    r"(?P<stack>[^\n;!?]{2,100}?)\.?[ \t]*$", re.I | re.M)
 
 
 def _skill_gap(body, cv):
     """Flag simple, explicit obligations only. Leave mixed logic for review."""
-    from pipeline.cv_evidence import skills, positive
+    from pipeline.cv_evidence import is_skill_name, skills, positive
+    for clause in _PROFICIENCY_LIST.finditer(body):
+        phrase = clause["stack"]
+        # Only a plain list of named skills, with no examples or alternatives.
+        parts = re.split(r",\s*(?:and\s+)?|\s+and\s+", phrase, flags=re.I)
+        if len(parts) < 2 or not all(is_skill_name(part) for part in parts):
+            continue
+        if _optional_only(clause[0].strip(" \t•◦*-"), body):
+            continue
+        source = cv.partition("=== PUBLIC GITHUB PROJECTS ===")[0]
+        available = set().union(*(skills(line) for line in re.split(r"[\n•◦]|(?<=[.!?])\s+", source)
+                                  if positive(line, source)))
+        if not _covers_skills(phrase, available):
+            return f"Check this required skill: {phrase}."
     for clause in _SKILL_REQUIRED.finditer(body):
         phrase = clause["must"] or clause["required"]
         if re.search(r"\b(?:optional|preferred|equivalent|for example|such as|including)\b", phrase, re.I):

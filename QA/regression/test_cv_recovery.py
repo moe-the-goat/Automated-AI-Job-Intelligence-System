@@ -20,6 +20,18 @@ def test_recover_from_both_sources_without_trusting_model_wording():
         assert r["match_percentage"] == 82
 
 
+def test_partial_overlap_cannot_confirm_an_explicit_proficiency_list():
+    cv = "Built Python and SQL tooling."
+    role = "Build Python and SQL services.\n - Write strong Python, PySpark and SQL"
+    for suffix in ("", "\nNever used PySpark.", "\n=== PUBLIC GITHUB PROJECTS ===\nUsed PySpark."):
+        result = score(cv + suffix, role)
+        assert not result["is_valid"] and "PySpark" in result["gap_note"]
+    assert score(cv + "\nUsed PySpark for batch processing.", role)["is_valid"]
+    assert score(cv, role.replace(" - Write", "Nice to have\n - Write"))["is_valid"]
+    assert score(cv, role.replace("and SQL", "or SQL", 1).replace("PySpark and", "PySpark or"),
+                 cv_evidence=cv, role_evidence="Build Python or SQL services.")["is_valid"]
+
+
 def test_recovery_is_not_permission_to_invent_experience():
     for cv in ("Built services with Python.", "No experience with Python and PostgreSQL.",
                "Planning to learn Python and PostgreSQL.", "Python and PostgreSQL are desired.",

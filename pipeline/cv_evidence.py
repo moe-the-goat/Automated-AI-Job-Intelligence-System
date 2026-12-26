@@ -46,6 +46,10 @@ _ROLE = re.compile(
     r"proficient|software delivery|working with|deliver|write|strong|hands.on|test|integrate)\b", re.I)
 
 
+def is_skill_name(value):
+    return bool(_SKILL.fullmatch(value.strip()))
+
+
 def skills(s):
     hits = {m[0].casefold() for m in _SKILL.finditer(s)}
     if re.search(r"\bGo(?:lang)?\b(?=,|/| and | programming| developer| engineer)", s):
