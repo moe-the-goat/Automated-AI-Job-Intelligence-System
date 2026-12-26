@@ -109,6 +109,57 @@ def test_all_four_slots_and_groq_shards_share_provider_limits():
         assert send.call_count == 2
 
 
+def test_daily_backup_requires_assignment_and_live_mode():
+    with patch.dict("os.environ", dict(ENV, REVIEW_DISPATCH=""), clear=True):
+        def daily(uid="one", dry=False):
+            return d.daily_backup(DB(), uid, "", "primary", dry_run=dry)
+        assert daily("two") is None and daily(dry=True) is None
+        for override in (dict(REVIEW_SHADOW="120b"), dict(REVIEW_DISPATCH="managed"),
+                         dict(WORKERS_AI_FREE_BACKUP="false"), dict(CLOUDFLARE_API_TOKEN_2="")):
+            with patch.dict("os.environ", override):
+                assert daily() is None
+        token = preview.set(True)
+        try:
+            assert daily() is None
+        finally:
+            preview.reset(token)
+
+
+def test_daily_backup_preserves_gemini_discovery_and_fails_closed():
+    from pipeline.evaluation_queue import evaluate_queue
+    rows = pd.DataFrame([dict(number=i, path_fit=True, _no_known_gap=True,
+                              has_location_evidence=True) for i in range(60)])
+    for allowed in (True, False):
+        db = DB()
+        db.limits["workers"] = {"allowed": allowed}
+        gemini = []
+        with patch.dict("os.environ", dict(ENV, REVIEW_DISPATCH=""), clear=True), \
+                patch("pipeline.evaluation_queue.primary_delay", return_value=0), \
+                patch("pipeline.core_llm.call_llm_with_fallback",
+                      side_effect=["success"]*14 + [RuntimeError("429")]*21), \
+                patch.object(d.requests, "post", return_value=reply()) as send:
+            backup = d.daily_backup(db, "one", "", "primary", dry_run=False)
+
+            def evaluate(frame, provider, **keys):
+                number = frame.number.iat[0]
+                failed = False
+                if provider == "gemini":
+                    gemini.append(number)
+                else:
+                    try:
+                        backup.review(PROMPT + " test@example.org", number)
+                    except d.Deferred:
+                        failed = True
+                return frame.assign(evaluation_failed=failed, verdict_received=not failed)
+
+            result = evaluate_queue(rows[:35], rows[35:], evaluate, Mock(), secondary_limit=25,
+                                    groq_key="primary", cerebras_key="", gemini_key="secondary")
+            assert gemini == list(range(35, 60) if allowed else range(14, 39))
+            assert len(result) == (60 if allowed else 39)
+            assert send.call_count == (21 if allowed else 0)
+            assert "test@example.org" not in str(send.call_args_list)
+
+
 def test_quota_fallback_exact_cache_and_no_cross_profile_reuse():
     db=DB()
     db.limits["groq"]={"wait":3600,"reason":"daily"}

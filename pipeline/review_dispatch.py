@@ -154,6 +154,28 @@ def validated(content, provider, model):
     return VerdictText(json.dumps(normalized), provider, reported, SimpleNamespace(model=reported))
 
 
+def daily_backup(client, uid, cerebras_key, groq_key, *, dry_run):
+    """Keep the normal primary path and use one metered Workers fallback before Gemini."""
+    from pipeline.run_mode import preview
+    if dry_run or preview.get() or active() or os.getenv("REVIEW_SHADOW") in ("120b", "20b"):
+        return None
+    workers = Router(client, uid, "")
+    if not workers.pair:
+        return None
+
+    def review(prompt, job):
+        from pipeline.core_llm import call_llm_with_fallback
+        if cerebras_key or groq_key:
+            try:
+                return call_llm_with_fallback(prompt, cerebras_key, groq_key)
+            except Exception:
+                # Same failure boundary as the queue's Gemini retry. Never log the prompt.
+                LOG.info("Primary verdict unavailable. Checking assigned Workers backup.")
+        return workers.review(prompt, job)
+
+    return SimpleNamespace(review=review)
+
+
 class Router:
     def __init__(self, client, uid, groq, *, clock=now):
         self.db, self.uid, self.clock = client, uid, clock
