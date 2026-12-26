@@ -976,7 +976,10 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     cv_excerpt = cv_text if cv_excerpt is None else cv_excerpt
     role_quote = grounded_excerpt(result.get("role_evidence"), posting_excerpt)
     cv_quote = grounded_excerpt(result.get("cv_evidence"), cv_excerpt)
+    from pipeline.cv_evidence import basic_skills_proven, direct_support, recover
     gap_quote = grounded_excerpt(result.get("gap_evidence"), posting_excerpt)
+    if gap_quote and basic_skills_proven(gap_quote, body, cv_text):
+        gap_quote = ""
     if gap_quote and (_team_scope_only(gap_quote, body) or _optional_only(gap_quote, body)
                       or _future_duty_only(gap_quote, body)
                       or _graduate_alternative_only(gap_quote, body)
@@ -1023,7 +1026,6 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
         (row.get("type_fit", True), "Employment type unconfirmed"),
         (not result["gap_note"], result["gap_note"]),
     ]
-    from pipeline.cv_evidence import direct_support, recover
     evidence = direct_support(cv_quote, role_quote, cv_text, body)
     result["evidence_source"] = "model excerpts" if evidence else "unverified"
     if complete and not evidence:
@@ -1043,6 +1045,7 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     result["review_priority"] = 0 if clearance else (
         1 + (1 if route == "regional" else 2 * bool(route)) + int(evidence) - int(bool(result["gap_note"]))
     )
+    evidence_start = len(gates)
     if not complete:
         gates.append((False, "Full description unavailable for evidence verification"))
     elif not evidence:
@@ -1055,7 +1058,8 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     result["is_valid"] = not result["blockers"]
     result["review_lead"] = bool(safe and has_link and plausible and state != "excluded" and not result["is_valid"])
     if not result["match_note"]:
-        result["match_note"] = "The CV fit needs a closer look." if complete else "Full job description unavailable."
+        reasons = (reason for passed, reason in gates[evidence_start:] if not passed)
+        result["match_note"] = ". ".join(reasons) + "." if complete else "Full job description unavailable."
     if not row.get("path_fit", True) and not result["gap_note"]:
         result["gap_note"] = "The posting does not establish a match with your selected career paths."
     if not row.get("type_fit", True) and not result["gap_note"]:

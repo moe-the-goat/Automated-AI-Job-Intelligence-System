@@ -8,6 +8,7 @@ _ALIASES = {
     "vue.js": "vue", "next.js": "nextjs", "k8s": "kubernetes",
     "c sharp": "c#", "golang": "go",
     "restful": "rest", "gcp": "google cloud",
+    "html5": "html", "css3": "css",
 }
 _TERMS = set("""
 python postgres docker linux ubuntu java javascript typescript ruby rust scala php kotlin swift
@@ -124,6 +125,9 @@ _ROLE_BREAK = re.compile(
     r"Professional written|Nice[- ]to[- ]have|Additional skills|What we|We offer)\b)")
 # A preferred distribution narrows a preference, not the requirement to use Linux.
 _LINUX_PREFERENCE = re.compile(r"(?<=Linux) \((?:Debian|Ubuntu)(?: or (?:Debian|Ubuntu))? preferred\)", re.I)
+_FRAMEWORK_PAIR = re.compile(
+    r"(?P<language>python|java|scala|c\+\+) and (?:at least )?one (?:machine learning|ML) framework\.?", re.I)
+_ML_FRAMEWORKS = {"pytorch", "tensorflow", "scikit-learn", "keras"}
 
 
 def _duties(body, *, long_sentences=False):
@@ -142,7 +146,11 @@ def _duties(body, *, long_sentences=False):
             section = re.sub(r"[ \t]+", " ", section)
             lines = _ROLE_BREAK.sub("\n", _LINUX_PREFERENCE.sub("\n", section))
             for quote, terms, duty in _lines(lines, _ROLE, long_sentences=long_sentences):
-                if duty:
+                if pair := _FRAMEWORK_PAIR.fullmatch(quote):
+                    # A broad mention of machine learning cannot prove use of
+                    # a framework. Keep the language as the literal anchor.
+                    yield quote, {pair["language"].casefold()}
+                elif duty:
                     yield quote, terms
 
 
@@ -203,6 +211,28 @@ def _cv_lines(cv, *, long_sentences=False):
             yield quote, skills(line), True
 
 
+def basic_skills_proven(quote, body, cv):
+    """Resolve only a complete basic requirement backed by applied work."""
+    match = re.fullmatch(r"basic (?:understanding|knowledge) of (.+?)\.?", quote, re.I)
+    if not match:
+        return False
+    parts = re.split(r",\s*(?:and\s+)?|\s+and\s+", match[1], flags=re.I)
+    if not all(is_skill_name(part) for part in parts):
+        return False
+    phrase = quote.rstrip(".").casefold()
+    if body.casefold().count(phrase) != 1 or not any(
+        line.strip().rstrip(".").casefold() == phrase for line in body.splitlines()
+    ):
+        return False
+    source = cv.partition("=== PUBLIC GITHUB PROJECTS ===")[0]
+    required = skills(match[1])
+    if any(_DENIAL.search(line) and required & skills(line) for line in source.splitlines()):
+        return False
+    applied = set().union(*(terms for snippet, terms, action in _cv_lines(source)
+                            if action and positive(snippet, source)))
+    return required <= applied
+
+
 def recover(cv, body, cv_hint, role_hint, *, long_sentences=False):
     """Require two distinct technologies and an action in both documents.
 
@@ -221,6 +251,8 @@ def recover(cv, body, cv_hint, role_hint, *, long_sentences=False):
     # requirements (e.g. language and operating system) can both offer choices.
     groups = set()
     for role, requested in roles:
+        if _FRAMEWORK_PAIR.fullmatch(role) and requested <= cv_terms and cv_terms & _ML_FRAMEWORKS:
+            groups.add(frozenset(cv_terms & _ML_FRAMEWORKS))
         # "Python or Java and have built systems with LLMs" has a
         # language choice plus a distinct work requirement. Preserve
         # alternatives within each clause and quote the original text.
