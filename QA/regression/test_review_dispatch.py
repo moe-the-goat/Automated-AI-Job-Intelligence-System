@@ -80,6 +80,105 @@ def test_opt_in_preview_and_profile_isolation():
             assert not d.approved_pair("one")
 
 
+def test_all_four_slots_and_groq_shards_share_provider_limits():
+    from multi_user_runner import _discover_keys, _shard_slice
+    env = dict(ENV, REVIEW_CF_PROFILES=json.dumps({str(i): i for i in range(1, 5)}),
+               GROQ_API_KEY="a", MULTI_GROQ_API_KEY="b", GROQ_API_KEY_2="c", GROQ_API_KEY_3="d")
+    for i in range(1, 5):
+        suffix = "" if i == 1 else f"_{i}"
+        env["CLOUDFLARE_ACCOUNT_ID" + suffix] = str(i)*32
+        env["CLOUDFLARE_API_TOKEN" + suffix] = f"token{i}"
+    with patch.dict("os.environ", env, clear=True), patch.object(d.requests, "post", return_value=reply()) as send:
+        keys = _discover_keys("GROQ_API_KEY", "MULTI_GROQ_API_KEY")
+        for shard, expected in enumerate(("aca", "bdb")):
+            router = d.Router(DB(), "unassigned", _shard_slice(keys, shard, 2))
+            for j, key in enumerate(expected):
+                router.review(PROMPT, j)
+                assert send.call_args.kwargs["headers"]["Authorization"] == "Bearer " + key
+        for i in range(1, 5):
+            router = d.Router(DB(), str(i), "")
+            assert router.review(PROMPT, i).provider == "Cloudflare"
+            assert str(i)*32 in send.call_args.args[0]
+            assert send.call_args.kwargs["headers"]["Authorization"] == f"Bearer token{i}"
+            assert router.db.events[0][1]["p_scope"] == "workers"
+        send.reset_mock()
+        send.return_value = reply(429)
+        router = d.Router(DB(), "4", "a,b")
+        denied(lambda: router.review(PROMPT, "a"))
+        denied(lambda: router.review(PROMPT, "b"))
+        assert send.call_count == 2
+
+
+def test_automatic_assignment_is_stable_and_respects_profile_overrides():
+    env = dict(ENV, REVIEW_CF_PROFILES='{"*":"auto","skip":null,"pinned":3}')
+    for i in range(1, 5):
+        suffix = "" if i == 1 else f"_{i}"
+        env["CLOUDFLARE_ACCOUNT_ID" + suffix] = str(i)*32
+        env["CLOUDFLARE_API_TOKEN" + suffix] = f"token{i}"
+    with patch.dict("os.environ", env, clear=True):
+        assignments = [d.approved_pair(str(i)) for i in range(100)]
+        assert len(set(assignments)) == 4
+        assert not d.approved_pair(None) and not d.approved_pair("skip")
+        assert d.approved_pair("pinned")[1] == "token3"
+        with patch.dict("os.environ", CLOUDFLARE_API_TOKEN_4=""):
+            for i, pair in enumerate(assignments):
+                assert d.approved_pair(str(i)) == (None if pair[1] == "token4" else pair)
+        for invalid in ('{"*":1}', '[]', '', 'bad'):
+            with patch.dict("os.environ", REVIEW_CF_PROFILES=invalid):
+                assert not d.approved_pair("unassigned")
+
+
+def test_daily_backup_requires_assignment_and_live_mode():
+    with patch.dict("os.environ", dict(ENV, REVIEW_DISPATCH=""), clear=True):
+        def daily(uid="one", dry=False):
+            return d.daily_backup(DB(), uid, "", "primary", dry_run=dry)
+        assert daily("two") is None and daily(dry=True) is None
+        for override in (dict(REVIEW_SHADOW="120b"), dict(REVIEW_DISPATCH="managed"),
+                         dict(WORKERS_AI_FREE_BACKUP="false"), dict(CLOUDFLARE_API_TOKEN_2="")):
+            with patch.dict("os.environ", override):
+                assert daily() is None
+        token = preview.set(True)
+        try:
+            assert daily() is None
+        finally:
+            preview.reset(token)
+
+
+def test_daily_backup_preserves_gemini_discovery_and_fails_closed():
+    from pipeline.evaluation_queue import evaluate_queue
+    rows = pd.DataFrame([dict(number=i, path_fit=True, _no_known_gap=True,
+                              has_location_evidence=True) for i in range(60)])
+    for allowed in (True, False):
+        db = DB()
+        db.limits["workers"] = {"allowed": allowed}
+        gemini = []
+        with patch.dict("os.environ", dict(ENV, REVIEW_DISPATCH=""), clear=True), \
+                patch("pipeline.evaluation_queue.primary_delay", return_value=0), \
+                patch("pipeline.core_llm.call_llm_with_fallback",
+                      side_effect=["success"]*14 + [RuntimeError("429")]*21), \
+                patch.object(d.requests, "post", return_value=reply()) as send:
+            backup = d.daily_backup(db, "one", "", "primary", dry_run=False)
+
+            def evaluate(frame, provider, **keys):
+                number = frame.number.iat[0]
+                failed = False
+                if provider == "gemini":
+                    gemini.append(number)
+                else:
+                    try:
+                        backup.review(PROMPT + " test@example.org", number)
+                    except d.Deferred:
+                        failed = True
+                return frame.assign(evaluation_failed=failed, verdict_received=not failed)
+
+            result = evaluate_queue(rows[:35], rows[35:], evaluate, Mock(), secondary_limit=25,
+                                    groq_key="primary", cerebras_key="", gemini_key="secondary")
+            assert gemini == list(range(35, 60) if allowed else range(14, 39))
+            assert len(result) == (60 if allowed else 39)
+            assert send.call_count == (21 if allowed else 0)
+            assert "test@example.org" not in str(send.call_args_list)
+
+
 def test_quota_fallback_exact_cache_and_no_cross_profile_reuse():
     db=DB()
     db.limits["groq"]={"wait":3600,"reason":"daily"}

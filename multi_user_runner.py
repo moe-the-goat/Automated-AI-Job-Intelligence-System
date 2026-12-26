@@ -1619,7 +1619,11 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 work.start(ai_set, lower_ranked, admitted, stats, replace=bool(resume))
 
         # Keep both providers productive during transient rate limits.
+        backup = None
+
         def evaluate(frame, **route):
+            if backup is not None and route["provider"] == "cerebras_groq":
+                route["router"] = backup
             return _run_ai_loop(
                 frame, user["cv_text"], preferences_for=preferences_for,
                 experience_level=experience_level, target_paths=target_paths,
@@ -1636,6 +1640,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             if scored is None:
                 return
         else:
+            backup = review_dispatch.daily_backup(
+                client, user_id, cerebras_key, groq_key, dry_run=dry_run)
             scored = evaluate_queue(
                 ai_set, lower_ranked, evaluate, audit, secondary_limit=LOWER_RANKED_EVAL_LIMIT,
                 cerebras_key=cerebras_key, groq_key=groq_key, gemini_key=gemini_key,

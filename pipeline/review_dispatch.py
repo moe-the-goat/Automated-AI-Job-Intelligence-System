@@ -118,13 +118,20 @@ def public_call(scope, model, text, send):
 
 def approved_pair(uid):
     """A profile can be assigned to exactly one approved free scope. Never hop on failure."""
-    if os.getenv("WORKERS_AI_FREE_BACKUP") != "true":
+    if os.getenv("WORKERS_AI_FREE_BACKUP") != "true" or not uid:
         return None
     try:
-        pair = json.loads(os.getenv("REVIEW_CF_PROFILES", "{}")).get(str(uid))
+        profiles = json.loads(os.getenv("REVIEW_CF_PROFILES") or "{}")
+        pair = profiles.get(str(uid), profiles.get("*"))
     except (ValueError, AttributeError):
         return None
-    if type(pair) is not int or pair not in (1, 2, 3):
+    if pair == "auto":
+        # Stable across restarts and shard changes. A missing token or 429 never
+        # reshuffles profiles or multiplies the shared Workers reservation.
+        pair = 1 + int(digest(["workers", str(uid)]), 16) % 4
+    elif str(uid) not in profiles:
+        return None
+    if type(pair) is not int or pair not in (1, 2, 3, 4):
         return None
     suffix = "" if pair == 1 else "_" + str(pair)
     acc = os.getenv("CLOUDFLARE_ACCOUNT_ID" + suffix, "").strip()
@@ -154,10 +161,33 @@ def validated(content, provider, model):
     return VerdictText(json.dumps(normalized), provider, reported, SimpleNamespace(model=reported))
 
 
+def daily_backup(client, uid, cerebras_key, groq_key, *, dry_run):
+    """Keep the normal primary path and use one metered Workers fallback before Gemini."""
+    from pipeline.run_mode import preview
+    if dry_run or preview.get() or active() or os.getenv("REVIEW_SHADOW") in ("120b", "20b"):
+        return None
+    workers = Router(client, uid, "")
+    if not workers.pair:
+        return None
+
+    def review(prompt, job):
+        from pipeline.core_llm import call_llm_with_fallback
+        if cerebras_key or groq_key:
+            try:
+                return call_llm_with_fallback(prompt, cerebras_key, groq_key)
+            except Exception:
+                # Same failure boundary as the queue's Gemini retry. Never log the prompt.
+                LOG.info("Primary verdict unavailable. Checking assigned Workers backup.")
+        return workers.review(prompt, job)
+
+    return SimpleNamespace(review=review)
+
+
 class Router:
     def __init__(self, client, uid, groq, *, clock=now):
         self.db, self.uid, self.clock = client, uid, clock
-        self.groq = next((k.strip() for k in (groq or "").split(",") if k.strip()), None)
+        self.groq = tuple(dict.fromkeys(k.strip() for k in (groq or "").split(",") if k.strip()))
+        self.groq_index = 0
         self.pair = approved_pair(uid)
         self.wait = 0
         self.hits = 0
@@ -189,7 +219,7 @@ class Router:
             acc, token = self.pair
             url = f"https://api.cloudflare.com/client/v4/accounts/{acc}/ai/v1/chat/completions"
         else:
-            token = self.groq
+            token = self.groq[self.groq_index]
             url = "https://api.groq.com/openai/v1/chat/completions"
         provider = "Cloudflare" if cf else "Groq"
         remote = ("@cf/" if cf else "") + model
@@ -199,6 +229,9 @@ class Router:
         if not cf:
             body.update(reasoning_effort="low", reasoning_format="hidden")
         key = reserve(self.db, scope, model, units(scope, model, len(prompt.encode()) // 3 + 65, limit))
+        if not cf:
+            # Rotate admitted calls only. All keys keep the same reservation and cooldown scope.
+            self.groq_index = (self.groq_index + 1) % len(self.groq)
         self.attempts += 1
         actual = None
         outcome, delay = "invalid", 60
