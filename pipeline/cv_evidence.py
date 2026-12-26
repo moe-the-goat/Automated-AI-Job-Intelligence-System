@@ -263,6 +263,11 @@ _MODEL_API = re.compile(
     r"(\w+)(?:(,)| or) (\w+)(?(2) or both)[;,] (?:some )?experience with APIs and "
     r"(?:language models|LLMs)\.?", re.I)
 _MODEL_WORK = re.compile(r"\b(?:LLMs?|(?:large )?language models?|Gemini API|GPT-\d\w*)\b", re.I)
+_PROJECT_EXAMPLE = r"(?:an? )?(?:project|hackathon entry|open-source contribution)"
+_MODEL_PROJECT = re.compile(
+    r"(?:You )?write (?:good )?code in (\w+) or (\w+) and (?:have )?built "
+    r"(?:something|a project|an application) with (?:LLMs|large language models)"
+    rf"(?:: {_PROJECT_EXAMPLE}(?:(?:, |,? or ){_PROJECT_EXAMPLE})*)?\.?", re.I)
 _SHIP_AI = re.compile(
     r"You (?:have )?built and shipped (?:something with AI|an AI (?:project|product|application))"
     r"(?:, whether [^.!?]+)?\.?", re.I)
@@ -280,20 +285,22 @@ def _project_match(cv_lines, cv, body):
             if len(role) > 170:
                 continue
             pair = _MODEL_API.fullmatch(role)
+            project = _MODEL_PROJECT.fullmatch(role)
             ai = _SHIP_AI.fullmatch(role)
             product = _SHIP_PRODUCT.fullmatch(role)
-            if not (pair or ai or product) or not positive(role, body):
+            if not (pair or project or ai or product) or not positive(role, body):
                 continue
             for quote, terms, action in cv_lines:
                 if not (action and terms & _LANGUAGES and positive(quote, cv)):
                     continue
                 if re.search(r"\b\w+\.(?:com|io|app|org|net|dev)\b|;|\b(?:or|instead|except)\b", quote, re.I):
                     continue
-                if pair:
-                    options = {pair[1].casefold(), pair[3].casefold()}
+                if pair or project:
+                    languages = (pair[1], pair[3]) if pair else project.groups()
+                    options = {lang.casefold() for lang in languages}
                     if (re.match(r"^(?:built|developed|implemented|created|integrated)\b", quote, re.I)
                             and options <= _LANGUAGES and options & terms and _MODEL_WORK.search(quote)
-                            and re.search(r"\bAPIs?\b", quote, re.I)):
+                            and (project or re.search(r"\bAPIs?\b", quote, re.I))):
                         return quote, role
                 elif _DELIVERED.match(quote) and not re.search(r"\b(?:staging|demo|prototype|tutorial)\b", quote, re.I):
                     if ai and re.search(r"\b(?:AI|LLM)[ -](?:agent|assistant|tool|app|product|system|chatbot)\b", quote, re.I):
