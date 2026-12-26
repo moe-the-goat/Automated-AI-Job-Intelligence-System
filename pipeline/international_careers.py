@@ -12,6 +12,7 @@ from pipeline.core_posting import job_postings, posting_expired, posting_records
 
 
 CAREERS = {
+    "tpp": ("TPP", "https://tpp-careers.com/roles/"),
     "softwire": ("Softwire", "https://www.softwire.com/careers/open-roles"),
     "complear": ("Complear", "https://complear.com/careers"),
     "pandalogic": ("Pandalogic", "https://www.pandalogic.us/careers"),
@@ -254,6 +255,38 @@ def _neofelis_role(page, url, title, company):
     return row if source_description(row).quality == "source" else None
 
 
+def _tpp(index):
+    listing = _page(index).main
+    booking = _page(urljoin(index, "/aptitude-test/")).main
+    faq = _page(urljoin(index, "/faqs/")).main
+    options = {_text(option) for option in booking.select(
+        'form[action="/aptitude-test/"] select:not([disabled]) option:not([disabled])')}
+    # This is an employer policy, not a guarantee for a particular applicant.
+    policy = next((_text(p) for p in faq.select(".panel-collapse")
+                   if _text(p).startswith("We can sponsor visa applications for the Skilled Worker visa")), "")
+    if not policy or "We have one office in Leeds and most of our roles are based here" not in _text(faq):
+        return []
+    rows = []
+    for title in ("Graduate Software Developer", "Graduate AI and Machine Learning Software Engineer"):
+        url = index + title.lower().replace(" ", "-") + "/"
+        if title not in options or not listing.find("a", href=url):
+            continue
+        main = _page(url).main
+        content = main.select_one(".role-content")
+        if (_text(main.h1) != title or not main.select_one('a[href="/aptitude-test/"]')
+                or not content or not content.select_one(".requirements-container")):
+            continue
+        for extra in content.select("h4, iframe, script, form, .modal"):
+            extra.decompose()
+        body = "\n".join(content.stripped_strings)
+        if re.search(r"applications (?:are )?closed|no longer accepting", body, re.I):
+            continue
+        rows.append(dict(company="TPP", title=title, job_url=url, location="Leeds, UK",
+                         description=f"{body}\nEmployer FAQ\n{policy}", description_completeness="full",
+                         date_posted="", is_remote=False, job_type="", job_type_is_inferred=True))
+    return rows
+
+
 def _softwire(index):
     # The site renders its vacancies from embedded slugs. Never fetch a URL
     # supplied by the index. Verify the intake again on the application form.
@@ -294,6 +327,8 @@ def fetch_careers_jobs(token, company, *, reader=None):
     expected, index = CAREERS[token]
     if company != expected:
         raise ValueError("Unexpected employer")
+    if token == "tpp":
+        return _tpp(index)
     if token == "softwire":
         return _softwire(index)
     page = _page(index)
