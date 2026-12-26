@@ -94,7 +94,8 @@ from pipeline.core_supabase import (
 )
 from pipeline.run_mode import preview, search_mode, sample_preview
 from pipeline.retrieval import employer_windows, select_open_roles, hybrid_rank, still_hiring_label
-from pipeline.open_role_turns import admissions, load_turns, save_turn
+from pipeline.open_role_turns import admissions, fingerprint, load_turns, save_turn
+from pipeline.lead_recheck import eligible_rechecks, suppress_repeated_leads
 from pipeline.core_feedback_supabase import (
     count_feedback_entries,
     RAG_FEEDBACK_THRESHOLD,
@@ -1424,6 +1425,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             return preference_cache[key]
 
         audit = Funnel()
+        rechecks = set()
         if state and not work.stale(state):
             ai_set, lower_ranked, description_cache = review_work.restore(
                 state, tracker, load_blocked_companies(user_id, client))
@@ -1471,6 +1473,18 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                             user_id, len(global_jobs), len(g))
                 if not g.empty:
                     filtered_parts.append(g)
+                # Managed resumes always enforce seen history. Do not queue
+                # exceptions there until they can be revalidated on resume.
+                if not managed and not dry_run:
+                    rechecks = eligible_rechecks(client, user, global_jobs, tracker, experience_level)
+                    if rechecks:
+                        retry = global_jobs[global_jobs["job_url"].map(posting_key).isin(rechecks)
+                                            & global_jobs["still_hiring"].eq(True)
+                                            & global_jobs["source"].str.startswith("ats_", na=False)]
+                        retry = apply_pipeline_filters(retry, experience_level=experience_level,
+                                                       preserve_postings=True)
+                        if not retry.empty:
+                            filtered_parts.append(retry)
             if not local_jobs.empty:
                 l = apply_pipeline_filters(local_jobs, tracker=tracker, local=True, experience_level=experience_level, preserve_postings=True)
                 # Local is the differentiator — log scraped→survived so a big gap here
@@ -1497,6 +1511,9 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             audit.stage(combined, "prepared")
             has_older = "still_hiring" in combined and combined["still_hiring"].eq(True).any()
             turns = load_turns(client, user_id) if has_older else {}
+            if rechecks and not combined.empty:
+                for row in combined[combined["posting_key"].isin(rechecks)].to_dict("records"):
+                    turns.pop(fingerprint(row), None)
             top_n = max(1, int(user.get("ai_eval_top_n") or AI_EVAL_TOP_N))
             combined = select_open_roles(combined, user["cv_text"], experience_level, history=turns,
                                          paths=paths, primary_slots=top_n + WILDCARD_COUNT)
@@ -1623,6 +1640,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 ai_set, lower_ranked, evaluate, audit, secondary_limit=LOWER_RANKED_EVAL_LIMIT,
                 cerebras_key=cerebras_key, groq_key=groq_key, gemini_key=gemini_key,
             )
+        suppress_repeated_leads(scored, rechecks)
         stats["ai_evaluated"] = int(scored["verdict_received"].sum())
         logger.info(
             "Shortlist: %d candidates, %d verdicts, %d provider failures, %d skipped, "
