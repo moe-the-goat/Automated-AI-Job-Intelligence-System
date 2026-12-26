@@ -107,7 +107,10 @@ def qualification_gaps(body, cv):
     source = cv.partition("=== PUBLIC GITHUB PROJECTS ===")[0]
     evidence = None
     for clause, required in _clauses(body):
-        production = _PRODUCTION.search(clause) and _PAST_WORK.match(clause)
+        production = _PRODUCTION.search(clause) and (_PAST_WORK.match(clause) or re.match(
+            r"^you (?:are (?:a |an )?[^.]{0,65}engineer who writes (?:high-quality )?production \w+"
+            r"|can (?:set up .{0,80}to )?deploy, monitor and operate services in production)\b",
+            clause, re.I))
         professional = _PROFESSIONAL.match(clause)
         strong = _STRONG.fullmatch(clause)
         either = _LEARN_EITHER.match(clause)
