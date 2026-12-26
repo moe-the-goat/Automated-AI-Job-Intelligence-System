@@ -84,3 +84,28 @@ def test_mixed_requirements_and_separate_skills_header():
     cv = "Built APIs with Python"
     role = "Develop APIs with Python"
     assert score("Skills: Excel\n" + cv, role, cv_evidence=cv, role_evidence=role)["is_valid"]
+
+
+def test_flattened_skills_can_support_a_separate_work_bullet():
+    work = "Built a Python importer."
+    cv = "Experience ◦ " + work + " ◦ Documented the release. Technical Skills Languages Python, Java, SQL Backend Docker, Linux Education BSc"
+    for requirement in ("Basic SQL", "Familiarity with Linux"):
+        result = score(cv, "Basic Python\n" + requirement)
+        assert result["is_valid"] and result["match_percentage"] == 82
+        assert work in result["match_note"] and "Technical Skills" not in result["match_note"]
+
+
+def test_flattened_sections_do_not_invent_work_or_hide_contradictions():
+    role = "Basic Python\nBasic SQL"
+    work = "Experience ◦ Built a Python importer. "
+    section = "Technical Skills Languages Python, SQL"
+    for cv in (section, "Experience ◦ Never built a Python importer. " + section,
+               work + "No " + section, work + "Technical Skills Languages Python, Java Education SQL",
+               work + "Technical Skills Languages Python, Java No Tools SQL",
+               work + "Technical Skills Languages Python, Java Backend SQL not used",
+               work + "Technical Skills Languages Python, Java ◦ Learning SQL",
+               work + "Technical Skills Languages Python, Java === PUBLIC GITHUB PROJECTS === SQL"):
+        assert not score(cv, role)["is_valid"]
+    for override in (dict(tech_fit=54), dict(experience_fit=54), dict(is_valid=False),
+                     dict(cv_evidence="Built a Rust application.")):
+        assert not score(work + section, role, **override)["is_valid"]

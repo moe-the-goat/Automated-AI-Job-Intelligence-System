@@ -142,11 +142,31 @@ def _duties(body, *, long_sentences=False):
                     yield quote, terms
 
 
-_CATEGORY = re.compile(r"^(?:programming|engineering|frameworks|languages|tools|ml|llm apps)\s*:?\s+", re.I)
+_CATEGORY_NAME = (r"(?:programming(?: languages)?|engineering|frameworks|languages|tools|"
+                  r"backend|frontend|databases|cloud|devops|ai & ml|ml|llm apps)")
+_CATEGORY = re.compile(rf"^{_CATEGORY_NAME}\s*:?\s+", re.I)
+_FLAT_SKILLS = re.compile(
+    rf"\bTechnical Skills[ \t]*:?[ \t]+(?={_CATEGORY_NAME}\b)([^\r\n•◦]+?)"
+    r"(?=\s+(?:education|certifications?|experience|projects|awards|interests|volunteering|"
+    r"employment|professional experience|work experience|courses?|learning|references|"
+    r"objectives?|training|hobbies)\b|[\r\n•◦]|$)", re.I)
+
+
+def _restore_sections(cv):
+    """Recover headings lost when a PDF reader joined lines with spaces."""
+    def split_categories(match):
+        prefix = re.split(r"[\n.!?;•◦]", cv[max(0, match.start() - 100):match.start()])[-1]
+        if _DENIAL.search(prefix) or _INDIRECT.search(prefix):
+            return match[0]
+        categories = re.split(rf"\s+(?={_CATEGORY_NAME}\s*:?\s+)", match[1], flags=re.I)
+        return "\nTechnical Skills\n" + "\n".join(categories) + "\n"
+
+    return re.sub(r"(?<=\S)[ \t]+(?=[•◦])", "\n", _FLAT_SKILLS.sub(split_categories, cv))
 
 
 def _cv_lines(cv, *, long_sentences=False):
     """Pair a project's technology line with the adjacent work bullet only."""
+    cv = _restore_sections(cv)
     for quote, terms, action in _lines(cv, _ACTION, long_sentences=long_sentences):
         if action or _SKILLS_LIST.match(quote):
             yield quote, terms, action
