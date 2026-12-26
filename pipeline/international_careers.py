@@ -12,6 +12,7 @@ from pipeline.core_posting import job_postings, posting_expired, posting_records
 
 
 CAREERS = {
+    "pandalogic": ("Pandalogic", "https://www.pandalogic.us/careers"),
     "neofelis": ("NeoFelis Labs", "https://www.neofelislabs.co.uk/careers"),
     "guanta": ("Guanta", "https://www.guanta.ai/en/careers/"),
     "nexorlio": ("Nexorlio", "https://www.nexorlio.com/careers"),
@@ -42,6 +43,12 @@ def _page(url):
     if response.status_code != 200:
         raise ValueError("Unexpected career page status")
     page = BeautifulSoup(response.content, "html.parser", from_encoding="utf-8")
+    # Pandalogic streams the actual articles after a loading placeholder,
+    # without canonical links. Only accept its fixed host and named pages.
+    if url.startswith("https://www.pandalogic.us/careers"):
+        if not page.article or not _text(page.title).endswith(" · Pandalogic"):
+            raise ValueError("Unrecognized Pandalogic page")
+        return page
     canonical = page.select_one("link[rel=canonical]")
     # Nexorlio publishes the apex domain in canonical links on its www host.
     allowed = {url}
@@ -53,6 +60,14 @@ def _page(url):
 
 
 def _links(token, index, main):
+    if token == "pandalogic":
+        for link in main.select("article h3 a[href]"):
+            title = _text(link)
+            if (re.fullmatch(r"/careers/[a-z0-9-]+", link["href"])
+                    and re.search(r"\b(?:developer|engineer)\b", title, re.I)
+                    and not re.search(r"\b(?:senior|staff|lead)\b", title, re.I)):
+                yield urljoin(index, link["href"]), title, "Remote, worldwide" in _text(link.find_parent("article"))
+        return
     if token == "neofelis":
         for link in main.select('a[href^="/careers/int-"]'):
             title = _text(link)
@@ -121,7 +136,13 @@ def _detail(token, url, title, main, role=None):
     if _text(main.h1) != title:
         raise ValueError("Listing title changed")
     fields = {_text(dt): _text(dt.find_next_sibling("dd")) for dt in main.select("dt")}
-    if token == "guanta":
+    if token == "pandalogic":
+        article = main
+        worldwide = remote = fields.get("Location") == "Remote, worldwide"
+        apply = article.select_one('form:has(input[type=file][required]) button[type=submit]:not([disabled])')
+        if not apply or "Apply for " + title not in _text(article):
+            return None
+    elif token == "guanta":
         article = main.select_one("section.description article")
         worldwide = _text(main.select_one(".metadata .fact")) == "Worldwide"
         remote = re.search(r"\bremote work\b", _text(article), re.I)
@@ -222,7 +243,8 @@ def fetch_careers_jobs(token, company, *, reader=None):
     expected, index = CAREERS[token]
     if company != expected:
         raise ValueError("Unexpected employer")
-    links = list(dict.fromkeys(_links(token, index, _page(index).main)))
+    page = _page(index)
+    links = list(dict.fromkeys(_links(token, index, page if token == "pandalogic" else page.main)))
     if not links:
         raise ValueError("No recognized job links")
     # Prioritize early-career details and stop the entire board on HTTP errors.
@@ -232,6 +254,12 @@ def fetch_careers_jobs(token, company, *, reader=None):
     rows = []
     for url, title in targets[:5]:
         page = _page(url)
+        if token == "pandalogic":
+            if _text(page.title) == title + " · Pandalogic" and len(page.select("article")) == 1:
+                row = _detail(token, url, title, page.article)
+                if row:
+                    rows.append(row)
+            continue
         if token == "neofelis":
             row = _neofelis_role(page, url, title, company)
             if row:
