@@ -351,6 +351,7 @@ _INTERNATIONAL_BOARDS = {
 }
 
 _GREENHOUSE_BOARDS = {
+    "verkada": "Verkada",
     "nuancelabs": "Nuance Labs",
     "thealleninstitute": "Allen Institute for AI",
     "cobblestoneenergy": "Cobblestone Energy",

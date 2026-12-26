@@ -219,6 +219,11 @@ def _scope_names(value):
 
 def _sponsor_evidence(body):
     # Require a complete, unconditional promise tied to this requisition.
+    transfer = re.search(
+        r"(?:^|[.!]\s+|\n)[ \t]*we (?:do )?sponsor and take over sponsorship of "
+        r"employment visas for this (?:role|position|job)[ \t]*(?:[.!]|$)", body, re.I)
+    if transfer:
+        return transfer[0].strip()
     permit = re.search(
         r"(?:^|[.!]\s+|\n)[ \t]*we (?:will )?(?:provide|offer) work permit sponsorship "
         r"for this (?:position|role|job)[ \t]*(?:[.!]|$)", body, re.I)

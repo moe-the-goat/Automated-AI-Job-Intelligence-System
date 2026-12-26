@@ -30,6 +30,21 @@ def test_registry_has_unique_namespaces_and_keeps_employer_identity():
     assert employers["Agave"] == "Agave"
 
 
+def test_verkada_requires_a_role_specific_offer_and_exact_employer_link():
+    from pipeline.core_match import classify_posting_location
+    offer = "We do sponsor and take over sponsorship of employment visas for this role"
+    row = dict(job_url="https://job-boards.greenhouse.io/verkada/jobs/123",
+               title="Backend Software Engineer - University Graduate", location="San Mateo, CA",
+               description_completeness="full",
+               description="Develop backend services in Python and Go. " + offer + ".")
+    jobs = core_search.board_openings("verkada", [row])
+    assert len(jobs) == 1 and classify_posting_location(jobs[0])[0] == "international"
+    assert not core_search.board_openings("verkada", [dict(row, job_url=row["job_url"].replace("verkada", "other"))])
+    for text in (offer + " if approved.", "Do " + offer + "?", offer + ". No visa sponsorship.",
+                 offer.replace("do sponsor", "do not sponsor"), offer.replace("this role", "other roles")):
+        assert classify_posting_location(row, text)[0] != "international"
+
+
 def test_snapshot_counts_only_fresh_technical_routes_and_keeps_missing_dates_unknown():
     now = datetime(2026, 1, 4, 12, tzinfo=timezone.utc)
     rows = _select([_row(1), _row(2, publishedAt=""), _row(3, publishedAt="2026-01-01T11:59:00Z"),
