@@ -506,6 +506,16 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
         return "unknown", f"The advertised hiring area is {scope}. Confirm eligibility from {home_country}.", ""
     if _NO_GLOBAL_REMOTE.search(body):
         return "unknown", "The posting limits remote work. Check the eligible locations.", ""
+    # Some boards flatten the location field into the role description.
+    # Require agreement with a global remote title and no narrower workplace.
+    if (remote and not scope and location.casefold() in {"", "remote"}
+            and not office and text(row.get("secondary_locations")) in {"", "[]", "()"}
+            and re.search(r"[|–—-]\s*(?:global|worldwide),\s*remote(?:\s*[-–—|]|$)", title, re.I)
+            and re.search(r"\blocation\s*:\s*(?:global|worldwide)\s*,\s*fully\s*remote"
+                          r"(?=[ \t]*(?:[.!;\n]|$|(?:time per task|engagement|hours|schedule):))", body, re.I)
+            and not re.search(r"\b(?:only (?:in|from)|limited to|restricted to|cannot hire|must reside|"
+                              r"not available in|not open to|cannot accept)\b", body, re.I)):
+        return "eligible", "The title and workplace field both specify global remote work.", "remote"
     if (text(row.get("source")).startswith("ats_") and row.get("location_is_inferred") is not True
             and re.fullmatch(r"home[- ]based\s*[-–—,:]\s*worldwide", location, re.I)):
         return "eligible", "The employer lists a worldwide home-based role.", "remote"

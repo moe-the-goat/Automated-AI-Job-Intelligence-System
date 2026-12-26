@@ -23,6 +23,7 @@ def test_role_specific_country_lists_and_application_limits():
 def test_explicit_remote_hiring_and_role_specific_permits():
     invitation = "This remote position is open to candidates based in Palestine."
     assert state(invitation, "Remote") == "eligible"
+
     assert state(invitation, "Remote", hiring_scope="USA") != "eligible"
     assert state(invitation.replace("Palestine", "Palestine, TX"), "Remote") != "eligible"
     assert state("Remote work. Our customers are based in Palestine.", "Remote") == "unknown"
@@ -79,3 +80,16 @@ def test_local_workplace_does_not_establish_district_residence():
     assert state("العمل في محافظة رام الله والبيرة", location) == "eligible"
     assert state("أن يكون من سكان محافظة رام الله والبيرة.", location) == "unknown"
     assert state("انتهى موعد التقديم", location) == "excluded"
+
+
+def test_flattened_global_workplace_needs_agreement_and_no_narrower_scope():
+    title = "Backend Engineer | Global, Remote - Contract"
+    body = "Role: Engineer Location: Global, Fully remote Time per task: 2 hours"
+    assert state(body, "Remote", title=title) == "eligible"
+    assert state(body.replace("Fully remote", "Fullyremote"), "Remote", title=title) == "eligible"
+    assert state(body, "Remote", title="Backend Engineer") == "unknown"
+    assert state(body, "Remote", title=title, hiring_scope="Canada") != "eligible"
+    assert state(body, "Remote", title=title, secondary_locations=["USA"]) != "eligible"
+    for restriction in (" Must live in Canada.", " Only from Germany.", " Not open to applicants in India."):
+        assert state(body + restriction, "Remote", title=title) != "eligible"
+    assert state("Our global team works across time zones.", "Remote", title=title) == "unknown"
