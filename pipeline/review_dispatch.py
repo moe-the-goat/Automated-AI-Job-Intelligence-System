@@ -169,6 +169,9 @@ def daily_backup(client, uid, cerebras_key, groq_key, *, dry_run):
     workers = Router(client, uid, "")
     if not workers.pair:
         return None
+    # Daily runs have no managed resume turn. Allow short spacing waits
+    # before spending a Gemini slot, bounded across the entire profile.
+    workers.spacing_budget = 60
 
     def review(prompt, job):
         from pipeline.core_llm import call_llm_with_fallback
@@ -192,6 +195,7 @@ class Router:
         self.wait = 0
         self.hits = 0
         self.attempts = 0
+        self.spacing_budget = 0
         self.failures = {}
         self.cooldown = {}
         self.escalate = set()
@@ -228,7 +232,17 @@ class Router:
                     messages=[dict(role="user", content=prompt)])
         if not cf:
             body.update(reasoning_effort="low", reasoning_format="hidden")
-        key = reserve(self.db, scope, model, units(scope, model, len(prompt.encode()) // 3 + 65, limit))
+        estimate = units(scope, model, len(prompt.encode()) // 3 + 65, limit)
+        try:
+            key = reserve(self.db, scope, model, estimate)
+        except Deferred as exc:
+            # A denied reservation sent no prompt. Recheck the same meter once,
+            # never retry a provider failure, daily exhaustion or long reset.
+            if not cf or exc.reason != "minute" or exc.delay > min(5, self.spacing_budget):
+                raise
+            self.spacing_budget -= exc.delay
+            time.sleep(exc.delay)
+            key = reserve(self.db, scope, model, estimate)
         if not cf:
             # Rotate admitted calls only. All keys keep the same reservation and cooldown scope.
             self.groq_index = (self.groq_index + 1) % len(self.groq)

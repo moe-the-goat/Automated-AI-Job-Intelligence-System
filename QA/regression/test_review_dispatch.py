@@ -179,6 +179,26 @@ def test_daily_backup_preserves_gemini_discovery_and_fails_closed():
             assert "test@example.org" not in str(send.call_args_list)
 
 
+def test_daily_spacing_rechecks_reservation_without_duplicate_inference():
+    with patch.dict("os.environ", dict(ENV, REVIEW_DISPATCH=""), clear=True), \
+            patch.object(d.time, "sleep") as sleep, patch.object(d.requests, "post", return_value=reply()) as send:
+        for reason, delay in [("daily", 1), ("minute", 6), ("cooldown", 2), ("disabled", 1)]:
+            db = DB()
+            db.limits["workers"] = dict(reason=reason, wait=delay)
+            denied(lambda: d.daily_backup(db, "one", "", "", dry_run=False).review(PROMPT, "job"))
+            assert len(db.events) == 1
+        assert not sleep.called and not send.called
+        backup = d.daily_backup(DB(), "one", "", "", dry_run=False)
+        responses = [d.Deferred(5, "minute"), "reservation"] * 13
+        with patch.object(d, "reserve", side_effect=responses) as reserve_call:
+            for i in range(12):
+                assert backup.review(PROMPT, i).provider == "Cloudflare"
+            denied(lambda: backup.review(PROMPT, 12))
+            assert reserve_call.call_count == 25
+            assert sleep.call_count == send.call_count == 12
+            assert sum(call.args[0] for call in sleep.call_args_list) == 60
+
+
 def test_quota_fallback_exact_cache_and_no_cross_profile_reuse():
     db=DB()
     db.limits["groq"]={"wait":3600,"reason":"daily"}
