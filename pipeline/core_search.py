@@ -201,6 +201,9 @@ def fetch_himalayas_jobs(limit=100):
             f"{base}/search?country=PS&q=developer&sort=recent&seniority=Entry-level",
             f"{base}/search?country=PS&q=data&sort=recent&seniority=Entry-level",
             f"{base}/search?country=PS&q=junior&sort=recent",
+            f"{base}/search?country=PS&q=associate%20engineer&sort=recent",
+            f"{base}/search?country=PS&q=backend&sort=recent",
+            f"{base}/search?country=PS&q=machine%20learning&sort=recent&seniority=Entry-level",
         ]))
     # Preserve the original feed order. Supplemental keyword searches return
     # unrelated sales and operations jobs, so screen them before embedding.
@@ -213,7 +216,20 @@ def fetch_himalayas_jobs(limit=100):
         body = description.body if description.quality == "source" else ""
         return bool(candidate_path_matches(row.get("title"), body, PATH_LABELS))
 
-    expanded = [row for page in pages[3:] for row in page.to_dict("records") if relevant(row)]
+    expanded = [row for page in pages[3:6] for row in page.to_dict("records") if relevant(row)]
+    from pipeline.core_filter import _is_english_description
+    from pipeline.core_match import classify_posting_location
+    for page in pages[6:]:
+        for row in page.to_dict("records"):
+            title = row.get("title") or ""
+            if (not row.get("job_url") or not row.get("company")
+                    or re.search(r"\b(?:senior|sr|staff|lead|principal|architect|sales|manager|director|head)\b",
+                                 title, re.I)):
+                continue
+            posting = source_description(row)
+            if (posting.quality == "source" and _is_english_description(posting.body)
+                    and relevant(row) and classify_posting_location(row, posting.body)[0] != "excluded"):
+                expanded.append(row)
     merged = pd.concat([*pages[:3], pd.DataFrame(expanded)], ignore_index=True)
     if merged.empty:
         return merged

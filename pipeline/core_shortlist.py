@@ -13,7 +13,7 @@ PREFETCH_LIMIT = 8
 _ROUTES = ("local", "remote", "international")
 _GENERAL_ROLE = re.compile(
     r"^(?:(?:junior|graduate|entry[- ]level|associate) )?"
-    r"(?:software (?:engineer|developer|engineering)|forward deployed engineer|engineer|developer|software)"
+    r"(?:software (?:engineer|developer|engineering)|forward deployed engineer|engineer|developer|software|research)"
     r"(?: (?:intern(?:ship)?|i|graduate))?$", re.I,
 )
 _DUTY = re.compile(
