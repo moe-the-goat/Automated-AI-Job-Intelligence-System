@@ -167,7 +167,7 @@ def record_local(client, batch, jobs):
         if job.get("source") in {
             "ats_factorial", "ats_birdie", "ats_harri", "ats_klinico", "ats_asal",
             "ats_krioza", "ats_homyt", "ats_astra", "ats_ooredoo", "ats_palaid", "ats_erpmax",
-            "ats_employer_site",
+            "ats_employer_site", "ats_supercode",
         }:
             key = "local:" + text(job.get("company")).casefold()
             if key != "local:":
