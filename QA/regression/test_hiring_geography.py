@@ -6,6 +6,20 @@ def state(body, location="Dubai, United Arab Emirates", **row):
     return classify_posting_location(dict(row, location=location), body)[0]
 
 
+def test_role_specific_country_lists_and_application_limits():
+    heading = "This remote role is open to candidates from the following countries: "
+    assert state(heading + "Jordan, Palestine and Egypt.", "Remote") == "eligible"
+    assert state("Countries eligible for this position: PS, Egypt.", "Remote") == "eligible"
+    for restriction in ("We only accept applications from Canada.",
+                        "Accepting candidates only from Germany.",
+                        "Eligible work locations: Palestine, TX.",
+                        heading + "Canada, Germany.",
+                        heading + "Jordan, excluding Palestine."):
+        assert state("Remote worldwide. " + restriction, "Remote") in {"unknown", "excluded"}
+    assert state(heading + "Palestine, Jordan.", "Remote", hiring_scope="Canada") != "eligible"
+    assert state("We have customers in the following countries: Palestine, Canada.", "Remote") == "unknown"
+
+
 def test_explicit_remote_hiring_and_role_specific_permits():
     invitation = "This remote position is open to candidates based in Palestine."
     assert state(invitation, "Remote") == "eligible"

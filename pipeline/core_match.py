@@ -91,7 +91,9 @@ _AUTHORIZATION = re.compile(
     r"must (?:already )?have (?:the |a )?(?:legal )?right to work in|"
     r"(?:must|required to) (?:live|reside|be based|be located) in|"
     r"(?:only open|open only) to (?:applicants|candidates) (?:based |located )?in|"
-    r"only (?:accept(?:ing)?|consider(?:ing)?) (?:candidates|applicants) (?:in|from))"
+    r"(?:only (?:accept(?:ing)?|consider(?:ing)?) (?:candidates|applicants|applications)|"
+    r"(?:accept(?:ing)?|consider(?:ing)?) (?:candidates|applicants|applications) only) "
+    r"(?:based |located )?(?:in|from))"
     r"\s+(?:the\s+)?([^\n.;:]{2,70})", re.I,
 )
 _NO_HIRING = re.compile(
@@ -294,6 +296,9 @@ def _regional_workplace(location, scope, title, body, remote):
 
 _HIRING_COUNTRIES = re.compile(
     r"\b(?:we (?:are )?(?:currently )?(?:able to |can |only )?hire (?:only )?in the following(?: countries)?"
+    r"|(?:this (?:remote )?(?:role|position|job) is open to (?:applicants|candidates) "
+    r"(?:based |located )?(?:in|from) the following countries|eligible work locations|"
+    r"countries (?:eligible|approved) for this (?:role|position|job))(?=\s*:)"
     r"|(?:eligible|approved|supported) hiring countries|hiring (?:is )?limited to(?: the following countries)?"
     r"|(?:we )?(?:only hire|hire only) (?:in|from))\s*:?\s*"
     r"(?:countries:\s*)?([^\n.!?]{2,500})", re.I,
@@ -311,6 +316,8 @@ def _listed_hiring_countries(body):
     if not match:
         return None
     places = match[1]
+    if _FOREIGN_US_CITY.search(places) or re.search(r"\b(?:except|excluding|not|unless)\b", places, re.I):
+        return set()
     # Some boards list US states and non-US countries under separate headings.
     if re.match(r"(?:US |USA )?states\s*:", places, re.I):
         countries = re.search(r"\bcountries\s*:\s*([^\n.!?]{2,500})", body[match.start():match.end()+800], re.I)
@@ -425,7 +432,8 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
             if not sponsorship:
                 return "excluded", f"The posting requires local residence or work authorization in {place}.", ""
             return "unknown", "Check how the local work-authorization requirement interacts with sponsorship.", ""
-        if home in required and remote and not re.search(r"eligible|authori[sz]ed|right to work", requirement[0], re.I):
+        if (home in required and remote and not _FOREIGN_US_CITY.search(place)
+                and not re.search(r"eligible|authori[sz]ed|right to work", requirement[0], re.I)):
             body_includes_home = True
         else:
             authorization = True
