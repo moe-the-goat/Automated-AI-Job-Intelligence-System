@@ -109,6 +109,25 @@ def test_all_four_slots_and_groq_shards_share_provider_limits():
         assert send.call_count == 2
 
 
+def test_automatic_assignment_is_stable_and_respects_profile_overrides():
+    env = dict(ENV, REVIEW_CF_PROFILES='{"*":"auto","skip":null,"pinned":3}')
+    for i in range(1, 5):
+        suffix = "" if i == 1 else f"_{i}"
+        env["CLOUDFLARE_ACCOUNT_ID" + suffix] = str(i)*32
+        env["CLOUDFLARE_API_TOKEN" + suffix] = f"token{i}"
+    with patch.dict("os.environ", env, clear=True):
+        assignments = [d.approved_pair(str(i)) for i in range(100)]
+        assert len(set(assignments)) == 4
+        assert not d.approved_pair(None) and not d.approved_pair("skip")
+        assert d.approved_pair("pinned")[1] == "token3"
+        with patch.dict("os.environ", CLOUDFLARE_API_TOKEN_4=""):
+            for i, pair in enumerate(assignments):
+                assert d.approved_pair(str(i)) == (None if pair[1] == "token4" else pair)
+        for invalid in ('{"*":1}', '[]', '', 'bad'):
+            with patch.dict("os.environ", REVIEW_CF_PROFILES=invalid):
+                assert not d.approved_pair("unassigned")
+
+
 def test_daily_backup_requires_assignment_and_live_mode():
     with patch.dict("os.environ", dict(ENV, REVIEW_DISPATCH=""), clear=True):
         def daily(uid="one", dry=False):

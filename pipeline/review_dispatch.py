@@ -118,11 +118,18 @@ def public_call(scope, model, text, send):
 
 def approved_pair(uid):
     """A profile can be assigned to exactly one approved free scope. Never hop on failure."""
-    if os.getenv("WORKERS_AI_FREE_BACKUP") != "true":
+    if os.getenv("WORKERS_AI_FREE_BACKUP") != "true" or not uid:
         return None
     try:
-        pair = json.loads(os.getenv("REVIEW_CF_PROFILES", "{}")).get(str(uid))
+        profiles = json.loads(os.getenv("REVIEW_CF_PROFILES") or "{}")
+        pair = profiles.get(str(uid), profiles.get("*"))
     except (ValueError, AttributeError):
+        return None
+    if pair == "auto":
+        # Stable across restarts and shard changes. A missing token or 429 never
+        # reshuffles profiles or multiplies the shared Workers reservation.
+        pair = 1 + int(digest(["workers", str(uid)]), 16) % 4
+    elif str(uid) not in profiles:
         return None
     if type(pair) is not int or pair not in (1, 2, 3, 4):
         return None
