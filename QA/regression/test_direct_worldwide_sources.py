@@ -24,12 +24,34 @@ def test_palestine_search_preserves_general_feed_and_deduplicates_without_invent
 
     with patch("pipeline.core_search.requests.get", side_effect=get) as read:
         rows = fetch_himalayas_jobs().to_dict("records")
-    assert read.call_count == 6
+    assert read.call_count == 9
     for query in ("q=developer", "q=data", "q=junior"):
         assert any(query in call.args[0] for call in read.call_args_list)
     assert any("seniority=Entry-level" in call.args[0] for call in read.call_args_list)
     assert [r["job_url"] for r in rows] == [common["applicationLink"], "https://himalayas.app/jobs/3"]
     assert all(classify_posting_location(r)[0] == "unknown" for r in rows)
+
+
+def test_supplemental_searches_require_full_technical_openings_and_respect_scope():
+    body = "Build Python services and maintain databases for the engineering team. " * 4
+    def page(url):
+        jobs = []
+        if any(q in url for q in ("associate%20engineer", "backend", "machine%20learning")):
+            jobs = [dict(companyName="Example", title=t, description=desc,
+                         locationRestrictions=scope, applicationLink=f"https://example.org/jobs/{i}")
+                    for i, (t, desc, scope) in enumerate([
+                        ("Associate Backend Engineer", body, []),
+                        ("Backend Engineer", body, ["Canada"]),
+                        ("Senior Backend Engineer", body, []),
+                        ("Sales Representative", body, []),
+                        ("Backend Engineer", "", []),
+                        ("Research Intern", "Contribute to research in machine learning. " + body, ["Palestine"])])]
+        return parse_himalayas_payload({"jobs": jobs})
+
+    with patch("pipeline.core_search._himalayas_page", side_effect=page):
+        rows = fetch_himalayas_jobs().to_dict("records")
+    assert [row["title"] for row in rows] == ["Associate Backend Engineer", "Research Intern"]
+    assert classify_posting_location(rows[0])[0] == "unknown"
 
 
 def test_himalayas_retains_explicit_country_list_and_respects_contradiction():

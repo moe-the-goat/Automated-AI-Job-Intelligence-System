@@ -61,6 +61,8 @@ _RELOCATION = re.compile(
 )
 _NO_SPONSOR = re.compile(
     r"\b(?:no (?:visa )?sponsorship|(?:visa )?sponsorship (?:is )?not (?:available|offered|provided)|"
+    r"(?:not eligible for|ineligible for|(?:do|does) not (?:currently )?(?:offer|provide)) "
+    r"(?:(?:visa|work permit) )?sponsorship|"
     r"(?:not eligible for|ineligible for|unable to provide|not initiating) (?:new )?visa sponsorships?|"
     r"(?:not able to|unable to|cannot|do not) (?:offer|provide) (?:relocation (?:assistance |support )?or )?"
     r"(?:employment |work )?visa sponsorship|"
@@ -89,7 +91,9 @@ _AUTHORIZATION = re.compile(
     r"must (?:already )?have (?:the |a )?(?:legal )?right to work in|"
     r"(?:must|required to) (?:live|reside|be based|be located) in|"
     r"(?:only open|open only) to (?:applicants|candidates) (?:based |located )?in|"
-    r"only (?:accept(?:ing)?|consider(?:ing)?) (?:candidates|applicants) (?:in|from))"
+    r"(?:only (?:accept(?:ing)?|consider(?:ing)?) (?:candidates|applicants|applications)|"
+    r"(?:accept(?:ing)?|consider(?:ing)?) (?:candidates|applicants|applications) only) "
+    r"(?:based |located )?(?:in|from))"
     r"\s+(?:the\s+)?([^\n.;:]{2,70})", re.I,
 )
 _NO_HIRING = re.compile(
@@ -98,7 +102,7 @@ _NO_HIRING = re.compile(
     r"(?: (?:applications|candidates|applicants))? (?:based |located )?(?:in|from) ([^\n.;:]{2,100})", re.I
 )
 _REMOTE_CANDIDATES = re.compile(
-    r"\b(?:this|the) (?:role|job|position) is open to (?:candidates|applicants) "
+    r"\b(?:this|the) (?:fully remote |remote )?(?:role|job|position) is open to (?:candidates|applicants) "
     r"(?:based |located )?in ([^\n.;:]{2,75})", re.I
 )
 _FOREIGN_US_CITY = re.compile(
@@ -109,7 +113,7 @@ _REMOTE = re.compile(r"\b(?:remote|telecommut\w*|work from home)\b|عن ب[ُ]?�
 _CONDITIONAL_SCOPE = re.compile(
     r"\b(?:select(?:ed)? countries|eligible countries|approved countries|countries where we|"
     r"within (?:our|the) hiring regions|only (?:in|from) (?:these|the following)|"
-    r"except(?: for)?|excluding(?! internships, research and/or teaching assistant roles)|"
+    r"except(?! the final one are conducted remotely\b)(?: for)?|excluding(?! internships, research and/or teaching assistant roles)|"
     r"must (?:be (?:based|located)|reside) in|"
     r"(?:only|limited) to candidates (?:in|from))\b", re.I
 )
@@ -214,6 +218,17 @@ def _scope_names(value):
 
 
 def _sponsor_evidence(body):
+    # Require a complete, unconditional promise tied to this requisition.
+    transfer = re.search(
+        r"(?:^|[.!]\s+|\n)[ \t]*we (?:do )?sponsor and take over sponsorship of "
+        r"employment visas for this (?:role|position|job)[ \t]*(?:[.!]|$)", body, re.I)
+    if transfer:
+        return transfer[0].strip()
+    permit = re.search(
+        r"(?:^|[.!]\s+|\n)[ \t]*we (?:will )?(?:provide|offer) work permit sponsorship "
+        r"for this (?:position|role|job)[ \t]*(?:[.!]|$)", body, re.I)
+    if permit:
+        return permit[0].strip()
     for match in _RELOCATION.finditer(body):
         before = re.split(r"[.!?;\n]", body[max(0, match.start() - 75):match.start()])[-1]
         after = re.split(r"[.!;\n]", body[match.end():match.end() + 90])[0]
@@ -286,6 +301,9 @@ def _regional_workplace(location, scope, title, body, remote):
 
 _HIRING_COUNTRIES = re.compile(
     r"\b(?:we (?:are )?(?:currently )?(?:able to |can |only )?hire (?:only )?in the following(?: countries)?"
+    r"|(?:this (?:remote )?(?:role|position|job) is open to (?:applicants|candidates) "
+    r"(?:based |located )?(?:in|from) the following countries|eligible work locations|"
+    r"countries (?:eligible|approved) for this (?:role|position|job))(?=\s*:)"
     r"|(?:eligible|approved|supported) hiring countries|hiring (?:is )?limited to(?: the following countries)?"
     r"|(?:we )?(?:only hire|hire only) (?:in|from))\s*:?\s*"
     r"(?:countries:\s*)?([^\n.!?]{2,500})", re.I,
@@ -303,6 +321,8 @@ def _listed_hiring_countries(body):
     if not match:
         return None
     places = match[1]
+    if _FOREIGN_US_CITY.search(places) or re.search(r"\b(?:except|excluding|not|unless)\b", places, re.I):
+        return set()
     # Some boards list US states and non-US countries under separate headings.
     if re.match(r"(?:US |USA )?states\s*:", places, re.I):
         countries = re.search(r"\bcountries\s*:\s*([^\n.!?]{2,500})", body[match.start():match.end()+800], re.I)
@@ -316,6 +336,21 @@ def _listed_hiring_countries(body):
 
 def classify_posting_location(row, description=None, home_country="Palestine"):
     """Return the eligibility state, evidence note, and evidenced hiring route."""
+    state, note, route = _location_policy(row, description, home_country)
+    scope = text(row.get("hiring_scope"))
+    if state != "excluded" and re.fullmatch(r"YC applicant country: [A-Z]{2}", scope):
+        # A verified remote route can merit review, never automatic approval
+        # while the publisher's applicant country conflicts with its text.
+        body = text(row.get("description") if description is None else description)
+        review = (text(row.get("location")) == "Remote" and "Remote (Global)" in text(row.get("title"))
+                  and "Applicants from all geographies and backgrounds are welcome." in body
+                  and not _NO_GLOBAL_REMOTE.search(body) and not _CONDITIONAL_SCOPE.search(body)
+                  and not _AUTHORIZATION.search(body))
+        return "unknown", f"{scope}. Verify the global invitation with the employer.", "remote" if review else ""
+    return state, note, route
+
+
+def _location_policy(row, description, home_country):
     home = _ALIASES.get(home_country.lower(), home_country.lower())
     location = text(row.get("location"))
     if re.fullmatch(r"(?:palestine|local)\s*/\s*remote", location, re.I) and not text(row.get("hiring_scope")):
@@ -368,6 +403,17 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
         r"\bwork(?:ing)? (?:remotely )?from anywhere (?:within|in) (?:the )?"
         r"(United States|USA|U\.S\.A?|United Kingdom|Canada|Australia|India|Germany)\b", body, re.I)
     sponsorship = _sponsor_evidence(body) and not _NO_SPONSOR.search(body)
+    if (body.startswith("Visa: Will sponsor\n") and not _NO_SPONSOR.search(body)
+            and re.fullmatch(r"https://www\.ycombinator\.com/companies/[\w-]+/jobs/[\w-]+",
+                             text(row.get("job_url")))):
+        sponsorship = True
+    if (text(row.get("company")) == "Softwire" and "This is a permanent role" in body
+            and re.fullmatch(r"https://www\.softwire\.com/careers/open-roles/graduate-consultant-software-engineer-20\d\d",
+                             text(row.get("job_url")))
+            and "For permanent roles, Softwire offers visa sponsorship for non-UK nationals and will cover "
+                "application costs for a Skilled Worker visa" in " ".join(body.split())
+            and not _NO_SPONSOR.search(body)):
+        sponsorship = True
     if (not sponsorship and re.search(r"\bJapan\b", location, re.I)
             and re.search(r"\bfor international candidates, [^\n.!?]{1,55} Japan office provides visa sponsorship "
                           r"to ensure a smooth transition to Japan\.", body, re.I)
@@ -385,7 +431,8 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
     )
     body_includes_home = False
     if remote:
-        body_includes_home = any(home in _scope_names(m[1]) for m in _REMOTE_CANDIDATES.finditer(body))
+        body_includes_home = any(home in _scope_names(m[1]) and not _FOREIGN_US_CITY.search(m[1])
+                                 for m in _REMOTE_CANDIDATES.finditer(body))
     for restriction in restrictions:
         body_scopes = _scope_names(restriction[1])
         if body_scopes and body_scopes <= (_NAMED_SCOPES | {home}):
@@ -416,7 +463,8 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
             if not sponsorship:
                 return "excluded", f"The posting requires local residence or work authorization in {place}.", ""
             return "unknown", "Check how the local work-authorization requirement interacts with sponsorship.", ""
-        if home in required and remote and not re.search(r"eligible|authori[sz]ed|right to work", requirement[0], re.I):
+        if (home in required and remote and not _FOREIGN_US_CITY.search(place)
+                and not re.search(r"eligible|authori[sz]ed|right to work", requirement[0], re.I)):
             body_includes_home = True
         else:
             authorization = True
@@ -489,6 +537,16 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
         return "unknown", f"The advertised hiring area is {scope}. Confirm eligibility from {home_country}.", ""
     if _NO_GLOBAL_REMOTE.search(body):
         return "unknown", "The posting limits remote work. Check the eligible locations.", ""
+    # Some boards flatten the location field into the role description.
+    # Require agreement with a global remote title and no narrower workplace.
+    if (remote and not scope and location.casefold() in {"", "remote"}
+            and not office and text(row.get("secondary_locations")) in {"", "[]", "()"}
+            and re.search(r"[|–—-]\s*(?:global|worldwide),\s*remote(?:\s*[-–—|]|$)", title, re.I)
+            and re.search(r"\blocation\s*:\s*(?:global|worldwide)\s*,\s*fully\s*remote"
+                          r"(?=[ \t]*(?:[.!;\n]|$|(?:time per task|engagement|hours|schedule):))", body, re.I)
+            and not re.search(r"\b(?:only (?:in|from)|limited to|restricted to|cannot hire|must reside|"
+                              r"not available in|not open to|cannot accept)\b", body, re.I)):
+        return "eligible", "The title and workplace field both specify global remote work.", "remote"
     if (text(row.get("source")).startswith("ats_") and row.get("location_is_inferred") is not True
             and re.fullmatch(r"home[- ]based\s*[-–—,:]\s*worldwide", location, re.I)):
         return "eligible", "The employer lists a worldwide home-based role.", "remote"
@@ -545,6 +603,33 @@ _CLEARANCE_REQUIRED = re.compile(
 )
 
 
+_MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+_MONTH_YEAR = re.compile(
+    r"\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+    r"Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    r"\.?\s+(?:\d{1,2},?\s+)?(20\d{2})\b", re.I,
+)
+
+
+def _enrollment_ends_before_start(body, cv):
+    if not re.search(r"\bmust be in school until the end of (?:the )?internship program\b", body, re.I):
+        return False
+    if re.search(r"\b(?:recent graduates?|or equivalent|flexible start|start dates? (?:are )?flexible)\b", body, re.I):
+        return False
+    # Compare months only. A year alone or overlapping dates cannot prove a conflict.
+    def months(value):
+        return {(int(year), _MONTHS.index(month[:3].lower())) for month, year in _MONTH_YEAR.findall(value)}
+
+    graduation = [m for m in _EXPECTED_UNDERGRAD.finditer(cv)]
+    if len(graduation) != 1:
+        return False
+    end = months(graduation[0][0])
+    dates = re.findall(r"\bstart dates?:[ \t]*([^\n]+)", body, re.I)
+    if not dates or any(not months(line) for line in dates):
+        return False
+    return len(end) == 1 and max(end) < min(start for line in dates for start in months(line))
+
+
 def mandatory_mismatch(row, body, cv_text):
     """Suppress explicit blockers only when the posting and candidate evidence establish them."""
     internal = any(
@@ -559,6 +644,8 @@ def mandatory_mismatch(row, body, cv_text):
     current_undergrad = _CURRENT_UNDERGRAD.search(cv_text) or (expected and int(expected[1]) >= date.today().year)
     if not current_undergrad or re.search(_GRADUATE_LEVEL, cv_text, re.I):
         return ""
+    if expected and is_internship(row) and _enrollment_ends_before_start(body, cv_text):
+        return "Enrollment is required throughout the internship, which starts after expected graduation."
     # Treat a line-wrapped alternative as part of the same requirement.
     body = re.sub(r"\n\s*(?=or\b)", " ", body, flags=re.I)
     for line in re.split(r"\n|;|(?<=[.!?])\s+(?=[A-Z])", body):
@@ -687,10 +774,12 @@ def _routine_screening(quote):
 # ATS text can flatten list headings and bullet points into one line.
 _OPTIONAL_SECTION = re.compile(
     r"\b(?:additional skills (?:that )?(?:would be nice to have|you might also bring)|"
-    r"useful experience if you have it|preferred qualifications|nice[- ]to[- ]have skills)\b"
+    r"useful experience if you have it|(?:bonus\s*/\s*)?preferred (?:skills|qualifications)|"
+    r"bonus skills|(?<!is )(?<!are )(?<!be )nice[- ]to[- ]have(?: skills)?)\b"
 )
 _SECTION_END = re.compile(
-    r"\b(?:what we (?:are looking for|offer)|what you(?:'ll| will) (?:do|bring)|"
+    r"\b(?:what we (?:are looking for|offer)|(?:what )?you(?:['’]ll| will) (?:do|bring)|"
+    r"(?:what )?you bring|what you need|who you are|you probably fit if|"
     r"must[- ]haves?|requirements|(?:required|essential|minimum|basic|mandatory) "
     r"(?:skills|qualifications|experience)|responsibilities|benefits)\b"
 )
@@ -727,6 +816,29 @@ def _optional_only(quote, description):
         elif not re.search(r"\b(?:we are hiring (?:[\w+#.-]+ (?:and |& )?)?|on machines or on |work with (?:both )?)$", left):
             return False
     return optional
+
+
+def _future_duty_only(quote, description):
+    """Ignore a unique task under an explicit duty cue, never a hiring condition."""
+    body = _normalized(description)
+    phrase = _normalized(quote).rstrip(".;")
+    if not phrase or body.count(phrase) != 1:
+        return False
+    start = body.index(phrase)
+    left = re.split(r"[.!?;]\s+", body[:start])[-1]
+    right = re.split(r"[.!?;]\s+", body[start + len(phrase):], maxsplit=1)[0]
+    clause = left + phrase + right
+    # Restrict this exception to concrete work. Future tense alone can also
+    # introduce on-site attendance, travel and work authorization conditions.
+    duty = re.match(
+        r"(?:(?:responsibilities|what you(?:['’]ll| will) do)[\s:•–—-]+|you(?:['’]ll| will) )"
+        r"(?:run|assist|build|write|develop|implement|maintain|test|design|deploy|support|monitor)\b",
+        clause,
+    )
+    return bool(duty and not _OBLIGATION.search(clause) and not re.search(
+        r"\b(?:if|unless|prior|previous|experience|expertise|proficien\w*|years?|degree|"
+        r"certifi\w*|licen[cs]\w*|authori[zs]\w*|visa|clearance|travel|relocat\w*|"
+        r"on[- ]site|in[- ]person|office|enroll\w*|qualifications?|requirements?)\b", clause))
 
 
 def _graduate_alternative_only(quote, description):
@@ -790,11 +902,27 @@ _SKILL_REQUIRED = re.compile(
     r"(?:(?:you|applicants?|candidates?) must (?:know|be proficient in|have experience (?:with|in)) "
     rf"(?P<must>{_SKILL_CHAR}{{1,90}})|experience (?:with|in) (?P<required>{_SKILL_CHAR}{{1,90}}?) is required)"
     r"(?=[.!?;\n]|$)", re.I)
+_PROFICIENCY_LIST = re.compile(
+    r"^[ \t•◦*-]*(?:you )?(?:write strong|are proficient in|have strong proficiency in) "
+    r"(?P<stack>[^\n;!?]{2,100}?)\.?[ \t]*$", re.I | re.M)
 
 
 def _skill_gap(body, cv):
     """Flag simple, explicit obligations only. Leave mixed logic for review."""
-    from pipeline.cv_evidence import skills, positive
+    from pipeline.cv_evidence import is_skill_name, skills, positive
+    for clause in _PROFICIENCY_LIST.finditer(body):
+        phrase = clause["stack"]
+        # Only a plain list of named skills, with no examples or alternatives.
+        parts = re.split(r",\s*(?:and\s+)?|\s+and\s+", phrase, flags=re.I)
+        if len(parts) < 2 or not all(is_skill_name(part) for part in parts):
+            continue
+        if _optional_only(clause[0].strip(" \t•◦*-"), body):
+            continue
+        source = cv.partition("=== PUBLIC GITHUB PROJECTS ===")[0]
+        available = set().union(*(skills(line) for line in re.split(r"[\n•◦]|(?<=[.!?])\s+", source)
+                                  if positive(line, source)))
+        if not _covers_skills(phrase, available):
+            return f"Check this required skill: {phrase}."
     for clause in _SKILL_REQUIRED.finditer(body):
         phrase = clause["must"] or clause["required"]
         if re.search(r"\b(?:optional|preferred|equivalent|for example|such as|including)\b", phrase, re.I):
@@ -823,6 +951,7 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     cv_quote = grounded_excerpt(result.get("cv_evidence"), cv_excerpt)
     gap_quote = grounded_excerpt(result.get("gap_evidence"), posting_excerpt)
     if gap_quote and (_team_scope_only(gap_quote, body) or _optional_only(gap_quote, body)
+                      or _future_duty_only(gap_quote, body)
                       or _graduate_alternative_only(gap_quote, body)
                       or _project_acceptance_only(gap_quote, body)
                       or _routine_screening(gap_quote)):
@@ -851,24 +980,8 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
         "The posting requires security clearance or national security vetting. Confirm that you can meet it."
         if clearance else gap or skill_gap or (f'Check this requirement: "{gap_quote}"' if gap_quote else "")
     )
-    from pipeline.cv_evidence import direct_support, recover
-    evidence = direct_support(cv_quote, role_quote, cv_text, body)
-    result["evidence_source"] = "model excerpts" if evidence else "unverified"
-    if complete and not evidence:
-        found_cv, found_role = recover(cv_text, body, text(result.get("cv_evidence")),
-                                       text(result.get("role_evidence")))
-        if found_cv and found_role:
-            cv_quote, role_quote = found_cv, found_role
-            evidence = True
-            result["evidence_source"] = "verified source text"
-    result["match_note"] = f'CV: “{cv_quote}” · Role: “{role_quote}”' if evidence else ""
-    result["has_cv_evidence"] = evidence
     safe = not (result["suspicious"] or result["scam"] or row.get("pre_flagged_low_quality") is True)
     has_link = bool(posting_key(row.get("job_url")))
-    # Requirements and evidence drive lead order before the raw CV percentage.
-    result["review_priority"] = 0 if clearance else (
-        1 + (1 if route == "regional" else 2 * bool(route)) + int(evidence) - int(bool(result["gap_note"]))
-    )
     # The decision and the explanation share the same gates. Record every
     # failing gate before path/type fallback text overwrites an empty gap.
     gates = [
@@ -883,6 +996,26 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
         (row.get("type_fit", True), "Employment type unconfirmed"),
         (not result["gap_note"], result["gap_note"]),
     ]
+    from pipeline.cv_evidence import direct_support, recover
+    evidence = direct_support(cv_quote, role_quote, cv_text, body)
+    result["evidence_source"] = "model excerpts" if evidence else "unverified"
+    if complete and not evidence:
+        hints = text(result.get("cv_evidence")), text(result.get("role_evidence"))
+        found_cv, found_role = recover(cv_text, body, *hints)
+        # Only revisit a missing excerpt when all other confirmation gates
+        # pass. This local pass cannot change scores or spend a provider slot.
+        if not found_cv and all(passed for passed, _ in gates):
+            found_cv, found_role = recover(cv_text, body, *hints, long_sentences=True)
+        if found_cv and found_role:
+            cv_quote, role_quote = found_cv, found_role
+            evidence = True
+            result["evidence_source"] = "verified source text"
+    result["match_note"] = f'CV: “{cv_quote}” · Role: “{role_quote}”' if evidence else ""
+    result["has_cv_evidence"] = evidence
+    # Requirements and evidence drive lead order before the raw CV percentage.
+    result["review_priority"] = 0 if clearance else (
+        1 + (1 if route == "regional" else 2 * bool(route)) + int(evidence) - int(bool(result["gap_note"]))
+    )
     if not complete:
         gates.append((False, "Full description unavailable for evidence verification"))
     elif not evidence:

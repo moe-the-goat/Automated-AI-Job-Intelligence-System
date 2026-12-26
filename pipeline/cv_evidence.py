@@ -29,7 +29,9 @@ _SKILL = re.compile(r"(?<![\w+#])(?:" +
                     "|".join(map(re.escape, sorted(_TERMS | set(_ALIASES), key=lambda k: (-len(k), k)))) +
                     r")(?![\w+#])", re.I)
 _DENIAL = re.compile(
-    r"\b(?:no|never|not|without|lack(?:ing|s)?|unfamiliar|haven['’]t|don['’]t|didn['’]t|"
+    # "Use Git without fear" describes fluency. Keep "without React" negative.
+    r"\b(?:no|never|not|without(?!\s+fear\b)|lack(?:ing|s)?|unfamiliar|"
+    r"(?:haven|don|didn|aren|isn|wasn|weren|can|couldn|doesn)['’]t|cannot|"
     r"planning to|plan to|want to|learning to|hope to|interested in learning|aspiring|"
     r"desired|wanted|not yet|will learn|looking to learn|would like to learn|intend to learn)\b", re.I)
 _ACTION = re.compile(
@@ -37,9 +39,15 @@ _ACTION = re.compile(
     r"designed|automated|wrote|optimized|shipped|debugged|delivered|migrated|engineered|"
     r"programmed|using|utilized|used)\b", re.I)
 _ROLE = re.compile(
-    r"\b(?:develop|build|implement|create|use|using|maintain|design|deploy|train|knowledge|"
+    r"^(?:basic\s+|comfortable (?:with|using)\b)|"
+    r"\b(?:you(?:['’]re| are) comfortable (?:with|using)|you(?:['’]ll| will) work (?:in|with)|"
+    r"develop|build|implement|create|use|using|maintain|design|deploy|train|knowledge|"
     r"proficiency|experience|familiarity|skills?|requirements?|required|expertise|"
     r"proficient|software delivery|working with|deliver|write|strong|hands.on|test|integrate)\b", re.I)
+
+
+def is_skill_name(value):
+    return bool(_SKILL.fullmatch(value.strip()))
 
 
 def skills(s):
@@ -82,13 +90,26 @@ def direct_support(cv_quote, role_quote, cv, body):
                 and positive(role_quote, body))
 
 
-def _lines(source, action):
+def _lines(source, action, *, long_sentences=False):
     for raw in re.split(r"\n|(?<=[.!?])\s+", source):
         line = raw.strip(" -*•◦")
-        if not (8 <= len(line) <= 170) or _DENIAL.search(line) or _INDIRECT.search(line):
+        if len(line) < 8 or _DENIAL.search(line) or _INDIRECT.search(line):
             continue
         if re.search(r"https?://|@|\+?\d[\d -]{8,}\d|(?:our (?:customers|clients|partners)|we work |preferred|optional|nice to have)", line, re.I):
             continue
+        if len(line) > 170:
+            # Reject ambiguous sentences before shortening. Never extract
+            # two independent requirements from a clipped alternative.
+            if not long_sentences or re.search(
+                r"\b(?:or|either|one of|instead|except|but|unless|if|rather|only|alternatively)\b|[/;]",
+                line, re.I,
+            ):
+                continue
+            line = line[:171].rsplit(" ", 1)[0]
+            if action is _ACTION and not _ACTION.match(line):
+                continue
+            if len(line) > 170 or not action.search(line) or not positive(line, source):
+                continue
         terms = skills(line)
         if terms:
             yield line, terms, bool(action.search(line))
@@ -105,7 +126,7 @@ _ROLE_BREAK = re.compile(
 _LINUX_PREFERENCE = re.compile(r"(?<=Linux) \((?:Debian|Ubuntu)(?: or (?:Debian|Ubuntu))? preferred\)", re.I)
 
 
-def _duties(body):
+def _duties(body, *, long_sentences=False):
     from pipeline.core_match import _OPTIONAL_SECTION, _SECTION_END
 
     # Preserve required sections after a preference list and never combine
@@ -120,17 +141,37 @@ def _duties(body):
         elif not optional:
             section = re.sub(r"[ \t]+", " ", section)
             lines = _ROLE_BREAK.sub("\n", _LINUX_PREFERENCE.sub("\n", section))
-            for quote, terms, duty in _lines(lines, _ROLE):
+            for quote, terms, duty in _lines(lines, _ROLE, long_sentences=long_sentences):
                 if duty:
                     yield quote, terms
 
 
-_CATEGORY = re.compile(r"^(?:programming|engineering|frameworks|languages|tools|ml|llm apps)\s*:?\s+", re.I)
+_CATEGORY_NAME = (r"(?:programming(?: languages)?|engineering|frameworks|languages|tools|"
+                  r"backend|frontend|databases|cloud|devops|ai & ml|ml|llm apps)")
+_CATEGORY = re.compile(rf"^{_CATEGORY_NAME}\s*:?\s+", re.I)
+_FLAT_SKILLS = re.compile(
+    rf"\bTechnical Skills[ \t]*:?[ \t]+(?={_CATEGORY_NAME}\b)([^\r\n•◦]+?)"
+    r"(?=\s+(?:education|certifications?|experience|projects|awards|interests|volunteering|"
+    r"employment|professional experience|work experience|courses?|learning|references|"
+    r"objectives?|training|hobbies)\b|[\r\n•◦]|$)", re.I)
 
 
-def _cv_lines(cv):
+def _restore_sections(cv):
+    """Recover headings lost when a PDF reader joined lines with spaces."""
+    def split_categories(match):
+        prefix = re.split(r"[\n.!?;•◦]", cv[max(0, match.start() - 100):match.start()])[-1]
+        if _DENIAL.search(prefix) or _INDIRECT.search(prefix):
+            return match[0]
+        categories = re.split(rf"\s+(?={_CATEGORY_NAME}\s*:?\s+)", match[1], flags=re.I)
+        return "\nTechnical Skills\n" + "\n".join(categories) + "\n"
+
+    return re.sub(r"(?<=\S)[ \t]+(?=[•◦])", "\n", _FLAT_SKILLS.sub(split_categories, cv))
+
+
+def _cv_lines(cv, *, long_sentences=False):
     """Pair a project's technology line with the adjacent work bullet only."""
-    for quote, terms, action in _lines(cv, _ACTION):
+    cv = _restore_sections(cv)
+    for quote, terms, action in _lines(cv, _ACTION, long_sentences=long_sentences):
         if action or _SKILLS_LIST.match(quote):
             yield quote, terms, action
     lines = cv.splitlines()
@@ -162,7 +203,7 @@ def _cv_lines(cv):
             yield quote, skills(line), True
 
 
-def recover(cv, body, cv_hint, role_hint):
+def recover(cv, body, cv_hint, role_hint, *, long_sentences=False):
     """Require two distinct technologies and an action in both documents.
 
     Accept the second technology from an explicit CV skills list, but always
@@ -173,8 +214,8 @@ def recover(cv, body, cv_hint, role_hint):
         return "", ""
     if skills(cv_hint) - skills(cv) or skills(role_hint) - skills(body):
         return "", ""
-    cv_lines = list(_cv_lines(cv))
-    roles = list(_duties(body))
+    cv_lines = list(_cv_lines(cv, long_sentences=long_sentences))
+    roles = list(_duties(body, long_sentences=long_sentences))
     cv_terms = set().union(*(terms for _, terms, _ in cv_lines))
     # Alternatives within a single clause supply one signal. Two distinct
     # requirements (e.g. language and operating system) can both offer choices.

@@ -20,6 +20,18 @@ def test_recover_from_both_sources_without_trusting_model_wording():
         assert r["match_percentage"] == 82
 
 
+def test_partial_overlap_cannot_confirm_an_explicit_proficiency_list():
+    cv = "Built Python and SQL tooling."
+    role = "Build Python and SQL services.\n - Write strong Python, PySpark and SQL"
+    for suffix in ("", "\nNever used PySpark.", "\n=== PUBLIC GITHUB PROJECTS ===\nUsed PySpark."):
+        result = score(cv + suffix, role)
+        assert not result["is_valid"] and "PySpark" in result["gap_note"]
+    assert score(cv + "\nUsed PySpark for batch processing.", role)["is_valid"]
+    assert score(cv, role.replace(" - Write", "Nice to have\n - Write"))["is_valid"]
+    assert score(cv, role.replace("and SQL", "or SQL", 1).replace("PySpark and", "PySpark or"),
+                 cv_evidence=cv, role_evidence="Build Python or SQL services.")["is_valid"]
+
+
 def test_recovery_is_not_permission_to_invent_experience():
     for cv in ("Built services with Python.", "No experience with Python and PostgreSQL.",
                "Planning to learn Python and PostgreSQL.", "Python and PostgreSQL are desired.",
@@ -84,3 +96,28 @@ def test_mixed_requirements_and_separate_skills_header():
     cv = "Built APIs with Python"
     role = "Develop APIs with Python"
     assert score("Skills: Excel\n" + cv, role, cv_evidence=cv, role_evidence=role)["is_valid"]
+
+
+def test_flattened_skills_can_support_a_separate_work_bullet():
+    work = "Built a Python importer."
+    cv = "Experience ◦ " + work + " ◦ Documented the release. Technical Skills Languages Python, Java, SQL Backend Docker, Linux Education BSc"
+    for requirement in ("Basic SQL", "Familiarity with Linux"):
+        result = score(cv, "Basic Python\n" + requirement)
+        assert result["is_valid"] and result["match_percentage"] == 82
+        assert work in result["match_note"] and "Technical Skills" not in result["match_note"]
+
+
+def test_flattened_sections_do_not_invent_work_or_hide_contradictions():
+    role = "Basic Python\nBasic SQL"
+    work = "Experience ◦ Built a Python importer. "
+    section = "Technical Skills Languages Python, SQL"
+    for cv in (section, "Experience ◦ Never built a Python importer. " + section,
+               work + "No " + section, work + "Technical Skills Languages Python, Java Education SQL",
+               work + "Technical Skills Languages Python, Java No Tools SQL",
+               work + "Technical Skills Languages Python, Java Backend SQL not used",
+               work + "Technical Skills Languages Python, Java ◦ Learning SQL",
+               work + "Technical Skills Languages Python, Java === PUBLIC GITHUB PROJECTS === SQL"):
+        assert not score(cv, role)["is_valid"]
+    for override in (dict(tech_fit=54), dict(experience_fit=54), dict(is_valid=False),
+                     dict(cv_evidence="Built a Rust application.")):
+        assert not score(work + section, role, **override)["is_valid"]

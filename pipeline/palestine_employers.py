@@ -49,7 +49,12 @@ def _krioza_detail(page, title, url, company):
     main = page.select_one("main #wrap.js_hr_recruitment")
     if (main and _text(main.h1) == title and main.find("a", href=f"/jobs/apply/{slug}")
             and any(_text(heading) == "Requirements" for heading in main.select("h3"))):
-        return _job(company, "krioza", url, title, main, _text(main.address))
+        # Keep independent requirements on separate lines. Inline emphasis
+        # inside a single alternative must not split it into two requirements.
+        from pipeline.core_posting import clean_description
+        row = _job(company, "krioza", url, title, main, _text(main.address))
+        row["description"] = clean_description(str(main))
+        return row
 
 
 def _astra_links(page, base):
@@ -125,8 +130,34 @@ def _palaid_detail(page, title, url, company):
                     "internship" if "Internship" in _text(page.main) else "")
 
 
+def _supercode_links(page, base):
+    for card in page.select(".job-item"):
+        title = _text(card.h2)
+        apply = card.select_one("a[href]")
+        if (not title or not apply or _text(apply) != "Apply"
+                or not re.fullmatch(r"https://www\.supercode\.ps/en/job/apply/new\?id=[1-9]\d*", apply["href"])
+                or re.search(r"when there is a vacancy|join (?:to )?the super code|closed|expired|deadline|انتهى",
+                             _text(card), re.I)):
+            continue
+        yield apply["href"], title
+
+
+def _supercode_detail(page, title, url, company):
+    area = page.select_one(".contact-area")
+    form = area.select_one('form[action="/en/job/apply/new"]') if area else None
+    if (not form or " ".join(_text(page.h1).split()) != "Apply " + title
+            or not form.select_one('input[name="job_id"][value="' + url.rsplit("=", 1)[1] + '"]')
+            or not form.select_one('[type="submit"]:not([disabled])')):
+        return None
+    form.decompose()
+    if not re.search(r"qualifications|المؤهلات", _text(area), re.I):
+        return None
+    return _job(company, "supercode", url, title, area)
+
+
 # Registration uses the normalized URL. Requests preserve the canonical trailing slash.
 DIRECT = {
+    "https://www.supercode.ps/en/jobs": ("supercode", _supercode_links, _supercode_detail),
     "https://homyt.com/en/join_show/11": ("homyt", _homyt_links, _homyt_detail),
     "https://www.krioza.com/jobs": ("krioza", _krioza_links, _krioza_detail),
     "https://jobs.astra.ps/careers/": ("astra", _astra_links, _astra_detail),
@@ -190,6 +221,8 @@ def _explicit_empty(page, name):
 
 # Do not send archived ads, speculative applications or JS shells for AI extraction.
 MONITORS = {
+    "https://mediflex.cloud/en/career": "mediflex",
+    "https://unicoders.io/careers": "unicoders",
     "https://www.vita.ps/careers": "vita",
     "https://www.iconnect-tech.com/home/careers": "iconnect",
     "https://career.fratello-holding.com/": "fratello",
@@ -240,6 +273,17 @@ def _careers_script(page, url, name, report):
 
 def _monitor_state(page, url, name, report):
     """Distinguish explicitly closed boards from general recruitment pages."""
+    if name in {"mediflex", "unicoders"}:
+        # Shared application widgets cannot uniquely identify a requisition.
+        # Keep watching for independent role links via _board_details.
+        if name == "mediflex":
+            options = {_text(item) for item in page.select("form option")}
+            if any(_text(card.select_one(".job-title")) in options and _text(card.select_one("button")) == "Apply Now"
+                   for card in page.select(".job-card")):
+                return "discovery_only"
+        elif ("Open Positions" in _text(page.main) and "Ramallah, Palestine" in _text(page.main)
+              and any(_text(b) == "Apply Now" for b in page.select("main button"))):
+            return "discovery_only"
     if name == "progmix" and _text(page.select_one("main h1")) == "Join the team":
         intro = page.select_one("main .inner-body-desc")
         if ("Progmix supports equal employment opportunities" in _text(intro)
@@ -311,7 +355,7 @@ def _board_details(page, url, company, report):
     candidates = []
     # A client-rendered board can still advertise a specific public detail URL.
     # Never score the index record itself or follow unrelated structured data.
-    dynamic = MONITORS[url] in {"vita", "radix", "progmix", "endeavor"}
+    dynamic = MONITORS[url] in {"vita", "radix", "progmix", "endeavor", "mediflex", "unicoders"}
     for link in page.select("a[href]"):
         if re.search(r"\b(?:closed|filled|expired|hired)\b|منتهي", _text(link), re.I):
             if dynamic:

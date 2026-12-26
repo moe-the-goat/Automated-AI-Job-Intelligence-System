@@ -17,7 +17,7 @@ from pipeline.run_mode import preview
 
 logger = logging.getLogger(__name__)
 # Bump on parser, registry policy or evidence changes.
-VERSION = "3"
+VERSION = "4"
 PUBLIC_FIELDS = (
     "source", "title", "company", "location", "secondary_locations", "job_url",
     "description", "description_completeness", "job_type", "job_type_is_inferred",
@@ -167,7 +167,7 @@ def record_local(client, batch, jobs):
         if job.get("source") in {
             "ats_factorial", "ats_birdie", "ats_harri", "ats_klinico", "ats_asal",
             "ats_krioza", "ats_homyt", "ats_astra", "ats_ooredoo", "ats_palaid", "ats_erpmax",
-            "ats_employer_site",
+            "ats_employer_site", "ats_supercode",
         }:
             key = "local:" + text(job.get("company")).casefold()
             if key != "local:":

@@ -7,6 +7,13 @@ import pandas as pd
 from pipeline.core_llm import primary_delay
 
 SECONDARY_SLOT_LIMIT = 25
+_PRE_CALL_SKIPS = {"pre_screen", "closed", "missing", "mandatory", "language", "seniority", "location"}
+
+
+def _unused_slot(result):
+    row = result.iloc[0]
+    return (row.get("skip_category") in _PRE_CALL_SKIPS
+            and not row["evaluation_failed"] and not row.get("verdict_received", True))
 
 
 def evaluate_queue(primary, reserve, evaluate, audit, *, secondary_limit, groq_key,
@@ -21,6 +28,7 @@ def evaluate_queue(primary, reserve, evaluate, audit, *, secondary_limit, groq_k
     audit.stage(primary, "primary")
     audit.stage(reserve, "reserve")
     fallback = deque()
+    unused = deque()
     results = {}
     limit = min(secondary_limit, SECONDARY_SLOT_LIMIT) if gemini_key else 0
     used = cursor = 0
@@ -42,6 +50,10 @@ def evaluate_queue(primary, reserve, evaluate, audit, *, secondary_limit, groq_k
         used += 1
         if result["evaluation_failed"].iat[0]:
             audit.stage(frame, "secondary_failed")
+        elif _unused_slot(result):
+            unused.append("gemini")
+            if retry:
+                audit.stage(frame, "retry_skipped")
         elif retry and "verdict_received" in result:
             audit.stage(frame, "retry_recovered" if result["verdict_received"].iat[0] else "retry_skipped")
 
@@ -67,10 +79,43 @@ def evaluate_queue(primary, reserve, evaluate, audit, *, secondary_limit, groq_k
         if result["evaluation_failed"].iat[0]:
             audit.stage(frame, "primary_failed")
             fallback.append(idx)
+        elif _unused_slot(result):
+            unused.append("cerebras_groq")
 
     while used < limit and (fallback or cursor < len(reserve)):
         secondary()
-    remaining = reserve.iloc[cursor:]
+    # A local rejection made no request. Reuse its provider once, only for
+    # complete, eligible reserves. Never recycle a failed call or a verdict.
+    required = ["path_fit", "type_fit", "_complete_source", "_no_known_gap", "has_location_evidence"]
+    if unused and not fallback and not defer_discovery and set(required) <= set(reserve):
+        for pos in range(cursor, len(reserve)):
+            if not unused:
+                break
+            frame = reserve.iloc[[pos]]
+            if not frame[required].eq(True).fillna(False).all(axis=None):
+                continue
+            if frame.get("pre_flagged_low_quality", pd.Series([False])).eq(True).any():
+                continue
+            provider = unused.popleft()
+            if provider == "cerebras_groq":
+                delay = primary_delay(cerebras_key, groq_key)
+                if delay and "gemini" in unused:
+                    unused.remove("gemini")
+                    unused.append(provider)
+                    provider = "gemini"
+                elif delay > min(60, wait_budget):
+                    break
+                elif delay:
+                    time.sleep(delay)
+                    wait_budget -= delay
+            keys = (dict(gemini_key=gemini_key) if provider == "gemini"
+                    else dict(cerebras_key=cerebras_key, groq_key=groq_key))
+            audit.stage(frame, "refill")
+            result = evaluate(frame, provider=provider, **keys)
+            results[len(primary) + pos] = result
+            if result["evaluation_failed"].iat[0]:
+                audit.stage(frame, "refill_failed")
+    remaining = reserve.iloc[[pos for pos in range(cursor, len(reserve)) if len(primary) + pos not in results]]
     audit.stage(remaining, "unscored_reserve")
     if not remaining.empty:
         audit.stage(remaining[remaining["path_fit"]], "unscored_on_path")

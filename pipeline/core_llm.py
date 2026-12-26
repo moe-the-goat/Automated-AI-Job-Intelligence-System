@@ -122,9 +122,11 @@ class _VerdictRun:
     def groq_wait(self, key, remaining):
         """Return seconds to wait, or None to defer this throttled account."""
         now = time.monotonic()
-        # Reset headers describe a full refill. Treat them as soft pacing,
-        # never as a reason to skip an otherwise available request.
-        soft = min(8.0, max(0.0, _GROQ_WAIT_BUDGET_SECONDS - self.groq_waited),
+        # Keep one maximum retry window available for explicit 429s even
+        # after the queue's pacing budget is exhausted. A soft hint cannot
+        # by itself disqualify a request.
+        remaining_wait = _GROQ_WAIT_BUDGET_SECONDS - self.groq_waited
+        soft = min(8.0, max(0.0, remaining_wait - _MAX_GROQ_WAIT_SECONDS),
                    max(0.0, self.shared_ready_at - now))
         delay = max(soft, self.groq_ready_at.get(key, 0) - now)
         if delay <= 0:
@@ -135,7 +137,7 @@ class _VerdictRun:
             (name != "Groq" or max(self.shared_ready_at, self.groq_ready_at.get(other, 0)) <= now)
             for name, _, other in remaining
         )
-        if alternative or delay > min(_MAX_GROQ_WAIT_SECONDS, _GROQ_WAIT_BUDGET_SECONDS - self.groq_waited):
+        if alternative or delay > min(_MAX_GROQ_WAIT_SECONDS, remaining_wait):
             self.groq_deferred += 1
             return None
         self.groq_waited += delay
@@ -363,8 +365,6 @@ def _observe_groq_capacity(headers, last_tokens=0):
     seconds = int(duration[1] or 0) * 60 + float(duration[2]) / (1000 if duration[3] == "ms" else 1)
     now = time.monotonic()
     available = int(remaining)
-    if available < _GROQ_MAX_OUTPUT_TOKENS:
-        scope.shared_ready_at = max(scope.shared_ready_at, now + seconds)
     # A verdict consumes input as well as output. Estimate when a similar
     # request fits, rather than waiting for the entire bucket to refill.
     capacity = str(headers.get("x-ratelimit-limit-tokens", ""))
@@ -375,6 +375,10 @@ def _observe_groq_capacity(headers, last_tokens=0):
     else:
         delay = min(10, seconds) if available < target else 0
     scope.next_verdict_at = now + delay
+    # Both the queue and provider boundary must target the same partial
+    # refill. A second wait toward a full bucket wastes the retry allowance.
+    # Explicit Retry-After deadlines live separately in groq_ready_at.
+    scope.shared_ready_at = scope.next_verdict_at if available < _GROQ_MAX_OUTPUT_TOKENS else 0.0
 
 
 def _call_groq(prompt, api_key):

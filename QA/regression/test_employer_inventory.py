@@ -144,6 +144,18 @@ def test_local_index_excludes_discovery_and_description_text():
     assert details["p_rows"][0]["evidence"]["quality"] == "source"
 
 
+def test_supercode_index_preserves_distinct_application_ids():
+    client = Mock()
+    roles = [dict(job(1, True), company="Super Code", source="ats_supercode",
+                  job_url=f"https://www.supercode.ps/en/job/apply/new?id={i}") for i in (4, 5)]
+    inventory.record_local(client, "batch", roles)
+    client.rpc.assert_called_once()
+    details = client.rpc.call_args.args[1]
+    assert details["p_board"] == "local:super code"
+    assert len(details["p_rows"]) == 2
+    assert BODY not in str(details)
+
+
 def test_linkedin_throttle_or_outage_does_not_erase_indeed():
     from types import SimpleNamespace
     from multi_user_runner import _scrape_for_user

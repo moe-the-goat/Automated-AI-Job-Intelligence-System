@@ -51,6 +51,32 @@ def test_employer_sites_rotate_and_never_include_unrelated_domains():
         assert name == "Klinico" or url in boards.DIRECT or url in boards.MONITORS
 
 
+def test_shared_application_widgets_do_not_become_confirmed_postings():
+    for name, page in [
+        ("Mediflex Cloud", '<div class="job-card"><h4 class="job-title">Developer</h4>'
+         '<button>Apply Now</button></div><form><select><option>Developer</option></select></form>'),
+        ("Unicoders", '<main>Open Positions Developer Ramallah, Palestine <button>Apply Now</button></main>'),
+    ]:
+        jobs, health = read(ADDITIONS[name], response(page))
+        assert not jobs and health["status"] == "discovery_only"
+        assert read(ADDITIONS[name], response("<main>Join us</main>"))[1]["status"] == "unsupported"
+
+
+def test_supercode_verifies_the_application_id_and_ignores_talent_pools():
+    url = "https://www.supercode.ps/en/job/apply/new?id=4"
+    card = f'<div class="job-item"><h2>{ROLE}</h2><a href="{url}">Apply</a></div>'
+    index = card + card.replace(ROLE, "Join the Super Code team") + card.replace("www.supercode.ps", "else.example")
+    detail = (f'<h1>Apply {ROLE}</h1><div class="contact-area">Qualifications {BODY}'
+              '<form action="/en/job/apply/new"><input name="job_id" value="4">'
+              '<button type="submit">Submit</button></form></div>')
+    jobs, _ = read(ADDITIONS["Super Code"], response(index), response(detail))
+    assert len(jobs) == 1 and jobs[0]["job_url"] == url and not jobs[0]["location"]
+    assert "Submit" not in jobs[0]["description"]
+    for invalid in (detail.replace('value="4"', 'value="7"'), detail.replace(ROLE, "Other"),
+                    detail.replace("<button", "<button disabled")):
+        assert not read(ADDITIONS["Super Code"], response(index), response(invalid))[0]
+
+
 def test_empty_current_sections_cannot_resurrect_previous_or_speculative_roles():
     for url, markup in [
         (BOARDS["Logitude PS"], "<h2>Current Openings</h2>No open positions​ currently"
@@ -78,6 +104,22 @@ def test_homyt_requires_same_title_and_number_and_never_assumes_workplace():
     assert not jobs[0]["date_posted"] and classify_posting_location(jobs[0])[0] == "unknown"
     for wrong in (detail.replace("apply/3", "apply/4"), detail.replace(ROLE, "Other")):
         assert not read(base, response(links), response(wrong))[0]
+
+
+def test_degree_alternative_does_not_merge_independent_training_requirements():
+    from bs4 import BeautifulSoup
+    from pipeline.cv_evidence import recover
+
+    def evidence(items):
+        page = BeautifulSoup(
+            '<main><div id="wrap" class="js_hr_recruitment"><h1>Trainee</h1>'
+            '<h3>Requirements</h3><ul><li>Degree in computing or IT</li>'
+            + items + '</ul><a href="/jobs/apply/trainee-1">Apply</a></div></main>', "html.parser")
+        row = boards._krioza_detail(page, "Trainee", ADDITIONS["Krioza"] + "/trainee-1", "Krioza")
+        return recover("Built Python services backed by SQL databases.", row["description"], "", "")
+
+    assert evidence("<li>Basic Python</li><li>Basic SQL and databases</li>")[0]
+    assert not evidence("<li>Basic <b>Python</b> or <b>SQL</b></li>")[0]
 
 
 def test_training_requires_positive_count_and_job_specific_apply():

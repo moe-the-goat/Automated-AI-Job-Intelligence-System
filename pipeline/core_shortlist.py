@@ -13,7 +13,7 @@ PREFETCH_LIMIT = 8
 _ROUTES = ("local", "remote", "international")
 _GENERAL_ROLE = re.compile(
     r"^(?:(?:junior|graduate|entry[- ]level|associate) )?"
-    r"(?:software (?:engineer|developer|engineering)|forward deployed engineer|engineer|developer|software)"
+    r"(?:software (?:engineer|developer|engineering)|forward deployed engineer|engineer|developer|software|research)"
     r"(?: (?:intern(?:ship)?|i|graduate))?$", re.I,
 )
 _DUTY = re.compile(
@@ -26,9 +26,23 @@ def candidate_path_matches(title, body, paths):
     """Use named duties to disambiguate generic titles when the body is verified."""
     title = text(title)
     duties = []
+    ai_evaluation = False
     if body and _GENERAL_ROLE.fullmatch(title):
-        duties = [line.strip(" -*•") for line in re.split(r"\n|(?<=[.!?])\s+", body)]
-        duties = [line for line in duties if _DUTY.match(line)]
+        lines = [line.strip(" -*•") for line in re.split(r"\n|(?<=[.!?])\s+", body)]
+        duties = [line for line in lines if _DUTY.match(line)]
+        for line in lines:
+            if re.match(r"assist with front[- ]?end and back[- ]?end development\b", line, re.I):
+                duties.extend((line, "full-stack"))
+            elif re.match(r"connect APIs\b.{0,110}\bbuild\b.{0,50}\bback[- ]?end functionality\b", line, re.I):
+                duties.append(line)
+            elif re.match(r"build (?:customer-specific |custom )?integrations\b.{0,60}\bin Python\b", line, re.I):
+                duties.append("backend")
+        # A generic engineering title can describe AI evaluation work.
+        # Require the actual task, not a company blurb or use of coding tools.
+        ai_evaluation = any(re.match(
+            r"^(?:you(?:'ll| will) )?(?:build|develop|implement) "
+            r"(?:tools|harnesses|systems) (?:that (?:run tests against|evaluate)|to (?:test|evaluate)) "
+            r"(?:AI systems|language models|LLMs)\b", line, re.I) for line in duties)
     if body and re.fullmatch(r"مبرمج(?:/ة|ة)?", title):
         # A generic programmer title needs actual server/data duties.
         if re.search(r"كتابة الشيفرة|تطوير البرمجيات", body) and re.search(r"قواعد (?:البيانات|المعلومات)|واجهات برمجة", body):
@@ -37,7 +51,8 @@ def candidate_path_matches(title, body, paths):
         if re.search(r"\bAPI integration\b", body, re.I) and re.search(r"\b(?:SQL|Python)\b", body, re.I):
             duties.append("API integration")
     content = "\n".join((title, *duties))
-    return tuple(path for path in paths if matches_career_path(content, (path,)))
+    return tuple(path for path in paths if (path == "ai_ml" and ai_evaluation)
+                 or matches_career_path(content, (path,)))
 
 
 def shortlist_metadata(row, paths, body):

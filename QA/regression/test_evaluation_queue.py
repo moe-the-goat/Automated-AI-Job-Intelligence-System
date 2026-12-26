@@ -11,6 +11,29 @@ from pipeline.funnel import Funnel, before_ranking
 from QA.regression.test_quality_funnel import job, BODY, _prepare_candidates
 
 
+def test_refill_spends_only_verified_unused_slots_on_ready_reserves():
+    rows = pd.DataFrame([dict(source="fixture", path_fit=i != 2, type_fit=i != 3,
+                              _complete_source=i != 4, _no_known_gap=i != 5,
+                              has_location_evidence=i != 6) for i in range(10)])
+    for category, expected in [("closed", [0, 1, 7, 8]), ("", [0, 1])]:
+        calls = []
+        audit = Funnel()
+
+        def evaluate(frame, provider, **keys):
+            calls.append((frame.index[0], provider))
+            skipped = frame.index[0] < 2
+            return frame.assign(evaluation_failed=False, verdict_received=not skipped,
+                                skip_category=category if skipped else "")
+
+        with patch("pipeline.evaluation_queue.primary_delay", return_value=0):
+            evaluate_queue(rows[:1], rows[1:], evaluate, audit, secondary_limit=1,
+                           groq_key="shared", cerebras_key="", gemini_key="g")
+        assert [i for i, _ in calls] == expected
+        assert audit.counts["fixture"]["unscored_reserve"] == len(rows) - len(expected)
+        if category:
+            assert [p for _, p in calls[2:]] == ["cerebras_groq", "gemini"]
+
+
 def simulate(size, failed=(), cooldown=0, limit=25, *, secondary_failed=(), skipped=(),
              gemini_key="g", defer_discovery=False):
     rows = pd.DataFrame([dict(job(i, True), path_fit=True, has_location_evidence=True,

@@ -197,3 +197,17 @@ def test_verified_employer_application_requires_a_matching_job_on_an_approved_ho
     with patch("pipeline.core_posting.fetch_posting_description", side_effect=[broker, None]) as read:
         assert resolve_posting_description(row, {}, find_employer=True) == broker
     assert read.call_args.args[0] == DIRECT_URL and read.call_args.kwargs == {"alternate": True}
+
+
+def test_required_enrollment_must_extend_to_first_possible_internship_start():
+    from pipeline.core_match import mandatory_mismatch
+    row = {"title": "Software Engineering Intern"}
+    cv = "B.Sc. in Engineering, expected February 2028"
+    role = "Must be in school until the end of internship program\nStart Date: June 1, 2028, August 2, 2028"
+    assert mandatory_mismatch(row, role, cv)
+    for uncertain in (cv.replace("February ", ""), cv.replace("February", "June"),
+                      cv + "\nMaster's program from March 2028", "Graduating Feb 2028"):
+        assert not mandatory_mismatch(row, role, uncertain)
+    for alternative in (role.replace("June", "January"), role.replace("Must", "May"),
+                        role.replace("Start Date", "Deadline"), role + "\nRecent graduates welcome"):
+        assert not mandatory_mismatch(row, alternative, cv)
