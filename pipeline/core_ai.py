@@ -791,6 +791,8 @@ Copy a literal phrase from the posting into role_evidence and a literal phrase d
 that same skill or work from the CV into cv_evidence. Copy the most relevant missing
 mandatory requirement into gap_evidence. A company's range of work, a team description,
 routine background screening, or an optional skill is not a mandatory qualification.
+Distinguish tasks to learn or perform after joining from required prior experience.
+Read the whole responsibilities list, including later bullets and onboarding milestones.
 Quote the applicant's own work and a concrete duty. Preserve negations and numeric
 requirements, including written numbers. Check the whole clause and its heading before
 reporting a gap. If a graduate alternative applies, leave that years requirement out

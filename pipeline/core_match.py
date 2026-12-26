@@ -818,6 +818,16 @@ def _optional_only(quote, description):
     return optional
 
 
+_DUTY_HEADING = re.compile(
+    r"\b(?:responsibilities|what you(?:['’]ll| will) do)[\s:•–—-]+"
+    r"(?:in your first \d+ (?:days?|weeks?|months?)[\s:•–—-]+)?"
+)
+_DUTY_ACTION = re.compile(
+    r"[•–— -]*(?:run|assist|build|write|develop|implement|maintain|test|design|deploy|"
+    r"support|monitor|ship|fix|review|debug|document)\b"
+)
+
+
 def _future_duty_only(quote, description):
     """Ignore a unique task under an explicit duty cue, never a hiring condition."""
     body = _normalized(description)
@@ -830,15 +840,26 @@ def _future_duty_only(quote, description):
     clause = left + phrase + right
     # Restrict this exception to concrete work. Future tense alone can also
     # introduce on-site attendance, travel and work authorization conditions.
-    duty = re.match(
-        r"(?:(?:responsibilities|what you(?:['’]ll| will) do)[\s:•–—-]+|you(?:['’]ll| will) )"
-        r"(?:run|assist|build|write|develop|implement|maintain|test|design|deploy|support|monitor)\b",
-        clause,
-    )
+    cue = re.match(r"you(?:['’]ll| will) ", clause) or _DUTY_HEADING.match(clause)
+    if cue:
+        duty = _DUTY_ACTION.match(clause[cue.end():])
+    else:
+        # ATS feeds can flatten a multi-item onboarding list. Carry its heading
+        # only across consecutive tasks, stopping at prose or a new section.
+        before = body[:start - len(left)]
+        headings = list(_DUTY_HEADING.finditer(before))
+        if not headings:
+            return False
+        preceding = before[headings[-1].end():].strip()
+        if (_OBLIGATION.search(preceding) or _SECTION_END.search(preceding)
+                or not all(_DUTY_ACTION.match(item) for item in re.split(r"[.!?;]\s+", preceding))):
+            return False
+        duty = _DUTY_ACTION.match(clause)
     return bool(duty and not _OBLIGATION.search(clause) and not re.search(
         r"\b(?:if|unless|prior|previous|experience|expertise|proficien\w*|years?|degree|"
         r"certifi\w*|licen[cs]\w*|authori[zs]\w*|visa|clearance|travel|relocat\w*|"
-        r"on[- ]site|in[- ]person|office|enroll\w*|qualifications?|requirements?)\b", clause))
+        r"on[- ]site|in[- ]person|office|enroll\w*|qualifications?|requirements?|"
+        r"before|interview\w*|applicants?|candidates?|assessment\w*|take[- ]home)\b", clause))
 
 
 def _graduate_alternative_only(quote, description):
@@ -905,13 +926,19 @@ _SKILL_REQUIRED = re.compile(
 _PROFICIENCY_LIST = re.compile(
     r"^[ \t•◦*-]*(?:you )?(?:write strong|are proficient in|have strong proficiency in) "
     r"(?P<stack>[^\n;!?]{2,100}?)\.?[ \t]*$", re.I | re.M)
+_WORKING_KNOWLEDGE = re.compile(
+    r"^[ \t•◦*-]*working knowledge of (?P<stack>[^\n;!?]{2,100}?)"
+    r"(?:,? and (?:enough )?comfort with (?P<extra>[\w.+#-]+)"
+    r"(?: to [^\n.;!?]+)?)?\.?[ \t]*$", re.I | re.M)
 
 
 def _skill_gap(body, cv):
     """Flag simple, explicit obligations only. Leave mixed logic for review."""
     from pipeline.cv_evidence import is_skill_name, skills, positive
-    for clause in _PROFICIENCY_LIST.finditer(body):
+    for clause in (*_PROFICIENCY_LIST.finditer(body), *_WORKING_KNOWLEDGE.finditer(body)):
         phrase = clause["stack"]
+        if clause.groupdict().get("extra"):
+            phrase += " and " + clause["extra"]
         # Only a plain list of named skills, with no examples or alternatives.
         parts = re.split(r",\s*(?:and\s+)?|\s+and\s+", phrase, flags=re.I)
         if len(parts) < 2 or not all(is_skill_name(part) for part in parts):
@@ -949,7 +976,10 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     cv_excerpt = cv_text if cv_excerpt is None else cv_excerpt
     role_quote = grounded_excerpt(result.get("role_evidence"), posting_excerpt)
     cv_quote = grounded_excerpt(result.get("cv_evidence"), cv_excerpt)
+    from pipeline.cv_evidence import basic_skills_proven, direct_support, recover
     gap_quote = grounded_excerpt(result.get("gap_evidence"), posting_excerpt)
+    if gap_quote and basic_skills_proven(gap_quote, body, cv_text):
+        gap_quote = ""
     if gap_quote and (_team_scope_only(gap_quote, body) or _optional_only(gap_quote, body)
                       or _future_duty_only(gap_quote, body)
                       or _graduate_alternative_only(gap_quote, body)
@@ -996,7 +1026,6 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
         (row.get("type_fit", True), "Employment type unconfirmed"),
         (not result["gap_note"], result["gap_note"]),
     ]
-    from pipeline.cv_evidence import direct_support, recover
     evidence = direct_support(cv_quote, role_quote, cv_text, body)
     result["evidence_source"] = "model excerpts" if evidence else "unverified"
     if complete and not evidence:
@@ -1005,7 +1034,12 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
         # Only revisit a missing excerpt when all other confirmation gates
         # pass. This local pass cannot change scores or spend a provider slot.
         if not found_cv and all(passed for passed, _ in gates):
-            found_cv, found_role = recover(cv_text, body, *hints, long_sentences=True)
+            cohort = re.search(r"\b(?:graduate|new grad)\b.*\b(20\d\d)\b", text(row.get("title")), re.I)
+            resume = cv_text.partition("=== PUBLIC GITHUB PROJECTS ===")[0]
+            aligned = bool(experience_level == "entry" and cohort and
+                           {m[1] for m in _EXPECTED_UNDERGRAD.finditer(resume)} == {cohort[1]})
+            found_cv, found_role = recover(cv_text, body, *hints, long_sentences=True,
+                                           graduate_cohort=aligned)
         if found_cv and found_role:
             cv_quote, role_quote = found_cv, found_role
             evidence = True
@@ -1016,6 +1050,7 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     result["review_priority"] = 0 if clearance else (
         1 + (1 if route == "regional" else 2 * bool(route)) + int(evidence) - int(bool(result["gap_note"]))
     )
+    evidence_start = len(gates)
     if not complete:
         gates.append((False, "Full description unavailable for evidence verification"))
     elif not evidence:
@@ -1028,7 +1063,8 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     result["is_valid"] = not result["blockers"]
     result["review_lead"] = bool(safe and has_link and plausible and state != "excluded" and not result["is_valid"])
     if not result["match_note"]:
-        result["match_note"] = "The CV fit needs a closer look." if complete else "Full job description unavailable."
+        reasons = (reason for passed, reason in gates[evidence_start:] if not passed)
+        result["match_note"] = ". ".join(reasons) + "." if complete else "Full job description unavailable."
     if not row.get("path_fit", True) and not result["gap_note"]:
         result["gap_note"] = "The posting does not establish a match with your selected career paths."
     if not row.get("type_fit", True) and not result["gap_note"]:

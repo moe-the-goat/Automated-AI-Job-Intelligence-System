@@ -58,14 +58,15 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
     older = frame["still_hiring"].eq(True)
     if not older.any():
         return frame
-    # Keep every current listing. Only expand the older pool when there is
-    # primary room after ready on-path roles and local jobs awaiting checks.
-    # Incomplete aggregator results can number in the hundreds on their own.
+    # Keep every current listing for verification. Local jobs can reserve
+    # space even before their full description arrives, but origin alone
+    # says nothing about a user's preferred role, job type or eligibility.
     limit = MAX_OPEN_ROLES
     if primary_slots is not None:
-        priority = frame["_complete_source"].eq(True) & frame["path_fit"].eq(True) & frame["type_fit"].eq(True)
+        priority = frame["_complete_source"].eq(True)
         if "origin" in frame:
             priority |= frame["origin"].eq("local")
+        priority &= frame["path_fit"].eq(True) & frame["type_fit"].eq(True) & frame["has_location_evidence"].eq(True)
         spare = primary_slots - int((~older & priority).sum())
         limit = min(limit, max(BASE_OPEN_ROLES, spare))
     profile = skills(cv)
