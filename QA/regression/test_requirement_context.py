@@ -40,6 +40,17 @@ def test_future_work_is_not_a_prior_qualification():
                       tech_fit=54)["is_valid"]
 
 
+def test_unpunctuated_duties_stop_at_hiring_conditions():
+    task = "Design clean APIs and implement them using Python"
+    duties = "What You'll Work On\n- Own platform APIs\n- Build client tools\n- " + task
+    assert _check(duties + "\nWhat You Bring\nPython or TypeScript", task)["is_valid"]
+    assert not _check(duties + "\nYou bring\nWorking knowledge of Python and Django", task)["is_valid"]
+    for boundary in ("Minimum qualifications", "Candidates need to", "Requirements", "You bring"):
+        assert not _check("Responsibilities\nDevelop features\n" + boundary + "\n" + task, task)["is_valid"]
+    assert not _check(duties + " with prior experience required", task)["is_valid"]
+    assert not _check(duties + "\nMinimum qualifications\n" + task, task)["is_valid"]
+
+
 def test_duty_exceptions_do_not_erase_other_requirements():
     gap = "run evals"
     for body in ("You must run evals.", "You will need to run evals.",

@@ -857,13 +857,35 @@ def _optional_only(quote, description):
 
 
 _DUTY_HEADING = re.compile(
-    r"\b(?:responsibilities|what you(?:['’]ll| will) do)[\s:•–—-]+"
+    r"\b(?:responsibilities|what you(?:['’]ll| will) (?:do|work on|own))[\s:•–—-]+"
     r"(?:in your first \d+ (?:days?|weeks?|months?)[\s:•–—-]+)?"
 )
 _DUTY_ACTION = re.compile(
     r"[•–— -]*(?:run|assist|build|write|develop|implement|maintain|test|design|deploy|"
-    r"support|monitor|ship|fix|review|debug|document)\b"
+    r"support|monitor|ship|fix|review|debug|document|own|learn|add|define|work with|"
+    r"collect|improve|evaluate|optimize)\b"
 )
+
+
+def _duty_list_item(phrase, description):
+    """Keep bullet boundaries when the employer omitted sentence punctuation."""
+    heading = False
+    for raw in description.splitlines():
+        line = _normalized(raw).strip("•–— -*")
+        if not line:
+            continue
+        if _DUTY_HEADING.fullmatch(line + " "):
+            heading = True
+            continue
+        if not heading:
+            continue
+        if re.fullmatch(r"in your first \d+ (?:days?|weeks?|months?)|every week", line.rstrip(":")):
+            continue
+        if not _DUTY_ACTION.match(line) or _OBLIGATION.search(line) or _SECTION_END.search(line):
+            heading = False
+        elif phrase in line:
+            return line
+    return ""
 
 
 def _future_duty_only(quote, description):
@@ -879,7 +901,11 @@ def _future_duty_only(quote, description):
     # Restrict this exception to concrete work. Future tense alone can also
     # introduce on-site attendance, travel and work authorization conditions.
     cue = re.match(r"you(?:['’]ll| will) ", clause) or _DUTY_HEADING.match(clause)
-    if cue:
+    item = _duty_list_item(phrase, description)
+    if item:
+        clause = item
+        duty = True
+    elif cue:
         duty = _DUTY_ACTION.match(clause[cue.end():])
     else:
         # ATS feeds can flatten a multi-item onboarding list. Carry its heading
@@ -893,7 +919,8 @@ def _future_duty_only(quote, description):
                 or not all(_DUTY_ACTION.match(item) for item in re.split(r"[.!?;]\s+", preceding))):
             return False
         duty = _DUTY_ACTION.match(clause)
-    return bool(duty and not _OBLIGATION.search(clause) and not re.search(
+    return bool(duty and not _OBLIGATION.search(clause)
+                and not _SECTION_END.search(_DUTY_HEADING.sub("", clause, count=1)) and not re.search(
         r"\b(?:if|unless|prior|previous|experience|expertise|proficien\w*|years?|degree|"
         r"certifi\w*|licen[cs]\w*|authori[zs]\w*|visa|clearance|travel|relocat\w*|"
         r"on[- ]site|in[- ]person|office|enroll\w*|qualifications?|requirements?|"
