@@ -12,6 +12,7 @@ from pipeline.core_posting import job_postings, posting_expired, posting_records
 
 
 CAREERS = {
+    "complear": ("Complear", "https://complear.com/careers"),
     "pandalogic": ("Pandalogic", "https://www.pandalogic.us/careers"),
     "neofelis": ("NeoFelis Labs", "https://www.neofelislabs.co.uk/careers"),
     "guanta": ("Guanta", "https://www.guanta.ai/en/careers/"),
@@ -80,7 +81,7 @@ def _links(token, index, main):
         selector, heading, _ = _STRUCTURED[token]
     else:
         selector = {"guanta": "section.openings a[href]", "solentradigital": "article h3 a[href]",
-                    "nexorlio": "a[href]"}[token]
+                    "complear": "li a[href]", "nexorlio": "a[href]"}[token]
         heading = None if token == "solentradigital" else "h3"
     path = re.escape(urlsplit(index).path.rstrip("/"))
     for link in main.select(selector):
@@ -136,7 +137,19 @@ def _detail(token, url, title, main, role=None):
     if _text(main.h1) != title:
         raise ValueError("Listing title changed")
     fields = {_text(dt): _text(dt.find_next_sibling("dd")) for dt in main.select("dt")}
-    if token == "pandalogic":
+    if token == "complear":
+        article = main
+        header = main.h1.find_parent("section")
+        if not header or not header.select_one('a[href="#apply"]'):
+            return None
+        labels = {_text(node) for node in header.select("div")}
+        worldwide = remote = "Remote (Worldwide)" in labels
+        if "Full-time" in labels:
+            fields["Employment type"] = "Full-time"
+        apply = main.select_one('#apply form:has(input[type=file]) button[type=submit]:not([disabled])')
+        if not apply:
+            return None
+    elif token == "pandalogic":
         article = main
         worldwide = remote = fields.get("Location") == "Remote, worldwide"
         apply = article.select_one('form:has(input[type=file][required]) button[type=submit]:not([disabled])')
