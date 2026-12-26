@@ -586,6 +586,7 @@ def _source_yield(frame):
 
 def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
     """Give deterministic rejects no embedding or LLM budget."""
+    from pipeline.specialist_tasks import unrelated_task
 
     records = []
     paths = user.get("paths") or []
@@ -599,6 +600,8 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
         row["posting_key"] = url
         row["home_country"] = posting_text(user.get("home_country")) or "Palestine"
         row["title"] = posting_text(row.get("title"))
+        if unrelated_task(row["title"], user.get("cv_text") or "", paths):
+            continue
         row["company"] = posting_text(row.get("company"))
         if " ".join(row["company"].casefold().split()) in blocked_companies:
             continue
