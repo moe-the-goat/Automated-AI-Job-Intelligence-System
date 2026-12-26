@@ -265,6 +265,21 @@ def split_shortlist(frame, top_n, wildcard_count, paths):
     if len(frame) <= top_n:
         return frame, frame.iloc[0:0]
 
+    # Repeated unlocated postings from one employer often fill both the
+    # ranked and exploratory slots. Give other employers a first look within
+    # the same path tier. Keep all alternatives available for coverage.
+    repeated = set()
+    if "company" in frame:
+        company = frame["company"].map(text).str.casefold()
+        unknown = ~frame["has_location_evidence"].eq(True) & ~frame["hiring_route"].eq("regional")
+        indexed = frame.loc[unknown & company.ne("")]
+        repeats = indexed.groupby([company, "path_fit"]).cumcount().gt(0)
+        if repeats.any():
+            frame = frame.assign(_repeat=frame.index.isin(repeats.index[repeats]))
+            frame = frame.sort_values(["path_fit", "_repeat"], ascending=[False, True],
+                                      kind="stable").reset_index(drop=True)
+            repeated = set(frame.index[frame.pop("_repeat")])
+
     pool = [
         (index, row.hiring_route, row.path_matches)
         for index, row in enumerate(frame.itertuples(index=False))
@@ -282,5 +297,8 @@ def split_shortlist(frame, top_n, wildcard_count, paths):
     primary = reserved + [index for index in frame.index if index not in reserved_set][:top_n - len(reserved)]
     primary.sort()
     rest = frame.drop(primary)
-    wildcards = rest.sample(min(wildcard_count, len(rest)), random_state=42)
+    wildcards = rest.sample(frac=1, random_state=42)
+    if repeated:
+        wildcards = wildcards.loc[sorted(wildcards.index, key=repeated.__contains__)]
+    wildcards = wildcards.head(wildcard_count)
     return pd.concat([frame.loc[primary], wildcards], ignore_index=True), rest.drop(wildcards.index)
