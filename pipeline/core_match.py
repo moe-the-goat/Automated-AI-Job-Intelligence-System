@@ -1008,8 +1008,10 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     state, location_note, route = classify_posting_location(row, body, text(row.get("home_country")) or "Palestine")
     blocker = mandatory_mismatch(row, body, cv_text)
     clearance = _CLEARANCE_REQUIRED.search(body)
-    gap = experience_gap(body, experience_level, cv_text)
-    skill_gap = _skill_gap(body, cv_text)
+    from pipeline.qualification_evidence import qualification_gaps
+    production_gap, stack_gap = qualification_gaps(body, cv_text)
+    gap = experience_gap(body, experience_level, cv_text) or production_gap
+    skill_gap = _skill_gap(body, cv_text) or stack_gap
     posting_excerpt = (description if posting_excerpt is None else posting_excerpt) if complete else ""
     cv_excerpt = cv_text if cv_excerpt is None else cv_excerpt
     role_quote = grounded_excerpt(result.get("role_evidence"), posting_excerpt)
