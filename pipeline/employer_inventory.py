@@ -17,7 +17,7 @@ from pipeline.run_mode import preview
 
 logger = logging.getLogger(__name__)
 # Bump on parser, registry policy or evidence changes.
-VERSION = "3"
+VERSION = "4"
 PUBLIC_FIELDS = (
     "source", "title", "company", "location", "secondary_locations", "job_url",
     "description", "description_completeness", "job_type", "job_type_is_inferred",
