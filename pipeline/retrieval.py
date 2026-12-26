@@ -49,10 +49,10 @@ def employer_windows(raw, hours, filter_fn):
 
 
 def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots=None):
-    """Rotate admitted roles, prioritizing untouched postings before retries.
+    """Rotate unscored roles, prioritizing untouched postings before retries.
 
     Preserve route, career path, junior and employer diversity within a turn.
-    A rejected or deferred posting must not take the first slot every day.
+    Older runs stored some rejected verdicts only in the turn history.
     """
     if frame.empty or "still_hiring" not in frame:
         return frame
@@ -84,6 +84,9 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
     ranked = []
     turns = {}
     for idx, row in frame[older].iterrows():
+        previous = history.get(fingerprint(row)) if history else None
+        if previous and previous[0]:
+            continue
         if not (row["_complete_source"] and row["path_fit"] and row["type_fit"]
                 and row["has_location_evidence"] and text(row["source"]).startswith("ats_")
                 and text(row["job_url"]).startswith("https://")):
@@ -96,8 +99,7 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
         junior = bool(EARLY_CAREER.search(row["title"]))
         if not overlap and not junior:
             continue
-        previous = history.get(fingerprint(row)) if history else None
-        turns[idx] = (1 + int(previous[0]), previous[1]) if previous else (0, 0)
+        turns[idx] = (1, previous[1]) if previous else (0, 0)
         listed = text(row["listed_date"])
         early = level == "entry" and junior
         cohort = re.search(r"\b(?:graduate|new grad)(?: class of)?[ -]+(20\d\d)\b", row["title"], re.I)
@@ -131,10 +133,7 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
     ranked.sort(key=lambda item: item[0], reverse=True)
     diversified = sorted(ranked, key=rank)
     chosen = []
-    for turn, group in groupby(diversified, key=lambda item: turns[item[1]]):
-        # Extra places are for jobs still waiting for a first verdict.
-        if turn[0] == 2:
-            limit = min(limit, BASE_OPEN_ROLES)
+    for _, group in groupby(diversified, key=lambda item: turns[item[1]]):
         space = limit - len(chosen)
         if space <= 0:
             break

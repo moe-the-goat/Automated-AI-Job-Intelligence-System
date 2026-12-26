@@ -62,7 +62,8 @@ def test_frozen_worker_allowlist_and_older_rotation():
     report = compare(snapshot(older, 3))["profiles"][0]
     for arm in ("normal", "without_linkedin"):
         assert report[arm]["distinct_missed_positives"] == 0
-        assert [entry["selected"] for entry in report[arm]["days"]] == [10, 10, 10]
+        assert [entry["selected"] for entry in report[arm]["days"]] == [10, 10, 1]
+        assert all(entry["repeated_families"] == 0 for entry in report[arm]["days"])
 
 
 def test_expanded_window_preserves_fresh_jobs_and_private_turns_for_nine_profiles():
