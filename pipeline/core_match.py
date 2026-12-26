@@ -818,6 +818,16 @@ def _optional_only(quote, description):
     return optional
 
 
+_DUTY_HEADING = re.compile(
+    r"\b(?:responsibilities|what you(?:['’]ll| will) do)[\s:•–—-]+"
+    r"(?:in your first \d+ (?:days?|weeks?|months?)[\s:•–—-]+)?"
+)
+_DUTY_ACTION = re.compile(
+    r"[•–— -]*(?:run|assist|build|write|develop|implement|maintain|test|design|deploy|"
+    r"support|monitor|ship|fix|review|debug|document)\b"
+)
+
+
 def _future_duty_only(quote, description):
     """Ignore a unique task under an explicit duty cue, never a hiring condition."""
     body = _normalized(description)
@@ -830,15 +840,26 @@ def _future_duty_only(quote, description):
     clause = left + phrase + right
     # Restrict this exception to concrete work. Future tense alone can also
     # introduce on-site attendance, travel and work authorization conditions.
-    duty = re.match(
-        r"(?:(?:responsibilities|what you(?:['’]ll| will) do)[\s:•–—-]+|you(?:['’]ll| will) )"
-        r"(?:run|assist|build|write|develop|implement|maintain|test|design|deploy|support|monitor)\b",
-        clause,
-    )
+    cue = re.match(r"you(?:['’]ll| will) ", clause) or _DUTY_HEADING.match(clause)
+    if cue:
+        duty = _DUTY_ACTION.match(clause[cue.end():])
+    else:
+        # ATS feeds can flatten a multi-item onboarding list. Carry its heading
+        # only across consecutive tasks, stopping at prose or a new section.
+        before = body[:start - len(left)]
+        headings = list(_DUTY_HEADING.finditer(before))
+        if not headings:
+            return False
+        preceding = before[headings[-1].end():].strip()
+        if (_OBLIGATION.search(preceding) or _SECTION_END.search(preceding)
+                or not all(_DUTY_ACTION.match(item) for item in re.split(r"[.!?;]\s+", preceding))):
+            return False
+        duty = _DUTY_ACTION.match(clause)
     return bool(duty and not _OBLIGATION.search(clause) and not re.search(
         r"\b(?:if|unless|prior|previous|experience|expertise|proficien\w*|years?|degree|"
         r"certifi\w*|licen[cs]\w*|authori[zs]\w*|visa|clearance|travel|relocat\w*|"
-        r"on[- ]site|in[- ]person|office|enroll\w*|qualifications?|requirements?)\b", clause))
+        r"on[- ]site|in[- ]person|office|enroll\w*|qualifications?|requirements?|"
+        r"before|interview\w*|applicants?|candidates?|assessment\w*|take[- ]home)\b", clause))
 
 
 def _graduate_alternative_only(quote, description):
