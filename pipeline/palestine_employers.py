@@ -221,6 +221,8 @@ def _explicit_empty(page, name):
 
 # Do not send archived ads, speculative applications or JS shells for AI extraction.
 MONITORS = {
+    "https://mediflex.cloud/en/career": "mediflex",
+    "https://unicoders.io/careers": "unicoders",
     "https://www.vita.ps/careers": "vita",
     "https://www.iconnect-tech.com/home/careers": "iconnect",
     "https://career.fratello-holding.com/": "fratello",
@@ -271,6 +273,17 @@ def _careers_script(page, url, name, report):
 
 def _monitor_state(page, url, name, report):
     """Distinguish explicitly closed boards from general recruitment pages."""
+    if name in {"mediflex", "unicoders"}:
+        # Shared application widgets cannot uniquely identify a requisition.
+        # Keep watching for independent role links via _board_details.
+        if name == "mediflex":
+            options = {_text(item) for item in page.select("form option")}
+            if any(_text(card.select_one(".job-title")) in options and _text(card.select_one("button")) == "Apply Now"
+                   for card in page.select(".job-card")):
+                return "discovery_only"
+        elif ("Open Positions" in _text(page.main) and "Ramallah, Palestine" in _text(page.main)
+              and any(_text(b) == "Apply Now" for b in page.select("main button"))):
+            return "discovery_only"
     if name == "progmix" and _text(page.select_one("main h1")) == "Join the team":
         intro = page.select_one("main .inner-body-desc")
         if ("Progmix supports equal employment opportunities" in _text(intro)
@@ -342,7 +355,7 @@ def _board_details(page, url, company, report):
     candidates = []
     # A client-rendered board can still advertise a specific public detail URL.
     # Never score the index record itself or follow unrelated structured data.
-    dynamic = MONITORS[url] in {"vita", "radix", "progmix", "endeavor"}
+    dynamic = MONITORS[url] in {"vita", "radix", "progmix", "endeavor", "mediflex", "unicoders"}
     for link in page.select("a[href]"):
         if re.search(r"\b(?:closed|filled|expired|hired)\b|منتهي", _text(link), re.I):
             if dynamic:

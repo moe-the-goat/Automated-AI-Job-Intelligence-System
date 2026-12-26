@@ -66,6 +66,8 @@ PROFILE_NAMES = {
 }
 
 ADDITIONS = {
+    "Mediflex Cloud": "https://mediflex.cloud/en/career",
+    "Unicoders": "https://unicoders.io/careers",
     "Super Code": "https://www.supercode.ps/en/jobs",
     "Klinico": "https://www.klinico.co/careers",
     "Krioza": "https://www.krioza.com/jobs",

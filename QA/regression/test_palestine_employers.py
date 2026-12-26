@@ -51,6 +51,17 @@ def test_employer_sites_rotate_and_never_include_unrelated_domains():
         assert name == "Klinico" or url in boards.DIRECT or url in boards.MONITORS
 
 
+def test_shared_application_widgets_do_not_become_confirmed_postings():
+    for name, page in [
+        ("Mediflex Cloud", '<div class="job-card"><h4 class="job-title">Developer</h4>'
+         '<button>Apply Now</button></div><form><select><option>Developer</option></select></form>'),
+        ("Unicoders", '<main>Open Positions Developer Ramallah, Palestine <button>Apply Now</button></main>'),
+    ]:
+        jobs, health = read(ADDITIONS[name], response(page))
+        assert not jobs and health["status"] == "discovery_only"
+        assert read(ADDITIONS[name], response("<main>Join us</main>"))[1]["status"] == "unsupported"
+
+
 def test_supercode_verifies_the_application_id_and_ignores_talent_pools():
     url = "https://www.supercode.ps/en/job/apply/new?id=4"
     card = f'<div class="job-item"><h2>{ROLE}</h2><a href="{url}">Apply</a></div>'
