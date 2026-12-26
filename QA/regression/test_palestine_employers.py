@@ -51,6 +51,21 @@ def test_employer_sites_rotate_and_never_include_unrelated_domains():
         assert name == "Klinico" or url in boards.DIRECT or url in boards.MONITORS
 
 
+def test_supercode_verifies_the_application_id_and_ignores_talent_pools():
+    url = "https://www.supercode.ps/en/job/apply/new?id=4"
+    card = f'<div class="job-item"><h2>{ROLE}</h2><a href="{url}">Apply</a></div>'
+    index = card + card.replace(ROLE, "Join the Super Code team") + card.replace("www.supercode.ps", "else.example")
+    detail = (f'<h1>Apply {ROLE}</h1><div class="contact-area">Qualifications {BODY}'
+              '<form action="/en/job/apply/new"><input name="job_id" value="4">'
+              '<button type="submit">Submit</button></form></div>')
+    jobs, _ = read(ADDITIONS["Super Code"], response(index), response(detail))
+    assert len(jobs) == 1 and jobs[0]["job_url"] == url and not jobs[0]["location"]
+    assert "Submit" not in jobs[0]["description"]
+    for invalid in (detail.replace('value="4"', 'value="7"'), detail.replace(ROLE, "Other"),
+                    detail.replace("<button", "<button disabled")):
+        assert not read(ADDITIONS["Super Code"], response(index), response(invalid))[0]
+
+
 def test_empty_current_sections_cannot_resurrect_previous_or_speculative_roles():
     for url, markup in [
         (BOARDS["Logitude PS"], "<h2>Current Openings</h2>No open positions​ currently"

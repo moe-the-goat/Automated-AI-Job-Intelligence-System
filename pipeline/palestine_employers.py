@@ -130,8 +130,34 @@ def _palaid_detail(page, title, url, company):
                     "internship" if "Internship" in _text(page.main) else "")
 
 
+def _supercode_links(page, base):
+    for card in page.select(".job-item"):
+        title = _text(card.h2)
+        apply = card.select_one("a[href]")
+        if (not title or not apply or _text(apply) != "Apply"
+                or not re.fullmatch(r"https://www\.supercode\.ps/en/job/apply/new\?id=[1-9]\d*", apply["href"])
+                or re.search(r"when there is a vacancy|join (?:to )?the super code|closed|expired|deadline|انتهى",
+                             _text(card), re.I)):
+            continue
+        yield apply["href"], title
+
+
+def _supercode_detail(page, title, url, company):
+    area = page.select_one(".contact-area")
+    form = area.select_one('form[action="/en/job/apply/new"]') if area else None
+    if (not form or " ".join(_text(page.h1).split()) != "Apply " + title
+            or not form.select_one('input[name="job_id"][value="' + url.rsplit("=", 1)[1] + '"]')
+            or not form.select_one('[type="submit"]:not([disabled])')):
+        return None
+    form.decompose()
+    if not re.search(r"qualifications|المؤهلات", _text(area), re.I):
+        return None
+    return _job(company, "supercode", url, title, area)
+
+
 # Registration uses the normalized URL. Requests preserve the canonical trailing slash.
 DIRECT = {
+    "https://www.supercode.ps/en/jobs": ("supercode", _supercode_links, _supercode_detail),
     "https://homyt.com/en/join_show/11": ("homyt", _homyt_links, _homyt_detail),
     "https://www.krioza.com/jobs": ("krioza", _krioza_links, _krioza_detail),
     "https://jobs.astra.ps/careers/": ("astra", _astra_links, _astra_detail),
