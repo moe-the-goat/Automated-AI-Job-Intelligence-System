@@ -926,13 +926,19 @@ _SKILL_REQUIRED = re.compile(
 _PROFICIENCY_LIST = re.compile(
     r"^[ \t•◦*-]*(?:you )?(?:write strong|are proficient in|have strong proficiency in) "
     r"(?P<stack>[^\n;!?]{2,100}?)\.?[ \t]*$", re.I | re.M)
+_WORKING_KNOWLEDGE = re.compile(
+    r"^[ \t•◦*-]*working knowledge of (?P<stack>[^\n;!?]{2,100}?)"
+    r"(?:,? and (?:enough )?comfort with (?P<extra>[\w.+#-]+)"
+    r"(?: to [^\n.;!?]+)?)?\.?[ \t]*$", re.I | re.M)
 
 
 def _skill_gap(body, cv):
     """Flag simple, explicit obligations only. Leave mixed logic for review."""
     from pipeline.cv_evidence import is_skill_name, skills, positive
-    for clause in _PROFICIENCY_LIST.finditer(body):
+    for clause in (*_PROFICIENCY_LIST.finditer(body), *_WORKING_KNOWLEDGE.finditer(body)):
         phrase = clause["stack"]
+        if clause.groupdict().get("extra"):
+            phrase += " and " + clause["extra"]
         # Only a plain list of named skills, with no examples or alternatives.
         parts = re.split(r",\s*(?:and\s+)?|\s+and\s+", phrase, flags=re.I)
         if len(parts) < 2 or not all(is_skill_name(part) for part in parts):
