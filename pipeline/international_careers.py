@@ -12,6 +12,7 @@ from pipeline.core_posting import job_postings, posting_expired, posting_records
 
 
 CAREERS = {
+    "yc-mixrank": ("MixRank", "https://www.ycombinator.com/companies/mixrank/jobs"),
     "yc-terrakotta": ("Terrakotta", "https://www.ycombinator.com/companies/terrakotta/jobs"),
     "yc-rudus": ("Rudus", "https://www.ycombinator.com/companies/rudus/jobs"),
     "yc-karumi": ("Karumi", "https://www.ycombinator.com/companies/karumi/jobs"),
@@ -331,8 +332,13 @@ def fetch_careers_jobs(token, company, *, reader=None):
     if company != expected:
         raise ValueError("Unexpected employer")
     if token.startswith("yc-"):
-        from pipeline.yc_graduates import sponsored_jobs
-        return sponsored_jobs(index, company, _html)
+        from pipeline.yc_graduates import graduate_jobs
+        if token == "yc-mixrank":
+            employer = _page("https://mixrank.com/careers/")
+            if "Work remotely, from anywhere" not in {_text(h) for h in employer.select("h3")}:
+                return []
+            return graduate_jobs(index, company, _html, global_remote=True)
+        return graduate_jobs(index, company, _html)
     if token == "tpp":
         return _tpp(index)
     if token == "softwire":

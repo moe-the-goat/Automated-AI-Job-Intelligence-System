@@ -336,6 +336,21 @@ def _listed_hiring_countries(body):
 
 def classify_posting_location(row, description=None, home_country="Palestine"):
     """Return the eligibility state, evidence note, and evidenced hiring route."""
+    state, note, route = _location_policy(row, description, home_country)
+    scope = text(row.get("hiring_scope"))
+    if state != "excluded" and re.fullmatch(r"YC applicant country: [A-Z]{2}", scope):
+        # A verified remote route can merit review, never automatic approval
+        # while the publisher's applicant country conflicts with its text.
+        body = text(row.get("description") if description is None else description)
+        review = (text(row.get("location")) == "Remote" and "Remote (Global)" in text(row.get("title"))
+                  and "Applicants from all geographies and backgrounds are welcome." in body
+                  and not _NO_GLOBAL_REMOTE.search(body) and not _CONDITIONAL_SCOPE.search(body)
+                  and not _AUTHORIZATION.search(body))
+        return "unknown", f"{scope}. Verify the global invitation with the employer.", "remote" if review else ""
+    return state, note, route
+
+
+def _location_policy(row, description, home_country):
     home = _ALIASES.get(home_country.lower(), home_country.lower())
     location = text(row.get("location"))
     if re.fullmatch(r"(?:palestine|local)\s*/\s*remote", location, re.I) and not text(row.get("hiring_scope")):

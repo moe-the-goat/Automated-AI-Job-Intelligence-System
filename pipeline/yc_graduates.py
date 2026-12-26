@@ -26,7 +26,7 @@ def _application(page, job):
             and page.find("a", href=link))
 
 
-def _posting(index, listed, read):
+def _posting(index, listed, read, global_remote):
     url = urljoin(index, listed["url"])
     page = read(url)
     job = _props(page).get("job") or {}
@@ -42,7 +42,17 @@ def _posting(index, listed, read):
             or posting_expired(ad.get("validThrough"), datetime.now(timezone.utc))):
         return
     body = BeautifulSoup(ad.get("description") or "", "html.parser").get_text("\n", strip=True)
-    if ad.get("applicantLocationRequirements"):
+    country = ad.get("applicantLocationRequirements")
+    if global_remote:
+        if (ad.get("jobLocationType") != "TELECOMMUTE"
+                or "Applicants from all geographies and backgrounds are welcome." not in body
+                or re.search(r"\b(?:must reside|must be (?:based|located)|residents only|only hire|limited to)\b",
+                             body, re.I)):
+            return
+        if country and not (isinstance(country, dict) and country.get("@type") == "Country"
+                            and re.fullmatch("[A-Z]{2}", country.get("name") or "")):
+            return
+    elif country:
         return
     if (_NO_SPONSOR.search(body) or re.search(
             r"only support (?:TN|transfers)|transfers only|will not sponsor|visa transfers?|"
@@ -50,21 +60,29 @@ def _posting(index, listed, read):
             r"applications (?:are )?closed|no longer accepting", body, re.I)):
         return
     row = dict(company=job["companyName"], title=job["title"], job_url=url,
-               location=job["location"], is_remote=False, job_type="fulltime", job_type_is_inferred=False,
+               location=job["location"], is_remote=global_remote, job_type="fulltime", job_type_is_inferred=False,
                description=body, description_completeness="full", date_posted=ad.get("datePosted") or "")
     if source_description(row).quality == "source":
-        row["description"] = "Visa: Will sponsor\nExperience: Any (new grads ok)\n" + body
+        if global_remote:
+            row["hiring_scope"] = f"YC applicant country: {country['name']}" if country else "Worldwide"
+        else:
+            row["description"] = "Visa: Will sponsor\nExperience: Any (new grads ok)\n" + body
         return row
 
 
-def sponsored_jobs(index, company, read):
+def graduate_jobs(index, company, read, *, global_remote=False):
+    def route_matches(r):
+        if global_remote:
+            return (r.get("location") == "Remote" and "Remote (Global)" in r.get("title", "")
+                    and r.get("visa") == "US citizenship/visa not required")
+        return r.get("visa") == "Will sponsor" and r.get("location") and "remote" not in r["location"].lower()
+
     path = re.escape(urlsplit(index).path)
     targets = [r for r in _props(read(index))["jobPostings"]
                if r.get("companyName") == company and r.get("role") == "eng"
                and not re.search(r"\b(?:founding|senior|staff|principal|lead|PhD)\b", r.get("title", ""), re.I)
-               and r.get("type") == "Full-time" and r.get("visa") == "Will sponsor"
+               and r.get("type") == "Full-time" and route_matches(r)
                and r.get("minExperience") == "Any (new grads ok)" and not r.get("isIncomplete")
-               and r.get("location") and "remote" not in r["location"].lower()
                and re.fullmatch(path + r"/[a-zA-Z0-9_-]+", r.get("url", ""))]
     targets.sort(key=lambda r: not EARLY_CAREER.search(r["title"]))
-    return [job for r in targets[:4] if (job := _posting(index, r, read))]
+    return [job for r in targets[:4] if (job := _posting(index, r, read, global_remote))]
