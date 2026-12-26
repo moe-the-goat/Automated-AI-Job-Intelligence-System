@@ -26,9 +26,16 @@ def candidate_path_matches(title, body, paths):
     """Use named duties to disambiguate generic titles when the body is verified."""
     title = text(title)
     duties = []
+    ai_evaluation = False
     if body and _GENERAL_ROLE.fullmatch(title):
         duties = [line.strip(" -*•") for line in re.split(r"\n|(?<=[.!?])\s+", body)]
         duties = [line for line in duties if _DUTY.match(line)]
+        # A generic engineering title can describe AI evaluation work.
+        # Require the actual task, not a company blurb or use of coding tools.
+        ai_evaluation = any(re.match(
+            r"^(?:you(?:'ll| will) )?(?:build|develop|implement) "
+            r"(?:tools|harnesses|systems) (?:that (?:run tests against|evaluate)|to (?:test|evaluate)) "
+            r"(?:AI systems|language models|LLMs)\b", line, re.I) for line in duties)
     if body and re.fullmatch(r"مبرمج(?:/ة|ة)?", title):
         # A generic programmer title needs actual server/data duties.
         if re.search(r"كتابة الشيفرة|تطوير البرمجيات", body) and re.search(r"قواعد (?:البيانات|المعلومات)|واجهات برمجة", body):
@@ -37,7 +44,8 @@ def candidate_path_matches(title, body, paths):
         if re.search(r"\bAPI integration\b", body, re.I) and re.search(r"\b(?:SQL|Python)\b", body, re.I):
             duties.append("API integration")
     content = "\n".join((title, *duties))
-    return tuple(path for path in paths if matches_career_path(content, (path,)))
+    return tuple(path for path in paths if (path == "ai_ml" and ai_evaluation)
+                 or matches_career_path(content, (path,)))
 
 
 def shortlist_metadata(row, paths, body):

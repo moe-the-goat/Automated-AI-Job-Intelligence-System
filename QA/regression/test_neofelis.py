@@ -8,6 +8,17 @@ from pipeline.core_match import classify_posting_location
 from QA.regression.test_early_career_boards import response
 
 
+def test_generic_engineering_internship_needs_an_ai_evaluation_duty():
+    from pipeline.core_shortlist import candidate_path_matches
+    title = "Software Engineering Intern"
+    role = "Build tools that run tests against AI systems and record results."
+    assert candidate_path_matches(title, role, ["ai_ml"]) == ("ai_ml",)
+    for unrelated in ("We build tools that run tests against AI systems.",
+                      "Build tools with AI systems.", "Test the checkout flow using AI tools."):
+        assert not candidate_path_matches(title, unrelated, ["ai_ml"])
+    assert not candidate_path_matches("Account Executive", role, ["ai_ml"])
+
+
 def test_internship_preserves_the_country_list_and_rejects_stale_or_unrelated_roles():
     company, base = careers.CAREERS["neofelis"]
     spec = (careers.fetch_careers_jobs, "neofelis", company)
