@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import logging
 import os
+import re
 
 import pandas as pd
 import requests
@@ -11,7 +12,9 @@ import requests
 from pipeline.core_ats import HTTP_TIMEOUT, USER_AGENT
 from pipeline.core_filter import technical_roles
 from pipeline.core_match import posting_key, text
-from pipeline.core_posting import _retry_seconds, _same_company, _same_title, source_description
+from pipeline.core_posting import (
+    _retry_seconds, _same_company, _same_title, clean_description, source_description, supported_posting,
+)
 from pipeline.core_search import board_openings, employer_boards, fetch_international_employer_jobs
 from pipeline.run_mode import preview
 
@@ -30,28 +33,72 @@ def batch_id():
     return f"{run}-{os.getenv('GITHUB_RUN_ATTEMPT', '1')}" if run else ""
 
 
-def prefer_requisitions(frame):
+def _identity(value):
+    # Preserve C++, C# and other meaningful punctuation ignored by token matching.
+    return " ".join(text(value).casefold().split())
+
+
+def _same_opening(lead, role):
+    """A syndicated excerpt can identify one current listing, never confer eligibility."""
+    if not _same_company(role.get("company"), lead.get("company")):
+        return False
+    place = _identity(lead.get("location"))
+    if place and place != _identity(role.get("location")):
+        return False
+    body = _identity(clean_description(lead.get("description"))).rstrip(".…").strip()
+    return len(body) >= 240 and body in _identity(clean_description(role.get("description")))
+
+
+def prefer_requisitions(frame, other=None):
     """Keep the independently listed role, including its original date and scope.
 
     Never graft text or eligibility onto a lead based on a similar title.
     """
-    if "job_url_direct" not in frame or "source" not in frame:
+    if frame.empty:
         return frame
-    boards = {}
-    leads = []
-    for index, row in zip(frame.index, frame.to_dict("records")):
+    rows = frame.to_dict("records")
+    boards, links = {}, {}
+    for row in rows + (other.to_dict("records") if other is not None else []):
+        key = posting_key(row.get("job_url"))
+        title = _identity(row.get("title"))
+        if not key or not title:
+            continue
         if text(row.get("source")).startswith("ats_") and source_description(row).quality == "source":
-            boards[posting_key(row.get("job_url"))] = row
-        elif text(row.get("job_url_direct")):
-            leads.append((index, row))
-    duplicates = []
-    for index, lead in leads:
-        direct = posting_key(lead["job_url_direct"])
-        role = boards.get(direct) if direct else None
-        if (role and _same_company(role.get("company"), lead.get("company"))
-                and _same_title(role.get("title"), lead.get("title"))):
-            duplicates.append(index)
-    return frame.drop(index=duplicates).reset_index(drop=True) if duplicates else frame
+            boards.setdefault(title, {})[key] = row
+        if key.startswith("https://www.linkedin.com/jobs/view/"):
+            direct = text(row.get("job_url_direct"))
+            if supported_posting(direct, alternate=True):
+                links.setdefault((key, title, _identity(row.get("company"))), set()).add(posting_key(direct))
+
+    keep = []
+    updated = False
+    for index, lead in enumerate(rows):
+        key = posting_key(lead.get("job_url"))
+        title = _identity(lead.get("title"))
+        direct = posting_key(lead.get("job_url_direct"))
+        linkedin = key.startswith("https://www.linkedin.com/jobs/view/")
+        if linkedin and not supported_posting(text(lead.get("job_url_direct")), alternate=True):
+            direct = ""
+            # Different queries can return the same LinkedIn ID. Retain its
+            # unique ATS pointer even if a longer snippet wins URL dedup.
+            targets = links.get((key, title, _identity(lead.get("company"))), set())
+            if len(targets) == 1:
+                direct = next(iter(targets))
+                if not updated:
+                    frame = frame.copy()
+                    updated = True
+                    if "job_url_direct" not in frame:
+                        frame["job_url_direct"] = ""
+                    frame["job_url_direct"] = frame["job_url_direct"].astype(object)
+                frame.iat[index, frame.columns.get_loc("job_url_direct")] = direct
+        candidates = boards.get(title, {})
+        role = candidates.get(direct)
+        if role and direct != key and _same_company(role.get("company"), lead.get("company")):
+            continue
+        if linkedin and not direct and sum(_same_opening(lead, r) for r in candidates.values()) == 1:
+            continue
+        keep.append(index)
+    return frame.iloc[keep].reset_index(drop=True) if len(keep) != len(rows) else frame
 
 
 def public_listings(rows):

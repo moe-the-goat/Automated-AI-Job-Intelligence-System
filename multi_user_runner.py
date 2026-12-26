@@ -584,8 +584,16 @@ def _source_yield(frame):
     return {key: dict(value) for key, value in counts.items()}
 
 
+_MOBILITY = ("willing_to_travel", "willing_to_relocate", "needs_visa_sponsorship")
+
+
+def _mobility_answers(user):
+    return {key: user.get(key) if isinstance(user.get(key), bool) else None for key in _MOBILITY}
+
+
 def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
     """Give deterministic rejects no embedding or LLM budget."""
+    from pipeline.specialist_tasks import unrelated_task
 
     records = []
     paths = user.get("paths") or []
@@ -598,7 +606,10 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
             continue
         row["posting_key"] = url
         row["home_country"] = posting_text(user.get("home_country")) or "Palestine"
+        row.update(_mobility_answers(user))
         row["title"] = posting_text(row.get("title"))
+        if unrelated_task(row["title"], user.get("cv_text") or "", paths):
+            continue
         row["company"] = posting_text(row.get("company"))
         if " ".join(row["company"].casefold().split()) in blocked_companies:
             continue
@@ -742,7 +753,12 @@ def _load_due_users(client, *, only_user_id: Optional[str] = None, skip_due_chec
         return q.execute()
 
     try:
-        resp = _run_pref_query(_ext_cols)
+        try:
+            resp = _run_pref_query(", ".join((_ext_cols, *_MOBILITY)))
+        except Exception as exc:
+            if not any(_missing_column(exc, key) for key in _MOBILITY):
+                raise
+            resp = _run_pref_query(_ext_cols)
     except Exception as e:
         if any(_missing_column(e, col) for col in ("min_match_percentage", "preference_note", "experience_level", "paths")):
             logger.warning(
@@ -815,6 +831,7 @@ def _load_due_users(client, *, only_user_id: Optional[str] = None, skip_due_chec
             # Chosen career paths (slugs, may be empty) — per-user role-weighting
             # in ranking + surfaced in the verdict prompt. Empty → legacy behavior.
             "paths": (row.get("paths") if isinstance(row.get("paths"), list) else []),
+            **{key: row.get(key) for key in _MOBILITY},
             "search_queries": searches,
             # The scheduled time that made this user due — used as the ANCHOR for
             # the next run so a late fire doesn't drift the schedule (see
@@ -1430,6 +1447,10 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         if state and not work.stale(state):
             ai_set, lower_ranked, description_cache = review_work.restore(
                 state, tracker, load_blocked_companies(user_id, client))
+            # Review checkpoints deliberately retain only posting fields.
+            for frame in (ai_set, lower_ranked):
+                for key, answer in _mobility_answers(user).items():
+                    frame[key] = answer
             admitted, stats = state["admitted"], state["stats"]
             trusted_embeddings = {}
             if ai_set.empty and lower_ranked.empty:
@@ -1454,6 +1475,9 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 if raw_local:
                     local_jobs = pd.DataFrame(raw_local)
                     local_jobs["origin"] = "local"
+            if not global_jobs.empty and not local_jobs.empty:
+                from pipeline.employer_inventory import prefer_requisitions
+                global_jobs = prefer_requisitions(global_jobs, local_jobs)
             stats["scraped"] = int(len(global_jobs) + len(local_jobs))
             if global_jobs.empty and local_jobs.empty:
                 logger.info("User %s: no jobs scraped this tick.", user_id)
@@ -1692,7 +1716,9 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         completed_urls.update(completed["display_key"])
         for url in completed_urls:
             tracker.mark_seen(url)
-        tracker.save()
+        tracker.remember_reposts(completed.to_dict("records"))
+        if tracker.save() is False:
+            tracker.save()
 
         # 9. Send email (skipped on --dry-run). Honor the user's min-match floor
         # for the EMAIL ONLY — every result is still persisted above, so the

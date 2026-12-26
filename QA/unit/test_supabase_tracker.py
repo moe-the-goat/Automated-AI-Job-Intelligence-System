@@ -187,6 +187,24 @@ def test_mark_seen_then_save_upserts_only_new_rows():
     assert len(upserts_after) == 1, "second save with empty buffer must not re-upsert"
 
 
+def test_rejected_linkedin_reposts_and_long_keys_survive_next_run():
+    client = _FakeClient()
+    tracker = SupabaseJobTracker("user-a", client)
+    row = dict(job_url="https://www.linkedin.com/jobs/view/123", company="Example",
+               title="Software engineer", location="Remote", description="Build services. " * 40)
+    tracker.remember_reposts([row])
+    long_url = "https://example.org/jobs/" + "x" * 4000
+    tracker.mark_seen(long_url)
+    assert len(tracker._pending) == 2 and all(len(key) < 100 for key in tracker._pending)
+    client.store["seen_jobs"] = [dict(user_id="user-a", job_url=k) for k in tracker._pending]
+    again = SupabaseJobTracker("user-a", client)
+    changed = dict(row, job_url="https://www.linkedin.com/jobs/view/456")
+    assert again.is_seen(long_url) and again.is_repost(changed)
+    assert not again.is_repost(dict(changed, location="London"))
+    assert not again.is_repost(dict(changed, description="Different work. " * 40))
+    assert not SupabaseJobTracker("user-b", client).is_repost(changed)
+
+
 def test_save_failure_preserves_buffer_for_next_tick():
     client = _FakeClient()
     tracker = SupabaseJobTracker("user-a", client=client)

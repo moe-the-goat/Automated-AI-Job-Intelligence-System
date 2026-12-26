@@ -104,6 +104,32 @@ def test_extra_admissions_go_only_to_unscored_eligible_jobs():
     assert set(admissions(select(rows[:14] + unsafe))) == {r["posting_key"] for r in rows[:14]}
 
 
+def test_matching_graduate_intake_in_body_can_reach_primary_after_unscored_turn():
+    from pipeline.retrieval import hybrid_rank
+    from pipeline.core_shortlist import split_shortlist
+    cv = "Bachelor's in Computer Science, expected graduation 2027\nBuilt Python services on Linux."
+    candidate = role(99, title="Graduate Software Engineer, Linux",
+                     description="We are hiring 2026 and 2027 Graduate Software Engineers. Use Python on Linux.")
+    others = [role(i, company=str(i)) for i in range(45)]
+
+    def replay(row, scored=False):
+        history = {fingerprint(row): (scored, -1)}
+        window = select_open_roles(pd.DataFrame(others + [row]), cv, "entry", history=history,
+                                   paths=("backend",), primary_slots=35)
+        assert len(window) == 20
+        ranked = hybrid_rank(window.iloc[::-1], cv)
+        primary, _ = split_shortlist(ranked, 10, 0, ("backend",))
+        return row["posting_key"] in primary.posting_key.values
+
+    assert replay(candidate)
+    assert not replay(candidate, scored=True)
+    for change in (dict(path_fit=False), dict(has_location_evidence=False), dict(type_fit=False),
+                   dict(title="Graduate Software Engineer Intern"), dict(title="Graduate 2025 Engineer"),
+                   dict(description="Published in 2027. Build Python on Linux."),
+                   dict(description="We welcome 2027 graduates. Build with Python and Git.")):
+        assert not replay(dict(candidate, **change)), change
+
+
 def test_legacy_size_rejection_falls_back_once_without_retaining_unadmitted_scores():
     admitted = {str(i): f"key-{i}" for i in range(20)}
     for code, message, calls in [("23514", "open_role_turns_admitted_check", 2),

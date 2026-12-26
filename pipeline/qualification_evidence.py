@@ -6,8 +6,9 @@ from pipeline.cv_evidence import is_skill_name, positive, skills
 
 _SECTION = re.compile(
     r"^(?:(?P<required>(?:mandatory|required|essential|minimum|basic) (?:skills|qualifications|experience)"
-    r"|requirements|must[- ]haves?|(?:what )?you bring|what you need)"
-    r"|(?P<optional>(?:bonus|preferred)(?: skills| qualifications)?|nice[- ]to[- ]haves?)"
+    r"|requirements|must[- ]haves?|(?:what )?you bring|what you need|what we are looking for in you)"
+    r"|(?P<optional>(?:bonus|preferred)(?: skills| qualifications)?|nice[- ]to[- ]haves?"
+    r"|additional skills that you might also bring)"
     r"|responsibilities|benefits|what we offer|skills and tools|our (?:stack|tools)|how to apply"
     r"|what you(?:['’]ll| will) do)"
     r"(?:\s*:\s*|$)", re.I)
@@ -17,7 +18,7 @@ _OPTIONAL = re.compile(
 _OBLIGATION = re.compile(r"\b(?:must|mandatory|essential|required)\b", re.I)
 _PREFIX = re.compile(
     r"^(?:(?:you|candidates?|applicants?) must (?:have |know |be )?)?"
-    r"(?:(?:strong |solid |hands-on |prior )?(?:(?:experience|proficiency|proficient) (?:with|in|using)"
+    r"(?:(?:strong |solid |hands-on |prior )?(?:(?:experience|proficiency|proficient|fundamentals) (?:with|in|using)"
     r"|(?:working )?knowledge of|familiarity with) )?", re.I)
 _SUFFIX = re.compile(r" (?:is |are )?(?:required|mandatory|essential)$", re.I)
 _PRODUCTION = re.compile(r"\bproduction\b(?![- ](?:ready|grade|like))", re.I)
@@ -107,7 +108,10 @@ def qualification_gaps(body, cv):
     source = cv.partition("=== PUBLIC GITHUB PROJECTS ===")[0]
     evidence = None
     for clause, required in _clauses(body):
-        production = _PRODUCTION.search(clause) and _PAST_WORK.match(clause)
+        production = _PRODUCTION.search(clause) and (_PAST_WORK.match(clause) or re.match(
+            r"^you (?:are (?:a |an )?[^.]{0,65}engineer who writes (?:high-quality )?production \w+"
+            r"|can (?:set up .{0,80}to )?deploy, monitor and operate services in production)\b",
+            clause, re.I))
         professional = _PROFESSIONAL.match(clause)
         strong = _STRONG.fullmatch(clause)
         either = _LEARN_EITHER.match(clause)
@@ -138,9 +142,17 @@ def qualification_gaps(body, cv):
             phrase = _SUFFIX.sub("", _PREFIX.sub("", clause, count=1))
             phrase = re.split(r", and (?:enough |the ability |a willingness )", phrase, flags=re.I)[0]
         parts = re.split(r",\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+", phrase, flags=re.I)
-        if not all(is_skill_name(part) for part in parts):
+        if not all(part == "C" or is_skill_name(part) for part in parts):
             continue
         available = set().union(*(skills(line) for line in evidence if not strong or _JOB_ACTION.search(line)))
+        if "C" in parts:
+            # Standalone C is a language only in the context of this explicit list.
+            has_c = any(re.search(r"(?<![\w+#])C(?![\w+#])", line) for line in evidence)
+            if re.search(r"\bor\b", phrase, re.I):
+                if has_c:
+                    continue
+            elif not has_c:
+                return "", f"Check this required skill: {phrase}."
         if strong and strong["framework"] and not (
                 available & {"react", "vue", "angular", "nextjs", "angularjs"}):
             return "", f"Check this required skill: {clause[:160]}."

@@ -348,6 +348,12 @@ def _listed_hiring_countries(body):
 def classify_posting_location(row, description=None, home_country="Palestine"):
     """Return the eligibility state, evidence note, and evidenced hiring route."""
     state, note, route = _location_policy(row, description, home_country)
+    if state == "international" and row.get("needs_visa_sponsorship") is True:
+        body = text(row.get("description") if description is None else description)
+        if _NO_SPONSOR.search(body) or re.search(
+                r"\b(?:visa sponsorship (?:where applicable|on a case.by.case basis)|"
+                r"visa sponsorship may be available)\b", body, re.I):
+            return "unknown", "Confirm that the employer can sponsor your visa for this role.", ""
     scope = text(row.get("hiring_scope"))
     if state != "excluded" and re.fullmatch(r"YC applicant country: [A-Z]{2}", scope):
         # A verified remote route can merit review, never automatic approval
@@ -539,6 +545,15 @@ def _location_policy(row, description, home_country):
         return "eligible", f"The employer explicitly lists {home_country} among hiring countries.", "remote"
     if remote and home in scopes:
         return "eligible", f"Remote hiring area includes {home_country}.", "remote"
+    # Some employer boards split a worldwide opening across three regional labels.
+    # Require both the full set and an explicit, role-specific first-party statement.
+    if (region and not scope and not listed and text(row.get("source")).startswith("ats_")
+            and {p.strip().casefold() for p in location.split(";")} ==
+            {"home based - americas", "home based - apac", "home based - emea"}
+            and re.search(r"\blocation:\s*this is a globally remote role\.?(?:\s*$|\n)", body, re.I)
+            and not _NO_GLOBAL_REMOTE.search(body)
+            and not re.search(r"\b(?:except|excluding|restricted to|only in|residents only)\b", body, re.I)):
+        return "eligible", "The employer explicitly describes this role as globally remote.", "remote"
     if region:
         source = "employer listing" if text(row.get("source")).startswith("ats_") else "posting"
         name = "Middle East" if region.lower() == "middle east" else region.upper()
@@ -648,8 +663,30 @@ def _enrollment_ends_before_start(body, cv):
     return len(end) == 1 and max(end) < min(start for line in dates for start in months(line))
 
 
+_TRAVEL = re.compile(
+    r"\b(?:willing(?:ness)? to travel for onsite deployments|ability to travel internationally"
+    r"|must (?:be willing to )?travel|travel is required|global travel \d+ to \d+ weeks)\b", re.I)
+
+
+def _travel_answer(row, quote, body):
+    return (row.get("willing_to_travel") is True
+            and re.fullmatch(r"willing to travel for onsite deployments[.]?", quote, re.I)
+            and re.search(r"(?im)^[ \t•*-]*willing to travel for onsite deployments\.?[ \t]*$", body)
+            and not re.search(r"(?i)\btravel\b.{0,60}(?:%|visa|passport|\d+ (?:weeks|days))", body))
+
+
 def mandatory_mismatch(row, body, cv_text):
     """Suppress explicit blockers only when the posting and candidate evidence establish them."""
+    if row.get("willing_to_travel") is False and any(
+            _TRAVEL.search(line) and not re.search(r"\b(?:not|no|optional|preferred|never)\b", line, re.I)
+            for line in re.split(r"[.!?;\n]", body)):
+        return "The role requires travel outside your preferences."
+    if row.get("willing_to_relocate") is False:
+        location = text(row.get("location"))
+        if (_RELOCATION_REQUIRED.search(body) or (
+                (_OFFICE.search(location) or _OFFICE_REQUIREMENT.search(body))
+                and _location_policy(row, body, text(row.get("home_country")) or "Palestine")[0] == "international")):
+            return "The role requires relocation outside your preferences."
     internal = any(
         _INTERNAL_ONLY.search(line) and not re.search(r"\b(?:not|no longer|previously)\b", line, re.I)
         for line in re.split(r"[\n;.!?]+", f"{text(row.get('title'))}\n{body}")
@@ -1045,6 +1082,8 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     cv_quote = _cv_excerpt(result.get("cv_evidence"), cv_excerpt)
     from pipeline.cv_evidence import basic_skills_proven, direct_support, recover
     gap_quote = grounded_excerpt(result.get("gap_evidence"), posting_excerpt)
+    if gap_quote and _travel_answer(row, gap_quote, body):
+        gap_quote = ""
     if gap_quote and basic_skills_proven(gap_quote, body, cv_text):
         gap_quote = ""
     if gap_quote and (_team_scope_only(gap_quote, body) or _optional_only(gap_quote, body)

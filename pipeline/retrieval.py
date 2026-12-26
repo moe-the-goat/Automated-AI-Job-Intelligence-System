@@ -15,6 +15,22 @@ from pipeline.open_role_turns import BASE_OPEN_ROLES, fingerprint
 # The cap applies after seen, role, authorization and employer filters.
 MAX_OPEN_ROLES = 20  # Also bounded by app migration 0034.
 _GENERIC_TERMS = {"git", "github", "gitlab", "rest", "ci/cd"}
+_CLASS_YEARS = r"20\d\d(?:\s*(?:,|and|or|/)\s*20\d\d)*"
+_GRAD_INTAKE = re.compile(
+    rf"\b(?:we(?: are|['’]re) hiring|we (?:welcome|accept)|open to|seeking) "
+    rf"({_CLASS_YEARS}) (?:university |college )?(?:graduates?|new grads?)\b", re.I)
+
+
+def _class_match(row, years):
+    """Only a stated graduate intake counts. Dates elsewhere can be posting dates."""
+    title = text(row.get("title"))
+    if len(years) != 1 or is_internship(row) or not re.search(r"\b(?:graduate|new grad)\b", title, re.I):
+        return False
+    cohort = re.search(r"\b(?:graduate|new grad)(?: class of)?[ -]+(20\d\d)\b", title, re.I)
+    if cohort:
+        return cohort[1] in years
+    return any(years.intersection(re.findall(r"20\d\d", m[1]))
+               for m in _GRAD_INTAKE.finditer(text(row.get("description"))))
 
 
 def _delivery_topics(value, *, candidate):
@@ -83,6 +99,7 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
     delivered = _delivery_topics(resume, candidate=True)
     ranked = []
     turns = {}
+    cohorts = set()
     for idx, row in frame[older].iterrows():
         previous = history.get(fingerprint(row)) if history else None
         if previous and previous[0]:
@@ -102,10 +119,10 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
         turns[idx] = (1, previous[1]) if previous else (0, 0)
         listed = text(row["listed_date"])
         early = level == "entry" and junior
-        cohort = re.search(r"\b(?:graduate|new grad)(?: class of)?[ -]+(20\d\d)\b", row["title"], re.I)
-        aligned = early and (
-            (cohort is not None and years == {cohort[1]} and not is_internship(row))
-            or bool(delivered & _delivery_topics(body, candidate=False)))
+        cohort = early and _class_match(row, years)
+        if cohort and len(matched - _GENERIC_TERMS) >= 2:
+            cohorts.add(idx)
+        aligned = cohort or (early and bool(delivered & _delivery_topics(body, candidate=False)))
         # Within an employer, favor relevant technologies over generic
         # tooling. Keep the first pass across different employers intact.
         supported = aligned or bool(matched - _GENERIC_TERMS)
@@ -131,6 +148,11 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
     # by full overlap and then URL, never the order in which boards returned.
     ranked.sort(key=lambda item: frame.at[item[1], "job_url"])
     ranked.sort(key=lambda item: item[0], reverse=True)
+    # One protected place INSIDE the existing window. Unscored admissions
+    # otherwise sit behind every untouched job, even much weaker ones.
+    if cohorts:
+        best = min((idx for _, idx in ranked if idx in cohorts), key=turns.get)
+        turns[best] = (-1, 0)
     diversified = sorted(ranked, key=rank)
     chosen = []
     for _, group in groupby(diversified, key=lambda item: turns[item[1]]):
@@ -148,6 +170,8 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
         if len(chosen) >= limit:
             break
     result = pd.concat([frame[~older], frame.loc[chosen]], ignore_index=True)
+    if cohorts:
+        result["_graduate_intake"] = result["posting_key"].eq(frame.at[best, "posting_key"])
     if level == "entry":
         result["_early"] = result["title"].str.contains(EARLY_CAREER)
     return result
@@ -186,7 +210,8 @@ def hybrid_rank(frame, cv):
     ranked["_lexical"] = scores
     ranked["_fusion"] = [1 / (61 + i) + (1 / (60 + lexical[i]) if score else 0)
                          for i, score in enumerate(scores)]
-    return ranked.sort_values("_fusion", ascending=False, kind="stable").reset_index(drop=True)
+    order = [key for key in ("_graduate_intake", "_fusion") if key in ranked]
+    return ranked.sort_values(order, ascending=False, kind="stable").reset_index(drop=True)
 
 
 def still_hiring_label(row):

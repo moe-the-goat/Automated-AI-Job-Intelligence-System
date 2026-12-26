@@ -20,6 +20,26 @@ _DUTY = re.compile(
     r"^(?:you(?:'ll| will) (?:help )?(?:to )?)?(?:build|design|develop|implement|train|deploy|"
     r"ship|maintain|test|work on|research|evaluate|contribute to)\b", re.I,
 )
+_TOOLING_INTERN = re.compile(
+    r"^(?:(?:junior|graduate) )?software (?:engineering|engineer|developer) intern(?:ship)?"
+    r"(?:\s*[-–—,:]\s*developer (?:tools|tooling))?$", re.I,
+)
+_TOOLING_WORK = re.compile(
+    r"^(?:you(?:['’]ll| will) )?(?:build|develop|ship|maintain|implement) "
+    r"(?:(?:useful|internal|new|open[- ]source) )?developer (?:tools|tooling)\b", re.I,
+)
+_SDK_WORK = re.compile(
+    r"\b(?:build(?:ing)?|implement(?:ing)?|maintain(?:ing)?|ship(?:ping)?|develop(?:ing)?) "
+    r"[^.!?;]{0,105}\b(?:python|typescript|java|go|ruby|rust) SDKs?\b", re.I,
+)
+_CODE_CHANGE = re.compile(
+    r"^(?:(?:you(?:['’]ll| will)|help) )?(?:make (?:small )?changes to (?:existing )?code|"
+    r"(?:write|modify|update|maintain) (?:existing |application |production )?code)\b", re.I,
+)
+_LEARN_STACK = re.compile(
+    r"^(?:(?:you(?:['’]ll| will) )?(?:learn|practice|work on) (?:both )?)?"
+    r"(?:front[- ]?end and back[- ]?end|back[- ]?end and front[- ]?end) development\b", re.I,
+)
 
 
 def candidate_path_matches(title, body, paths):
@@ -27,9 +47,21 @@ def candidate_path_matches(title, body, paths):
     title = text(title)
     duties = []
     ai_evaluation = False
-    if body and _GENERAL_ROLE.fullmatch(title):
+    if body and (_GENERAL_ROLE.fullmatch(title) or _TOOLING_INTERN.fullmatch(title)):
         lines = [line.strip(" -*•") for line in re.split(r"\n|(?<=[.!?])\s+", body)]
         duties = [line for line in lines if _DUTY.match(line)]
+        # An intern can be building SDKs without a backend title. Require
+        # implementation work, not a reference to tools the team uses.
+        if (_TOOLING_INTERN.fullmatch(title) and any(_TOOLING_WORK.match(line) for line in lines)
+                and any(_SDK_WORK.search(line) for line in lines
+                        if not re.search(r"\b(?:no|not|never|without|don't|won't)\b", line, re.I))):
+            duties.append("backend")
+        # Training in both halves of the stack counts only alongside a real
+        # coding duty. A tutorial or a list of optional skills isn't enough.
+        if (re.search(r"\bintern(?:ship)?\b", title, re.I)
+                and any(_CODE_CHANGE.match(line) for line in lines)
+                and any(_LEARN_STACK.match(line) for line in lines)):
+            duties.append("frontend and backend full-stack development")
         for line in lines:
             if re.match(r"assist with front[- ]?end and back[- ]?end development\b", line, re.I):
                 duties.extend((line, "full-stack"))
