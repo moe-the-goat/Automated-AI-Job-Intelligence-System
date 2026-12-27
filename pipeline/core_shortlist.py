@@ -24,6 +24,10 @@ _TOOLING_INTERN = re.compile(
     r"^(?:(?:junior|graduate) )?software (?:engineering|engineer|developer) intern(?:ship)?"
     r"(?:\s*[-–—,:]\s*developer (?:tools|tooling))?$", re.I,
 )
+_DEVELOPMENT_INTERN = re.compile(
+    r"^software (?:development|engineering|engineer|developer) intern(?:ship)?"
+    r"(?:\s*[-–—,:]?\s*(?:summer|winter|spring|fall|autumn)\s+20\d{2})?$", re.I,
+)
 _TOOLING_WORK = re.compile(
     r"^(?:you(?:['’]ll| will) )?(?:build|develop|ship|maintain|implement) "
     r"(?:(?:useful|internal|new|open[- ]source) )?developer (?:tools|tooling)\b", re.I,
@@ -47,9 +51,15 @@ def candidate_path_matches(title, body, paths):
     title = text(title)
     duties = []
     ai_evaluation = False
-    if body and (_GENERAL_ROLE.fullmatch(title) or _TOOLING_INTERN.fullmatch(title)):
+    if body and (_GENERAL_ROLE.fullmatch(title) or _TOOLING_INTERN.fullmatch(title)
+                 or _DEVELOPMENT_INTERN.fullmatch(title)):
         lines = [line.strip(" -*•") for line in re.split(r"\n|(?<=[.!?])\s+", body)]
         duties = [line for line in lines if _DUTY.match(line)]
+        if _DEVELOPMENT_INTERN.fullmatch(title) and any(
+                re.search(r"\bfront[- ]?end\b", line, re.I) and re.search(r"\bback[- ]?end\b", line, re.I)
+                and not re.search(r"\b(?:not|never|without|instead|only|no)\b", line, re.I)
+                for line in duties):
+            duties.append("full-stack development")
         # An intern can be building SDKs without a backend title. Require
         # implementation work, not a reference to tools the team uses.
         if (_TOOLING_INTERN.fullmatch(title) and any(_TOOLING_WORK.match(line) for line in lines)

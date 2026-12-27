@@ -59,8 +59,39 @@ def fetch_remotive_jobs():
         logger.warning("Failed to fetch Remotive jobs: %s", e)
         return pd.DataFrame()
 
+def _arbeitnow_local(job):
+    """Require matching country edition, publisher footer and workplace."""
+    from pipeline.core_match import EARLY_CAREER
+    title = job.get("title")
+    if job.get("remote") is not False or not isinstance(title, str) or not EARLY_CAREER.search(title):
+        return None
+    match = re.fullmatch(r"https://www\.arbeitnow\.(co\.uk|fr|com|nl|ch)/jobs/companies/[\w-]+/[\w-]+",
+                         str(job.get("url")))
+    if not match or not re.fullmatch(r"[0-9]{10}", str(job.get("created_at"))):
+        return None
+    if int(job["created_at"]) > time.time():
+        return None
+    country, cities = {
+        "co.uk": ("United Kingdom", {"London", "Manchester", "Edinburgh", "Bristol"}),
+        "fr": ("France", {"Paris", "Lyon", "Toulouse", "Lille"}),
+        "com": ("Germany", {"Berlin", "Hamburg", "Munich", "Frankfurt"}),
+        "nl": ("Netherlands", {"Amsterdam", "Utrecht", "Rotterdam", "Eindhoven"}),
+        "ch": ("Switzerland", {"Zürich", "Zurich", "Bern", "Geneva", "Basel"}),
+    }[match[1]]
+    location = str(job.get("location") or "").strip()
+    footer = (rf'<a href="https://www\.arbeitnow\.{re.escape(match[1])}(?:/english-speaking-jobs)?">'
+              rf'(?:English Speaking )?Jobs in {country}</a> on Arbeitnow(?:</a>)?\s*$')
+    if not re.search(footer, str(job.get("description"))) or re.search(r"\bremote\b", location + " " + title, re.I):
+        return None
+    if location in cities:
+        return f"{location}, {country}"
+    if location.endswith(", " + country):
+        return location
+    return None
+
+
 def fetch_arbeitnow_jobs():
-    """Fetches jobs from Arbeitnow, strictly filtering for those marked as remote."""
+    """Collect remote listings and verified domestic early-career workplaces."""
     try:
         url = "https://www.arbeitnow.com/api/job-board-api"
         response = requests.get(url, timeout=10)
@@ -69,14 +100,17 @@ def fetch_arbeitnow_jobs():
         
         parsed_jobs = []
         for j in jobs:
-            if j.get("remote"):
+            if not isinstance(j, dict):
+                continue
+            workplace = _arbeitnow_local(j)
+            if j.get("remote") is True or workplace:
                 parsed_jobs.append({
                     "title": j.get("title", ""),
                     "company": j.get("company_name", ""),
-                    "source": "arbeitnow",
+                    "source": "arbeitnow_local" if workplace else "arbeitnow",
                     "job_type": advertised_job_type(j.get("job_types")),
-                    "location": j.get("location", "") or "Remote",
-                    "is_remote": True,
+                    "location": workplace or j.get("location", "") or "Remote",
+                    "is_remote": not workplace,
                     "description": j.get("description", ""),
                     "description_completeness": "full",
                     "job_url": j.get("url", ""),
@@ -239,19 +273,56 @@ def search_segments(users, day=None):
     return tuple(queries)
 
 
+def _recent_feed_row(row, now):
+    try:
+        return 0 <= now - int(row["date_posted"]) <= 72 * 3600
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _fresh_entry_rows(pages, countries, now):
+    """Extra public searches never imply eligibility for the requesting users."""
+    from pipeline.core_match import EARLY_CAREER, classify_posting_location
+    from pipeline.core_posting import source_description
+    for page in pages:
+        for row in page:
+            title = row.get("title") or ""
+            if (not isinstance(title, str) or not EARLY_CAREER.search(title)
+                    or not row.get("job_url") or not row.get("company")
+                    or not re.search(r"\b(?:engineer(?:ing)?|developer|software|data|cybersecurity|qa|devops)\b",
+                                     title, re.I)):
+                continue
+            if not _recent_feed_row(row, now):
+                continue
+            posting = source_description(row)
+            if posting.quality == "source" and any(
+                    classify_posting_location(row, posting.body, country)[0] == "eligible"
+                    for country in countries):
+                yield dict(row, source="himalayas_entry")
+
+
 def _balanced_pages(base, segments, limit):
     from itertools import zip_longest
     from urllib.parse import urlencode
     from pipeline.core_posting import source_description
+    from pipeline.countries import COUNTRIES
     urls = [base + "?limit=20"]
     for code, level, term in segments[:8]:
         params = {"sort": "recent", "country": code, "seniority": level, "q": term}
         urls.append(base + "/search?" + urlencode({k:v for k,v in params.items() if v}))
+    regular = len(urls)
+    countries = sorted({COUNTRIES.get(code, "Unspecified") for code, level, _ in segments[:8]
+                        if level == "Entry-level"})
+    if countries:
+        for term in ("junior", "intern", "engineer"):
+            url = base + "/search?sort=recent&q=" + term
+            if url not in urls:
+                urls.append(url)
     with ThreadPoolExecutor(max_workers=3) as pool:
         pages = [frame.to_dict("records") for frame in pool.map(_himalayas_page, urls)]
     # Preserve a fair prefix for each query instead of truncating later pages.
     merged = {}
-    for batch in zip_longest(*pages):
+    for batch in zip_longest(*pages[:regular]):
         for row in batch:
             if not row or not row.get("job_url"):
                 continue
@@ -261,7 +332,15 @@ def _balanced_pages(base, segments, limit):
                     and source_description(first).quality != "source"
                     and source_description(row).quality == "source"):
                 first.update(description=row["description"], description_completeness="full")
-    return _palestine_hiring_signals(list(merged.values())[:limit])
+    now = time.time()
+    for row in _fresh_entry_rows(pages[regular:], countries, now):
+        merged.setdefault(row["job_url"], row)
+    rows = list(merged.values())
+    if countries and len(rows) > limit:
+        # A stale row should never crowd out a fresh one. Stable ordering
+        # preserves the round-robin order within each age group.
+        rows.sort(key=lambda row: not _recent_feed_row(row, now))
+    return _palestine_hiring_signals(rows[:limit])
 
 
 def fetch_himalayas_jobs(limit=100, *, segments=()):

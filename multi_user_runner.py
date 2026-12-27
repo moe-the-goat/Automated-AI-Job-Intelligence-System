@@ -685,6 +685,11 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
             job_type = ""
         if requested_types and job_type and job_type not in requested_types:
             continue
+        if channel == "arbeitnow_local":
+            # Work mode and employment type must agree on the same search.
+            if not any(q.get("is_remote") is False and (not q.get("job_type") or q["job_type"] == job_type)
+                       for q in user.get("search_queries", [])):
+                continue
         row["type_fit"] = not requested_types or job_type in requested_types
         row["description"] = clean_description(row.get("description"))
         row["location"] = posting_text(row.get("location"))
@@ -698,7 +703,12 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
         viable, _ = quick_viability_check(row, experience_level=experience_level, legacy_geo=False)
         if viable and not mandatory_mismatch(row, body, user.get("cv_text") or ""):
             row.update(shortlist_metadata(row, paths, body))
-            if channel.startswith("ats_discovery_") or channel == "followed_board":
+            if channel in {"arbeitnow_local", "himalayas_entry"}:
+                route = "local" if channel == "arbeitnow_local" else "remote"
+                if (not row["_complete_source"] or row["hiring_route"] != route
+                        or (route == "local" and row.get("needs_visa_sponsorship") is True)):
+                    continue
+            if channel.startswith("ats_discovery_") or channel in {"followed_board", "arbeitnow_local", "himalayas_entry"}:
                 from pipeline.core_match import experience_gap
                 if (not row["path_fit"] or not row["type_fit"] or not row["has_location_evidence"]
                         or experience_gap(body, experience_level, user.get("cv_text") or "")):
