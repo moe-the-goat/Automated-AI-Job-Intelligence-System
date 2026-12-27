@@ -156,7 +156,8 @@ def test_feedback_lookup_uses_the_checked_posting_and_skips_unreadable_jobs():
 
 def run_worker_with_model_outage(recovery, *, dry_run=False, location=ROW["location"], persisted=7, learning=False,
                                  embed=None, history=None, trigger="scheduled", used=0, empty=False, count=7,
-                                 minimum=0, top_n=55, db=None, template=None, primary_ok=False):
+                                 minimum=0, top_n=55, db=None, template=None, primary_ok=False,
+                                 profile=None, adapters=None):
     jobs = pd.DataFrame([
         {**ROW, "title": f"Backend Engineer {index}", "job_url": f"https://example.org/jobs/{index}",
          "location": location, "description": BODY, "description_completeness": "full"}
@@ -193,6 +194,10 @@ def run_worker_with_model_outage(recovery, *, dry_run=False, location=ROW["locat
             worker.search_learning.capture(profile, template, "indeed", jobs)
             return jobs
         config["_scrape_for_user"].side_effect = collected
+    if profile:
+        user.update(profile)
+    if adapters:
+        config.update(adapters)
     with patch.multiple(worker, **config):
         with patch.dict("os.environ", {
             "CEREBRAS_API_KEY": "fake", "GEMINI_API_KEY": "fake", "APP_BASE_URL": "https://app.example.org",
