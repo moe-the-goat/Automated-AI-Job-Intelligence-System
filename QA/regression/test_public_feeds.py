@@ -109,3 +109,31 @@ def test_remote_first_jobs_keeps_specialists_and_levels_without_relaxing_profile
     senior = apply_pipeline_filters(recent.copy(), experience_level="senior", preserve_postings=True)
     assert "Senior Firmware Engineer" not in set(entry.title)
     assert set(senior.title) == set(titles)
+
+
+def test_specialist_boards_require_exact_requisitions_and_obey_each_profile_window():
+    from pipeline.core_search import board_openings, employer_boards, SPECIALIST_BOARDS
+    from pipeline.retrieval import employer_windows
+    from pandas import DataFrame
+
+    registered = {key for _, key, _ in employer_boards()}
+    assert set(SPECIALIST_BOARDS) <= registered
+    role = dict(title="Junior Firmware Engineer", location="London", company="Example",
+                description=BODY, description_completeness="full",
+                date_posted=(NOW - timedelta(hours=48)).isoformat())
+    base = "https://job-boards.greenhouse.io/graphcore/jobs/123"
+    rows = board_openings("graphcore", [
+        dict(role, job_url=base), dict(role, job_url=base+"?gh_jid=456"),
+        dict(role, job_url=base.replace("graphcore", "unrelated")),
+        dict(role, job_url=base+"1", date_posted="bad")])
+    game = "https://job-boards.eu.greenhouse.io/tripledotstudios/jobs/12"
+    rows.extend(board_openings("tripledotstudios", [
+        dict(role, title="Unity Game Developer", job_url=game, date_posted=NOW.isoformat())]))
+    rows.append(dict(role, source="ats_canonical", job_url="https://example.org/jobs/1"))
+    raw = DataFrame(rows)
+    short = employer_windows(raw, 24, filter_api_jobs)
+    long = employer_windows(raw, 72, filter_api_jobs)
+    assert list(short.job_url) == [game, "https://example.org/jobs/1"]
+    assert list(short.still_hiring) == [False, True]
+    assert list(long.job_url) == [base, game, "https://example.org/jobs/1"]
+    assert "still_hiring" not in raw and "hiring_scope" not in raw

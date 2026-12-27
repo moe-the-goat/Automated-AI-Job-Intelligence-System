@@ -377,6 +377,31 @@ _LEVER_BOARDS = {
     "mujininc": "Mujin",
 }
 
+# Preserve region-specific listings for profiles that can work there. These
+# boards share the employer collector but use the normal per-user age cutoff.
+SPECIALIST_BOARDS = {
+    "graphcore": "Graphcore",
+    "densityai": "DensityAI",
+    "tenstorrent": "Tenstorrent",
+    "scopely": "Scopely",
+    "escapevelocityentertainmentinc": "Escape Velocity Entertainment",
+    "tripledotstudios": "Tripledot Studios",
+}
+
+
+def _specialist_openings(token, rows):
+    from pipeline.core_posting import source_description
+    from pipeline.region_weighting import matches_career_path
+
+    host = "job-boards.eu.greenhouse.io" if token == "tripledotstudios" else "job-boards.greenhouse.io"
+    link = re.compile(rf"https://{re.escape(host)}/{re.escape(token)}/jobs/(\d+)/?(?:\?gh_jid=\1)?")
+    return [row for row in rows if link.fullmatch(row.get("job_url") or "")
+            and row.get("date_posted")
+            and (matches_career_path(row.get("title")) or re.search(
+                r"\b(?:engineer|developer|programmer|scientist|verification|FPGA|ASIC|silicon)\b",
+                row.get("title") or "", re.I))
+            and source_description(row).quality == "source"]
+
 
 def _international_url(token):
     board = re.escape(quote(token, safe=""))
@@ -484,6 +509,7 @@ def employer_boards():
         (fetch_ashby_jobs, "cohere", "Cohere"),
         *((fetch_ashby_jobs, token, name) for token, name in _INTERNATIONAL_BOARDS.items()),
         *((fetch_greenhouse_jobs, token, name) for token, name in _GREENHOUSE_BOARDS.items()),
+        *((fetch_greenhouse_jobs, token, name) for token, name in SPECIALIST_BOARDS.items()),
         *((fetch_lever_jobs, token, name) for token, name in _LEVER_BOARDS.items()),
         *((fetch_careers_jobs, token, name) for token, (name, _) in CAREERS.items()),
     ]
@@ -522,6 +548,8 @@ def board_openings(token, rows):
     scoped = token in _INTERNATIONAL_BOARDS or token in _GREENHOUSE_BOARDS or token in _LEVER_BOARDS
     if scoped:
         rows = _international_openings(token, rows)
+    elif token in SPECIALIST_BOARDS:
+        rows = _specialist_openings(token, rows)
     elif token in {"ElevenLabs", "cohere"}:
         # Ashby uses primary "Remote" or "Middle East" labels alongside
         # narrower secondary locations. Preserve both for eligibility.
