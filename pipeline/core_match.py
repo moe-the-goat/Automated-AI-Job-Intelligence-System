@@ -5,6 +5,8 @@ import re
 from datetime import date
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from pipeline.countries import COUNTRIES
+
 
 _MISSING = {"", "nan", "none", "null", "<na>", "n/a", "nat"}
 # The board cap, pre-ranking pass and older-role rotation must agree on
@@ -214,7 +216,24 @@ def listing_key(row):
     return posting_key(url + ("&" if "?" in url else "?") + "ja_role=" + digest)
 
 
+_COMPLEX_NAMES = {
+    name.lower(): name.lower().replace("st. ", "saint ").replace("u.s. ", "us ")
+    .replace(" (keeling)", "").replace(" (islas malvinas)", "").replace(" (burma)", "")
+    for name in COUNTRIES.values() if "." in name or "(" in name
+}
+_COMPLEX_NAMES.update({name.replace(" & ", " and "): name for name in
+                       (_COMPLEX_NAMES.get(n.lower(), n.lower()) for n in COUNTRIES.values()) if " & " in name})
+_COMPLEX_PATTERN = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, _COMPLEX_NAMES)) + r")(?!\w)", re.I)
+
+
+def _country_labels(value):
+    # Keep punctuation in official display names from terminating a restriction
+    # or splitting a single country into multiple hiring areas.
+    return _COMPLEX_PATTERN.sub(lambda match: _COMPLEX_NAMES[match[0].lower()], value)
+
+
 def _scope_names(value):
+    value = _country_labels(value)
     value = re.sub(r"\b(?:fully\s+)?remote\b|\b(?:the|only)\b", "", value.lower())
     return {_ALIASES.get(part, part) for item in re.split(r"[,;/|()]|\s+(?:or|and)\s+", value)
             if (part := item.strip(" -–—:"))}
@@ -356,7 +375,8 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
     state, note, route = _location_policy(row, description, home_country)
     body = text(row.get("description") if description is None else description)
     if home_country == "Unspecified" and not _CLOSED.search(body):
-        if (state != "eligible" or route != "remote"
+        if (state != "eligible" or route != "remote" or _NO_HIRING.search(_country_labels(body))
+                or re.search(r"\b(?:cannot|can't|can’t|do not) (?:hire|employ)\b", body, re.I)
                 or re.search(r"\b(?:except|excludes?|excluding|authorization|authorisation|"
                              r"citizenship|residents only|based in|must live)\b", body, re.I)):
             return "unknown", "Set your country to check this workplace and hiring area.", ""
@@ -387,13 +407,14 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
 
 
 def _location_policy(row, description, home_country):
-    home = _ALIASES.get(home_country.lower(), home_country.lower())
-    location = text(row.get("location"))
+    home = _country_labels(home_country).lower()
+    home = _ALIASES.get(home, home)
+    location = _country_labels(text(row.get("location")))
     if re.fullmatch(r"(?:palestine|local)\s*/\s*remote", location, re.I) and not text(row.get("hiring_scope")):
         location = ""
     scope = text(row.get("hiring_scope"))
     title = text(row.get("title"))
-    body = text(row.get("description") if description is None else description)
+    body = _country_labels(text(row.get("description") if description is None else description))
     if (text(row.get("source")) in {"careers_summary", "careers_page"}
             and row.get("description_quality") != "verified" and row.get("employer_dialog") is not True):
         return "unknown", "The employer careers page needs a check for this role's full requirements.", ""

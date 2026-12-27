@@ -52,3 +52,15 @@ def test_region_is_neither_exclusion_nor_proof_and_preserves_explicit_limits():
     assert classify_posting_location(dict(location="Remote", hiring_scope="Turkey"), "", "Türkiye")[0] == "eligible"
     for body in ("You must be legally authorized to work in Canada.", "Work authorization is required."):
         assert classify_posting_location(dict(location="Toronto, Canada"), body, "Canada")[0] == "unknown"
+
+
+def test_each_selectable_country_respects_explicit_hiring_lists_and_denials():
+    from pipeline.countries import COUNTRIES
+    for country in COUNTRIES.values():
+        role = dict(location="Remote", hiring_scope=country)
+        assert classify_posting_location(role, "", country)[0] == "eligible", country
+        assert classify_posting_location(role, "", "Unspecified")[0] == "unknown", country
+        denial = f"We cannot hire in {country}."
+        role["hiring_scope"] = "Worldwide"
+        assert classify_posting_location(role, denial, country)[0] == "excluded", country
+        assert classify_posting_location(role, denial, "Unspecified")[0] == "unknown", country
