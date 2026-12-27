@@ -40,7 +40,7 @@ class Database:
 class Query:
     """Translate the worker's small query surface to SQL on synthetic tables."""
     def __init__(self, db, name):
-        assert name in ("search_learning_runs","preferences","feedback","job_results")
+        assert name in ("search_learning_runs","preferences","feedback","job_results","learning_seed_candidates")
         self.db, self.name = db,name
         self.args, self.conditions, self.sort, self.cap = [], [], "", ""
 
@@ -314,7 +314,33 @@ def controls(db,users):
     assert reset["preference_note"]==user["preference_note"]
     print("Switch, stale work, reset and feedback passed")
 
+def historical_start(db):
+    """Only synthetic accounts assigned the original revision may use old results."""
+    user = profile(db,0)
+    uid = user["user_id"]
+    db.sql("""insert into learning_seed_owners(user_id,revision,cutoff)
+              select user_id,learning_revision,learning_changed_at from preferences where user_id=$1""",uid)
+    for i in range(3):
+        run = db.sql("""insert into runs(user_id,status,ai_evaluated,started_at)
+                        values($1,'success',1,now()-interval '5 days') returning id""",uid)[0]["id"]
+        db.sql("""insert into job_results(user_id,run_id,title,company,job_url,ai_evaluated,is_valid,
+                   match_percentage,tech_fit,experience_fit,logistics_fit,description_excerpt,location,ai_verdict)
+                  values($1,$2,'Backend Engineer',$3,$4,true,true,85,90,85,100,
+                         repeat('Build and maintain Python services. ',5),'Remote',
+                         'The posting advertises worldwide remote work.')""",
+               uid,run,f"Past {i}",f"https://example.org/past/{i}")
+    assert len(delivery(db,user,0))==2
+    history = db.sql("select signals from search_learning_runs where user_id=$1",uid)
+    assert len(history)==1 and history[0]["signals"]["trial"]["mode"]=="historical"
+    assert history[0]["signals"]["trial"]["approved"]==1
+    db.sql("update preferences set learning_revision=gen_random_uuid() where user_id=$1",uid,owner=uid)
+    assert not db.sql("select * from learning_seed_candidates where user_id=$1",uid)
+    assert len(db.sql("select job_url from job_results",owner=uid))==5
+    print("Historical trial delivered, reset isolated and previous results preserved",flush=True)
+
+
 def main(db):
+    historical_start(db)
     users = [profile(db,i) for i in range(9)]
     turns = simulate(db,users,90)
     print("Cycles",sum(map(len,turns)),"trials",sum("term" in t for history in turns for t in history))

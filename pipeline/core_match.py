@@ -345,6 +345,9 @@ def _listed_hiring_countries(body):
     return set.intersection(*lists) if lists else None
 
 
+MISSING_LOCATION = ("unknown", "The posting does not establish where this applicant can work.", "")
+
+
 def classify_posting_location(row, description=None, home_country="Palestine"):
     """Return the eligibility state, evidence note, and evidenced hiring route."""
     state, note, route = _location_policy(row, description, home_country)
@@ -603,7 +606,7 @@ def _location_policy(row, description, home_country):
                 "from the same employer includes Palestine. Verify this vacancy's hiring area.", "regional")
     if sponsorship:
         return "international", "The posting welcomes international applicants or offers visa sponsorship. Check the relocation terms.", "international"
-    return "unknown", "The posting does not establish where this applicant can work.", ""
+    return MISSING_LOCATION
 
 
 def posting_eligibility(row, description=None, home_country="Palestine"):

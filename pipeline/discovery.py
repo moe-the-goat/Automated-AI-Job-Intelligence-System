@@ -108,14 +108,20 @@ def _market(option):
             search.get("country_indeed"),search.get("hours_old"))
 
 
-def _paths(term):
+def term_paths(term):
     from pipeline.region_weighting import PATH_LABELS, matches_career_path
     return {path for path in PATH_LABELS if matches_career_path(term, [path])}
 
 
-def plan(history, options, weights, level, *, available=None, outcomes=None):
+def available_template(search, site, q, available):
+    return (search.get("origin")=="auto" and site in {"indeed","linkedin"}
+            and (available is None or bool(available.get(q))))
+
+
+def plan(history, options, weights, level, *, available=None, outcomes=None, seed_terms=()):
     """Most recent first. Rotate trials and keep a winner only while it adds new leads."""
-    if len(history) < WARMUP:
+    early = len(history) < WARMUP
+    if early and not seed_terms:
         return None
     existing = {" ".join(s["search_term"].casefold().split()) for s,_ in options.values()}
     employers, vacancies = defaultdict(set), defaultdict(set)
@@ -136,22 +142,20 @@ def plan(history, options, weights, level, *, available=None, outcomes=None):
                 trials[market,trial["term"]].append((age,trial.get("approved",0)))
     choices = []
     for q, (search,site) in options.items():
-        if available is not None and not available.get(q):
-            continue
-        if search.get("origin") != "auto" or site not in {"indeed","linkedin"}:
+        if not available_template(search,site,q,available):
             continue
         stats = [r["queries"][q] for r in history if q in r.get("queries",{})]
         healthy = [s for s in stats if s[0]]
-        if len(healthy) < 3:
+        if not early and len(healthy) < 3:
             continue
-        yield_rate = sum(s[2] for s in healthy)/sum(s[0] for s in healthy)
+        yield_rate = sum(s[2] for s in healthy)/sum(s[0] for s in healthy) if healthy else 0
         if yield_rate >= .1:
             continue
-        paths = _paths(search["search_term"])
-        for term, firms in employers.items():
-            if paths and paths.isdisjoint(_paths(term)):
+        paths = term_paths(search["search_term"])
+        for term in seed_terms if early else employers:
+            if paths and paths.isdisjoint(term_paths(term)):
                 continue
-            if (len(firms)<2 or len(vacancies[term])<3 or term in existing
+            if ((not early and (len(employers[term])<2 or len(vacancies[term])<3)) or term in existing
                     or phrase(term,level)!=term or weights.get(term,0)<0):
                 continue
             base = term.partition(" ")[2] if term.split()[0] in _SPECIALTIES else ""
@@ -159,6 +163,13 @@ def plan(history, options, weights, level, *, available=None, outcomes=None):
             if feedback < 0:
                 continue
             tests = trials[_market(options[q]),term]
+            if early:
+                # Limited exploration only. Never treat missing query data as poor yield.
+                if tests and tests[0][1]==0:
+                    continue
+                priority = (feedback, not tests, -len(term))
+                choices.append((priority,q,term,"historical"))
+                continue
             recent = [hits for _,hits in tests[:3]]
             if len(recent)>=2 and not any(recent[:2]) and tests[0][0]<10:
                 continue
