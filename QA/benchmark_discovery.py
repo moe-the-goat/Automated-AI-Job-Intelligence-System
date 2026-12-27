@@ -56,7 +56,7 @@ def benchmark():
         learning.complete(session,db,100,scored,scored,scored)
         elapsed = 1000*(perf_counter()-start)
         assert board.call_count==1 and session.signals["trial"]["approved"]==3
-        assert db.calls==7
+        assert db.calls==8
         assert len(json.dumps(session.signals).encode())<65536
         return elapsed
 

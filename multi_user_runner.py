@@ -483,6 +483,24 @@ def _run_ai_loop(df, cv_text, *,
     return out
 
 
+def _guarded_board(board, retry, **options):
+    """Share board cooldowns between saved searches and optional trials."""
+    site, = options["site_name"]
+    if retry.get(site, 0) > time.monotonic():
+        return pd.DataFrame()
+    if board is None:
+        from jobspy import scrape_jobs as board
+    try:
+        return board(**options)
+    except Exception as exc:
+        response = getattr(exc, "response", None)
+        if getattr(response, "status_code", None) in (403, 429, 503):
+            from pipeline.core_posting import _retry_seconds
+            delay = _retry_seconds(response.headers.get("Retry-After") or 300)
+            retry[site] = time.monotonic() + delay
+        raise
+
+
 def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
     """Run all search sources for one user, return a combined raw DataFrame.
 
@@ -514,10 +532,8 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
         # site's results. Keep the requested per-site cap and never retry
         # an already successful site after an unrelated failure.
         for site in dict.fromkeys(sites):
-            if api_cache.discovery_retry.get(site, 0) > time.monotonic():
-                continue
             try:
-                jobs = scrape_jobs(**{**options, "site_name": [site],
+                jobs = _guarded_board(scrape_jobs, api_cache.discovery_retry, **{**options, "site_name": [site],
                                      "country_indeed": options["country_indeed"] if site == "indeed" else "USA"})
                 if not jobs.empty and "site" in jobs.columns:
                     jobs = jobs.copy()
@@ -527,11 +543,6 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
                 if user_row.get("_learning_sources") is not None:
                     search_learning.capture(user_row, search, site, jobs)
             except Exception as exc:
-                response = getattr(exc, "response", None)
-                if getattr(response, "status_code", None) in (403, 429, 503):
-                    from pipeline.core_posting import _retry_seconds
-                    delay = _retry_seconds(response.headers.get("Retry-After") or 300)
-                    api_cache.discovery_retry[site] = time.monotonic() + delay
                 logger.warning("JobSpy %s unavailable (%s).", site, type(exc).__name__)
 
     # 2) Shared public APIs (cached across users this tick)
@@ -1504,7 +1515,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 global_jobs = prefer_requisitions(global_jobs, local_jobs)
             if not dry_run and not resume and search_learning.active(user):
                 global_jobs, trial = search_learning.expand(
-                    client, user, run_id, global_jobs, local_jobs, tracker, _prepare_candidates)
+                    client, user, run_id, global_jobs, local_jobs, tracker, _prepare_candidates,
+                    board=lambda **opts: _guarded_board(None, api_cache.discovery_retry, **opts))
             stats["scraped"] = int(len(global_jobs) + len(local_jobs))
             if global_jobs.empty and local_jobs.empty:
                 logger.info("User %s: no jobs scraped this tick.", user_id)
@@ -1512,7 +1524,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                     work.begin_delivery()
                 if not dry_run:
                     _finalize_run(client, run_id, status="success", **stats)
-                    search_learning.diagnostics(client, user, run_id)
+                    search_learning.diagnostics(client, user, run_id, prior=trial)
                     tracker.save()
                 return
 
@@ -1543,7 +1555,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                     work.begin_delivery()
                 if not dry_run:
                     _finalize_run(client, run_id, status="success", **stats)
-                    search_learning.diagnostics(client, user, run_id)
+                    search_learning.diagnostics(client, user, run_id, prior=trial)
                     tracker.save()
                 return
             combined = _prepare_candidates(
@@ -1574,7 +1586,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                     if resume:
                         work.begin_delivery()
                     _finalize_run(client, run_id, status="success", **stats)
-                    search_learning.diagnostics(client, user, run_id)
+                    search_learning.diagnostics(client, user, run_id, prior=trial)
                     save_turn(client, user_id, run_id, admitted)
                 return
 
@@ -1650,7 +1662,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                     work.begin_delivery()
                 if not dry_run:
                     _finalize_run(client, run_id, status="success", **stats)
-                    search_learning.diagnostics(client, user, run_id)
+                    search_learning.diagnostics(client, user, run_id, prior=trial)
                     save_turn(client, user_id, run_id, admitted)
                     tracker.save()
                 return
@@ -1820,7 +1832,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 and email_status != "failed"):
             search_learning.complete(learning, client, run_id, scored, valid_top, digest)
         elif (not learning and email_status != "failed" and not scored["evaluation_failed"].any()):
-            search_learning.diagnostics(client,user,run_id)
+            search_learning.diagnostics(client,user,run_id,prior=trial)
 
     except review_work.LostLease:
         logger.warning("Review lease expired. Leaving delivery to the current owner.")

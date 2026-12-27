@@ -13,7 +13,7 @@ from pipeline.funnel import source
 from pipeline.learning_cost import execute, measured
 from pipeline import discovery
 
-WARMUP = 10
+WARMUP = discovery.WARMUP
 FIELDS = ("search_learning_enabled", "learning_revision", "learning_changed_at", "learning_window_days")
 logger = logging.getLogger(__name__)
 MAX_MOVES = 3
@@ -210,6 +210,8 @@ def _history(client, user, session):
     if len({r["run_id"] for r in records}) != len(records):
         raise ValueError('Invalid learning history')
     for r in records:
+        if r.get("healthy") is False:
+            continue
         data = r["signals"]
         if (r["user_id"] != session.uid or r["revision"] != session.revision
                 or data["scope"] != session.scope or not 1 <= len(data["hits"]) <= 100
@@ -231,7 +233,7 @@ def expand(client, user, run_id, ordinary, local, tracker, prepare_candidates, *
     """Return an unchanged pool on any uncertainty. Never call a verdict provider."""
     import pandas as pd
     baseline = ordinary, None
-    if not active(user) or not user.get("_learning_returns"):
+    if not active(user) or user.get("_learning_sources") is None or not user.get("_learning_returns"):
         return baseline
     try:
         session = Learning(user)
@@ -273,7 +275,18 @@ def _experiment(session, client, user, tracker, prepare_candidates, board):
     reactions = execute(client.table("feedback").select("user_id,title,job_url,company,feedback_type")
                         .eq("user_id",session.uid).order("submitted_at",desc=True).limit(200))
     weights, denied = discovery.preferences(reactions,session.uid,session.level)
-    decision = discovery.plan(session.history,session.options,weights,session.level,available=session.returns)
+    # Sparse days can have a completed trial but no ordinary hits. They count
+    # for rollback, never for warmup, ranking or positive title evidence.
+    since = (datetime.now(timezone.utc) - timedelta(days=user["learning_window_days"])).isoformat()
+    outcomes = execute(client.table("search_learning_runs")
+                       .select("run_id,user_id,revision,healthy,trial:signals->trial")
+                       .eq("user_id",session.uid).eq("revision",session.revision)
+                       .gte("created_at",since).order("created_at",desc=True).limit(30))
+    if (len({r["run_id"] for r in outcomes}) != len(outcomes)
+            or any(r["user_id"] != session.uid or r["revision"] != session.revision for r in outcomes)):
+        raise ValueError("Invalid discovery outcomes")
+    decision = discovery.plan(session.history,session.options,weights,session.level,
+                              available=session.returns,outcomes=outcomes)
     if not decision:
         return
     q,term,mode = decision
@@ -321,11 +334,15 @@ def prepare(client, user, candidates, matches, *, reposts=(), prior=None):
 
 
 @measured
-def diagnostics(client, user, run_id):
+def diagnostics(client, user, run_id, *, prior=None):
     if not active(user) or user.get("_learning_sources") is None:
         return
     try:
         session = Learning(user)
+        if prior and prior.uid == session.uid and prior.revision == session.revision:
+            trial = prior.signals.get("trial")
+            if trial and not trial["added"]:
+                session.signals["trial"] = trial
         session.signals["queries"] = discovery.summarize(session.options,session.returns,set())
         session.signals["unavailable"] = sorted(session.options.keys()-session.returns.keys())
         session.save(client,run_id,healthy=False)

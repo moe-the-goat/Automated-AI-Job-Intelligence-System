@@ -104,6 +104,15 @@ def test_live_adapter_contract_with_fake_board_and_strict_screening():
         assert opts["search_term"]=="backend engineer"
         assert "PostgreSQL" not in str(opts) and "owner" not in str(opts)
         assert explore(*args,excluded={base["job_url"]}) == []
+        direct = "https://jobs.lever.co/team/11111111-2222-3333-4444-555555555555"
+        board.return_value = pd.DataFrame([dict(base,job_url_direct=direct)])
+        tracker.is_seen.side_effect = lambda url: url == direct
+        assert explore(*args,excluded=set()) == []
+        tracker.is_seen.side_effect = None
+        assert explore(*args,excluded={direct}) == []
+        assert explore(*args,excluded=set())[0]["job_url_direct"] == direct
+        board.return_value = pd.DataFrame([dict(base,company="Denied"),base])
+        assert all(row["company"]=="Team" for row in explore(*args,excluded=set()))
         tracker.is_seen.return_value = True
         assert explore(*args,excluded=set()) == []
         network.assert_not_called()
@@ -125,10 +134,12 @@ def test_complete_run_learns_then_adds_only_one_isolated_trial():
 
     class DB:
         def table(self,name):
-            self.name, self.payload = name, None
+            self.name, self.payload, self.projection = name, None, ""
             return self
 
         def select(self,*args,**kwargs):
+            if args and "trial:signals" in str(args[0]):
+                self.projection = "trial"
             return self
 
         eq = gte = order = limit = select
@@ -141,6 +152,8 @@ def test_complete_run_learns_then_adds_only_one_isolated_trial():
             if self.payload:
                 history.insert(0,self.payload)
                 return SimpleNamespace(data=[])
+            if self.projection:
+                return SimpleNamespace(data=[dict(r,trial=r["signals"].get("trial")) for r in history])
             return SimpleNamespace(data={"preferences":[user],"feedback":[],"search_learning_runs":history,
                                          "runs":[{"status":"success","email_status":"sent"}]}[self.name])
 
@@ -162,6 +175,19 @@ def test_complete_run_learns_then_adds_only_one_isolated_trial():
     assert outcome["digest"]==0 and "indeed.com" not in str(outcome)
     assert list(history[0]["signals"]["queries"].values())==[[1,0,0]]
     assert len(history[0]["signals"]["hits"])==1
+    for i in range(2):
+        signals = deepcopy(history[0]["signals"])
+        signals.update(hits=[],titles=[])
+        signals["trial"]["approved"] = 0
+        history.insert(0,dict(history[0],signals=signals,healthy=False,run_id=80+i))
+    for row in history:
+        row["signals"]["titles"] = [t for t in row["signals"]["titles"] if t[0]==outcome["term"]]
+    unchanged, prior = expand(db,current,12,pool,pd.DataFrame(),tracker,_prepare_candidates,board=board)
+    assert unchanged is pool and board.call_count==1 and len(prior.history)==11
+    del history[:2]
+    broken = dict(current,_learning_sources=None)
+    assert expand(db,broken,12,pool,pd.DataFrame(),tracker,_prepare_candidates,board=board)[0] is pool
+    assert board.call_count==1
     board.side_effect = TimeoutError()
     original, _ = expand(db,current,12,pool,pd.DataFrame(),tracker,_prepare_candidates,board=board)
     assert original is pool and board.call_count==2
@@ -204,6 +230,11 @@ def test_query_failure_is_unknown_and_diagnostics_do_not_advance_warmup():
     assert not row["healthy"]
     assert list(row["signals"]["queries"].values()) == [[0,0,0]]
     assert len(row["signals"]["unavailable"])==1
+    prior = Mock(uid=user["user_id"],revision=user["learning_revision"],
+                 signals={"trial":{"term":"backend engineer","query":"q","added":0}})
+    diagnostics(db,user,2,prior=prior)
+    sparse = db.table.return_value.insert.call_args.args[0]
+    assert not sparse["healthy"] and sparse["signals"]["trial"] == prior.signals["trial"]
     db.reset_mock()
     diagnostics(db,dict(user,search_learning_enabled=False),2)
     db.table.assert_not_called()
@@ -270,3 +301,22 @@ def test_embedding_growth_is_bounded_after_both_pools_pass_filters():
         assert result.posting_key.tolist()[:original]==list(range(original))
         assert trial.signals["trial"]["admitted"]==extra
         assert limit_new(frame,None) is frame
+
+
+def test_trials_respect_the_search_discipline_and_shared_throttling():
+    options = {"a":(dict(SEARCH,search_term="QA Engineer"),"indeed")}
+    assert plan(observations(),options,{},"entry") is None
+    from multi_user_runner import _guarded_board
+    from types import SimpleNamespace
+    retry = {}
+    error = RuntimeError("rate limited")
+    error.response = SimpleNamespace(status_code=429,headers={"Retry-After":"60"})
+    board = Mock(side_effect=error)
+    with patch("time.monotonic",return_value=100):
+        try:
+            _guarded_board(board,retry,site_name=["indeed"])
+        except RuntimeError:
+            pass
+        assert retry["indeed"]>100
+        assert _guarded_board(board,retry,site_name=["indeed"]).empty
+        assert board.call_count==1

@@ -6,6 +6,8 @@ import re
 from pipeline.core_match import posting_key, text
 from pipeline.cv_evidence import skills
 
+WARMUP = 10
+
 # Only combinations of public occupational vocabulary may leave the worker.
 # Neither free-form title substrings nor feedback, CV text or notes are sent.
 _WORDS = set("""software developer development engineer engineering programmer analyst scientist
@@ -106,23 +108,32 @@ def _market(option):
             search.get("country_indeed"),search.get("hours_old"))
 
 
-def plan(history, options, weights, level, *, available=None):
+def _paths(term):
+    from pipeline.region_weighting import PATH_LABELS, matches_career_path
+    return {path for path in PATH_LABELS if matches_career_path(term, [path])}
+
+
+def plan(history, options, weights, level, *, available=None, outcomes=None):
     """Most recent first. Rotate trials and keep a winner only while it adds new leads."""
-    if len(history) < 10:
+    if len(history) < WARMUP:
         return None
     existing = {" ".join(s["search_term"].casefold().split()) for s,_ in options.values()}
     employers, vacancies = defaultdict(set), defaultdict(set)
     trials = defaultdict(list)
-    for n, row in enumerate(history):
+    for row in history:
         for term, vacancy, employer in row.get("titles", []):
             employers[term].add(employer)
             vacancies[term].add(vacancy)
+    qualifying = 0
+    for row in history if outcomes is None else outcomes:
+        age = qualifying
+        qualifying += int(row.get("healthy", True))
         trial = row.get("trial")
         if trial and trial["query"] in options:
             market = _market(options[trial["query"]])
             # A missing verdict (e.g. retry budget exhausted) is not a rejection.
             if trial.get("evaluated") or not trial["added"]:
-                trials[market,trial["term"]].append((n,trial.get("approved",0)))
+                trials[market,trial["term"]].append((age,trial.get("approved",0)))
     choices = []
     for q, (search,site) in options.items():
         if available is not None and not available.get(q):
@@ -136,7 +147,10 @@ def plan(history, options, weights, level, *, available=None):
         yield_rate = sum(s[2] for s in healthy)/sum(s[0] for s in healthy)
         if yield_rate >= .1:
             continue
+        paths = _paths(search["search_term"])
         for term, firms in employers.items():
+            if paths and paths.isdisjoint(_paths(term)):
+                continue
             if (len(firms)<2 or len(vacancies[term])<3 or term in existing
                     or phrase(term,level)!=term or weights.get(term,0)<0):
                 continue
@@ -190,6 +204,7 @@ def explore(learner, user, template, site, term, tracker, blocked, prepare_candi
                    else r"https://(?:www\.)?linkedin\.com/jobs/view/(?:[^/?#]+-)?(\d+)/?(?:\?.*)?")
         records = []
         recognized = False
+        aliases = set()
         for row in jobs.head(limit).to_dict("records"):
             match = re.fullmatch(pattern,text(row.get("job_url")))
             if not match or row.get("site")!=site:
@@ -202,16 +217,24 @@ def explore(learner, user, template, site, term, tracker, blocked, prepare_candi
                 continue
             url = ("https://www.indeed.com/viewjob?jk=" if site=="indeed"
                    else "https://www.linkedin.com/jobs/view/")+match[1]
-            if url in excluded or posting_key(url) in excluded:
+            direct = text(row.get("job_url_direct"))
+            keys = {posting_key(url), posting_key(direct)} - {""}
+            if (not keys.isdisjoint(excluded) or not keys.isdisjoint(aliases)
+                    or url in excluded or (direct and direct in excluded)
+                    or (direct and tracker is not None and tracker.is_seen(direct))):
                 continue
             if template.get("is_remote",True) and row.get("is_remote") is not True:
                 continue
-            row.update(job_url=url,job_url_direct="",origin="global",description_completeness="full",
+            # Each canonical URL must map back to exactly one screened record.
+            aliases.update(keys)
+            row.update(job_url=url,job_url_direct=direct,origin="global",description_completeness="full",
                        expires=(stamp+pd.Timedelta(hours=hours)).isoformat())
             records.append(row)
         if not records:
             return [] if recognized else None
-        frame = apply_pipeline_filters(pd.DataFrame(records), tracker=tracker, experience_level=level,
+        # Only the ordinary pipeline may probe alternate links under its shared budget.
+        screening = pd.DataFrame(records).assign(job_url_direct="")
+        frame = apply_pipeline_filters(screening, tracker=tracker, experience_level=level,
                                        preserve_postings=True)
         frame = prepare_candidates(frame,dict(user,search_queries=[template]),level,blocked_companies=blocked)
         if frame.empty:

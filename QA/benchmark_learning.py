@@ -36,6 +36,10 @@ class Replay:
         return self
 
     def select(self, *args, **kwargs):
+        if args and isinstance(args[0], str) and "trial:signals->trial" in args[0]:
+            self.response = encode([dict(run_id=r["run_id"],user_id=r["user_id"],revision=r["revision"],
+                                         healthy=r.get("healthy",True),trial=r["signals"].get("trial"))
+                                    for r in json.loads(self.response)])
         return self
 
     eq = gte = order = limit = select
