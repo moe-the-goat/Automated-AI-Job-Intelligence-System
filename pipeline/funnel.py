@@ -32,6 +32,14 @@ class Funnel:
         for row in frame.to_dict("records"):
             self.counts[source(row)][name] += 1
 
+    def summary(self):
+        totals = Counter()
+        for counts in self.counts.values():
+            totals.update(counts)
+        return dict(deferred=totals["deferred"], dashboard_only=totals["dashboard_only"],
+                    unscored=max(0, totals["ranked"] - totals["scored"]),
+                    gap_evidence=totals["gap_evidence"])
+
     def outcomes(self, scored, unique, digest):
         """One terminal disposition per selected observation. No quotes or identifiers."""
         remaining = Counter(unique["posting_key"])

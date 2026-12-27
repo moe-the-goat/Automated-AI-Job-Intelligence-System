@@ -177,7 +177,7 @@ INCLUDE_LOCAL_SOURCES = True
 class _ApiCache:
     def __init__(self, client=None):
         from pipeline.core_posting import ProbeBudget
-        self.probe_budget = ProbeBudget()
+        self.probe_budget = ProbeBudget(client if not preview.get() else None)
         self.discovery_retry = {}
         self.feed_segments = ()
         self.client = client
@@ -968,7 +968,7 @@ def _finalize_run(client, run_id: int, *,
                   ai_evaluated: int = 0, approved: int = 0,
                   lower_ranked: int = 0, error: Optional[str] = None,
                   email_status: Optional[str] = None,
-                  email_error: Optional[str] = None):
+                  email_error: Optional[str] = None, search_counts=None):
     payload = {
         "status": status,
         "ended_at": datetime.now(timezone.utc).isoformat(),
@@ -985,8 +985,16 @@ def _finalize_run(client, run_id: int, *,
     if email_status is not None:
         payload["email_status"] = email_status
         payload["email_error"] = (email_error or "")[:1000] if email_error else None
+    if search_counts is not None:
+        payload["search_counts"] = search_counts
     try:
-        client.table("runs").update(payload).eq("id", run_id).execute()
+        try:
+            client.table("runs").update(payload).eq("id", run_id).execute()
+        except Exception as exc:
+            if "search_counts" not in payload or not _missing_column(exc, "search_counts"):
+                raise
+            payload.pop("search_counts")
+            client.table("runs").update(payload).eq("id", run_id).execute()
     except Exception as e:
         if email_status is not None and ("email_status" in str(e) or "email_error" in str(e)):
             logger.warning(
@@ -1844,7 +1852,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             save_job_embedding_history(user_id, survivors, client=client)
 
         _finalize_run(client, run_id, status="success", **stats,
-                      email_status=email_status, email_error=email_error)
+                      email_status=email_status, email_error=email_error,
+                      search_counts=None if resume else audit.summary())
         if admitted:
             save_turn(client, user_id, run_id, admitted, scored.loc[scored["verdict_received"], "posting_key"])
         if (learning and stats["ai_evaluated"] and not scored["evaluation_failed"].any()
@@ -2020,7 +2029,7 @@ def main(argv: Optional[list] = None) -> int:
     if not users:
         return 0
 
-    api_cache = _ApiCache(client)
+    api_cache = _ApiCache(None if args.dry_run else client)
     from pipeline.core_search import search_segments
     api_cache.feed_segments = search_segments(users)
     # Shared local-market jobs: loaded from the collect-local artifact when sharded

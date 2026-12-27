@@ -38,3 +38,19 @@ def test_retry_window_cannot_shorten_an_existing_pause():
         budget.pause("https://indeed.com", "600")
         budget.pause("https://www.indeed.com", "10")
         assert budget.delay("https://indeed.com") == 600
+
+
+def test_remote_pause_and_failed_ledger_prevent_external_requests():
+    client = Mock()
+    budget = core_posting.ProbeBudget(client)
+    client.rpc.return_value.execute.return_value.data = 120
+    counts = {}
+    from collections import Counter
+    counts = Counter()
+    with patch("requests.get") as read, core_posting.observe_fetches(counts, budget):
+        assert not core_posting._read_public("https://indeed.com/jobs")[0]
+        client.rpc.side_effect = TimeoutError()
+        assert not core_posting._read_public("https://jobs.lever.co/test")[0]
+        read.assert_not_called()
+    assert counts["ledger_unavailable"] == 1
+    assert counts["cooldown_skipped"] == 2

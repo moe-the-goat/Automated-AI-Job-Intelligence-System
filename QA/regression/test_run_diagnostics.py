@@ -22,5 +22,6 @@ def test_multi_blocked_lead_counted_once_without_excerpts():
                                review_lead=True, logistics_fit=0, has_cv_evidence=False)] * 2)
     audit = Funnel()
     audit.outcomes(frame, frame.head(1), frame.head(0))
+    assert audit.summary() == dict(deferred=0, dashboard_only=1, unscored=0, gap_evidence=1)
     assert audit.counts["board"] == dict(out_duplicate=1, out_review=1, gap_evidence=1,
                                          gap_location=1, dashboard_only=1)
