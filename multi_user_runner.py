@@ -37,6 +37,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -179,6 +180,7 @@ class _ApiCache:
         from pipeline.core_posting import ProbeBudget
         self.probe_budget = ProbeBudget(client if not preview.get() else None)
         self.discovery_retry = {}
+        self.watch = {}
         self.feed_segments = ()
         self.client = client
         self._cache: dict = {}
@@ -598,6 +600,14 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
         if not filtered.empty:
             all_dfs.append(filtered)
 
+    if user_row.get("followed_boards"):
+        from pipeline.board_watch import watched_jobs
+        from pipeline.core_search import employer_boards
+        monitored = {(fetch, name.casefold()) for fetch, name, _ in employer_boards()}
+        watched = watched_jobs(user_row, api_cache, monitored)
+        if not watched.empty:
+            all_dfs.append(watched)
+
     # 3) YC Work at a Startup — only if Gemini key is set
     yc_key = os.environ.get("GEMINI_API_KEY", "")
     if yc_key and not sample_preview():
@@ -658,6 +668,16 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
         if unrelated_task(row["title"], user.get("cv_text") or "", paths):
             continue
         row["company"] = posting_text(row.get("company"))
+        channel = posting_text(row.get("source"))
+        if blocked_companies and channel in {"ats_discovery_clera", "followed_board"}:
+            # An agency can conceal its client. A tenant ID is not a verified
+            # legal company name either. Never bypass a user's manual block.
+            if channel == "ats_discovery_clera":
+                continue
+            def slug(name):
+                return re.sub(r"[\W_]", "", name.casefold())
+            if any(slug(name) == slug(row["company"]) for name in blocked_companies):
+                continue
         if " ".join(row["company"].casefold().split()) in blocked_companies:
             continue
         job_type = "internship" if is_internship(row) else posting_text(row.get("job_type"))
@@ -678,6 +698,11 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
         viable, _ = quick_viability_check(row, experience_level=experience_level, legacy_geo=False)
         if viable and not mandatory_mismatch(row, body, user.get("cv_text") or ""):
             row.update(shortlist_metadata(row, paths, body))
+            if channel.startswith("ats_discovery_") or channel == "followed_board":
+                from pipeline.core_match import experience_gap
+                if (not row["path_fit"] or not row["type_fit"] or not row["has_location_evidence"]
+                        or experience_gap(body, experience_level, user.get("cv_text") or "")):
+                    continue
             records.append(row)
     if not records:
         return combined.iloc[0:0].copy()
@@ -804,7 +829,12 @@ def _load_due_users(client, *, only_user_id: Optional[str] = None, skip_due_chec
             try:
                 columns = ", ".join((_ext_cols, *_MOBILITY, *search_learning.FIELDS))
                 try:
-                    resp = _run_pref_query(columns + ", home_country")
+                    try:
+                        resp = _run_pref_query(columns + ", home_country, followed_boards")
+                    except Exception as exc:
+                        if not _missing_column(exc, "followed_boards"):
+                            raise
+                        resp = _run_pref_query(columns + ", home_country")
                 except Exception as exc:
                     if not _missing_column(exc, "home_country"):
                         raise
@@ -898,6 +928,7 @@ def _load_due_users(client, *, only_user_id: Optional[str] = None, skip_due_chec
             "paths": (row.get("paths") if isinstance(row.get("paths"), list) else []),
             **{key: row.get(key) for key in _MOBILITY},
             **residence(row),
+            "followed_boards": row.get("followed_boards") or [],
             **{key: row.get(key) for key in search_learning.FIELDS},
             "search_queries": searches,
             # The scheduled time that made this user due — used as the ANCHOR for
@@ -1623,6 +1654,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                                       description_cache, audit, limit=probe_limit, tracker=tracker,
                                       budget=getattr(api_cache, 'probe_budget', None))
             combined = search_learning.limit_new(combined, trial)
+            from pipeline.board_watch import protect_direct_roles
+            combined = protect_direct_roles(combined, top_n + WILDCARD_COUNT)
             logger.info("Source quality before ranking: %s", dict(audit.counts))
             stats["filtered"] = int(len(combined))
             if combined.empty:

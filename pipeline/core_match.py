@@ -1158,6 +1158,12 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
     if not pay or _normalized(pay) not in _normalized(posting_excerpt):
         result["compensation"] = "Not stated"
     result["eligibility_note"] = location_note
+    if text(row.get("source")) == "ats_discovery_clera":
+        location_note = "Recruiting agency listing. Verify the end employer and the advertised sponsorship."
+        result["eligibility_note"] = location_note
+        result["logistics_fit"] = 0
+        state = "unknown" if state != "excluded" else state
+        result["hiring_route"] = ""
     result["gap_note"] = blocker or (
         "The posting requires security clearance or national security vetting. Confirm that you can meet it."
         if clearance else gap or skill_gap or (f'Check this requirement: "{gap_quote}"' if gap_quote else "")

@@ -566,6 +566,14 @@ REMOTE_BOARDS = {
     "PostHog": "PostHog", "polygon-labs": "Polygon Labs",
 }
 
+# These boards also publish region-specific roles without visa sponsorship.
+# Keep their original restrictions for the per-user eligibility check.
+ADDITIONAL_BOARDS = {
+    "Clera": "Clera (recruiting agency)", "legora": "Legora", "weave": "Weave",
+    "openrouter": "OpenRouter", "runpod": "Runpod", "weaviate": "Weaviate",
+}
+ADDITIONAL_GREENHOUSE = {"point72": "Point72", "deliveroo": "Deliveroo", "okta": "Okta"}
+
 
 def _remote_openings(token, rows):
     from pipeline.core_posting import source_description
@@ -598,6 +606,8 @@ def employer_boards():
         (fetch_ashby_jobs, "cohere", "Cohere"),
         *((fetch_ashby_jobs, token, name) for token, name in _INTERNATIONAL_BOARDS.items()),
         *((fetch_ashby_jobs, token, name) for token, name in REMOTE_BOARDS.items()),
+        *((fetch_ashby_jobs, token, name) for token, name in ADDITIONAL_BOARDS.items()),
+        *((fetch_greenhouse_jobs, token, name) for token, name in ADDITIONAL_GREENHOUSE.items()),
         *((fetch_greenhouse_jobs, token, name) for token, name in _GREENHOUSE_BOARDS.items()),
         *((fetch_greenhouse_jobs, token, name) for token, name in SPECIALIST_BOARDS.items()),
         *((fetch_lever_jobs, token, name) for token, name in _LEVER_BOARDS.items()),
@@ -635,6 +645,12 @@ def _board_counts(rows, now):
 def board_openings(token, rows):
     """Apply only public, profile-independent rules before sharing a board."""
     from datetime import datetime, timezone
+    from pipeline.board_watch import technical_listings
+    if token in ADDITIONAL_BOARDS or token in ADDITIONAL_GREENHOUSE:
+        vendor = "ashby" if token in ADDITIONAL_BOARDS else "greenhouse"
+        return [dict(row, source="ats_discovery_" + token.lower())
+                for row in technical_listings(vendor, token, rows)]
+    raw = rows
     scoped = token in _INTERNATIONAL_BOARDS or token in _GREENHOUSE_BOARDS or token in _LEVER_BOARDS
     if scoped:
         rows = _international_openings(token, rows)
@@ -673,6 +689,15 @@ def board_openings(token, rows):
             r"Home based - Worldwide|Remote, Global", row.get("location") or "", re.I,
         ):
             row.update(is_remote=True, hiring_scope="Worldwide")
+    # The international pass can discard domestic openings before the worker
+    # knows who is looking. Reuse the same response for fresh domestic roles.
+    if scoped or token in REMOTE_BOARDS or token in {"ElevenLabs", "cohere"}:
+        from pipeline.core_match import posting_key
+        vendor = "greenhouse" if token in _GREENHOUSE_BOARDS else "lever" if token in _LEVER_BOARDS else "ashby"
+        kept = {posting_key(r["job_url"]) for r in rows}
+        rows = rows + [dict(r, source="ats_discovery_" + token.lower().replace(" ", "-"))
+                       for r in technical_listings(vendor, token, raw, limit=12)
+                       if r["job_url"] not in kept]
     logger.info("Employer snapshot %s: %s", token, _board_counts(rows, datetime.now(timezone.utc)))
     return rows
 
