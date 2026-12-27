@@ -15,7 +15,16 @@ LEASE_SECONDS = 1200
 
 
 def identity(user):
-    return digest({k: v for k, v in user.items() if k != "next_run_at"})
+    # Checkpoints store the baseline order. A learning toggle must never
+    # invalidate a pending review or cause another scrape.
+    from pipeline.search_learning import FIELDS
+    profile = {k: v for k, v in user.items() if k not in ("next_run_at", "_learning_sources", *FIELDS)}
+    if "search_queries" in profile:
+        profile["search_queries"] = [
+            {k: v for k, v in query.items() if k not in ("id", "origin")}
+            for query in profile["search_queries"]
+        ]
+    return digest(profile)
 
 
 def pending_users(client, users, load_user):
