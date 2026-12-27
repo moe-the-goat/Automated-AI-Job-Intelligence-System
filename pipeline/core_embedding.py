@@ -153,6 +153,8 @@ def _embed_text(client, text, model=EMBED_MODEL):
     feedback-retrieval space (different model = different vector space —
     you cannot compare across them).
     """
+    from pipeline.learning_cost import require_model_access
+    require_model_access()
     try:
         from pipeline.review_dispatch import active, contact_free, public_call
         if active():

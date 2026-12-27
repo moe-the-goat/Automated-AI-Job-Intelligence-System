@@ -11,6 +11,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from pipeline.logging_setup import get_logger
+from pipeline.learning_cost import require_model_access
 from pipeline.core_llm_usage import get_tracker, extract_tokens
 
 logger = get_logger(__name__)
@@ -314,6 +315,7 @@ class VerdictText(str):
 
 def _call_cerebras(prompt, api_key):
     """Single Cerebras call. Raises on any error (caller decides retry policy)."""
+    require_model_access()
     _throttle("Cerebras", api_key)
     from cerebras.cloud.sdk import Cerebras
     client = Cerebras(api_key=api_key, max_retries=0)
@@ -383,6 +385,7 @@ def _observe_groq_capacity(headers, last_tokens=0):
 
 def _call_groq(prompt, api_key):
     """Single Groq call. Raises on any error (caller decides retry policy)."""
+    require_model_access()
     _throttle("Groq", api_key)
     from groq import Groq
     client = Groq(api_key=api_key, max_retries=0)
@@ -421,6 +424,7 @@ def _call_groq(prompt, api_key):
 
 def _call_gemini(prompt, api_key):
     """Single Gemini Flash Lite call. Raises on any error (caller decides retry policy)."""
+    require_model_access()
     _throttle("Gemini", api_key)
     from google import genai
     from google.genai import types

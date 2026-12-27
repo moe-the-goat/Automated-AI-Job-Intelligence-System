@@ -524,7 +524,8 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
                     jobs.loc[jobs["site"].eq("indeed"), "description_completeness"] = "full"
                 logger.info("JobSpy %s: %d jobs.", site, len(jobs))
                 all_dfs.append(jobs)
-                search_learning.capture(user_row, search, site, jobs)
+                if user_row.get("_learning_sources") is not None:
+                    search_learning.capture(user_row, search, site, jobs)
             except Exception as exc:
                 response = getattr(exc, "response", None)
                 if getattr(response, "status_code", None) in (403, 429, 503):
@@ -1652,12 +1653,6 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 lower_ranked = lower_ranked.head(LOWER_RANKED_EVAL_LIMIT)
                 work.start(ai_set, lower_ranked, admitted, stats, replace=bool(resume))
 
-            # Never persist a learned order in a checkpoint. A resumed search
-            # uses the original review queue and cannot double-count evidence.
-            if not dry_run and not resume and user.get("search_learning_enabled") is True:
-                lower_ranked, learning = search_learning.prepare(
-                    client, user, combined, lower_ranked, reposts=reposts)
-
         # Keep both providers productive during transient rate limits.
         backup = None
 
@@ -1704,6 +1699,12 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         ].sort_values(
             ["path_fit", "logistics_fit", "review_priority", "has_cv_evidence", "match_percentage"], ascending=False, kind="stable"
         ).drop_duplicates("display_key")
+        # Changing even one pre-verdict candidate could change token use or retries.
+        # Apply learning only to the display order of confirmed, deduplicated ties.
+        if (not dry_run and not resume and search_learning.active(user)
+                and stats["ai_evaluated"] and not scored["evaluation_failed"].any()):
+            valid_top, learning = search_learning.prepare(
+                client, user, combined, valid_top, reposts=reposts)
         # Attribute a duplicate to its winning copy, matching the saved order.
         unique = pd.concat([valid_top, lower_ranked, scored]).drop_duplicates("display_key")
         logger.info("Unique shortlist outcomes by source: %s", _source_yield(unique))

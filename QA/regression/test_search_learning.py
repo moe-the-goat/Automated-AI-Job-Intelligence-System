@@ -13,12 +13,12 @@ def job(index, source="feed_a", **overrides):
                has_location_evidence=True, _no_known_gap=True, hiring_route="local",
                _early=False, location="Ramallah, Palestine",
                path_matches=("backend",), job_type="fulltime",
-               similarity=0.81, weighted_score=0.82)
+               similarity=0.81, weighted_score=0.82, match_percentage=84)
     return {**row, **overrides}
 
 
 USER = dict(user_id="owner", paths=["backend"], cv_text="Built Python APIs with PostgreSQL.",
-            search_learning_enabled=True, learning_revision="rev", learning_changed_at="start")
+            search_learning_enabled=True, learning_revision="rev", learning_changed_at="start", learning_window_days=30)
 
 
 def test_only_repeated_profile_specific_evidence_can_break_a_close_tie():
@@ -56,6 +56,14 @@ def test_worker_boundary_fallback_and_isolation():
     prefs.select().eq().execute().data = [USER]
     result = runs.select().eq().eq().eq().gte().order().limit().execute.return_value
     result.data = history
+    from datetime import datetime, timezone
+    for days in (30,90):
+        profile = dict(USER, learning_window_days=days)
+        prefs.select().eq().execute().data = [profile]
+        assert prepare(db, profile, frame, frame)[1].moves == 1
+        cutoff = runs.select().eq().eq().eq().gte.call_args.args[1]
+        assert (datetime.now(timezone.utc)-datetime.fromisoformat(cutoff)).days == days
+    prefs.select().eq().execute().data = [USER]
     ordered, session = prepare(db, USER, frame, frame)
     assert ordered.company.tolist() == ["Team 102","Team 101"]
     session.save(db, 100)
@@ -82,7 +90,7 @@ def test_worker_boundary_fallback_and_isolation():
 def test_switch_does_not_invalidate_existing_managed_review_or_prompt_a_rescrape():
     from pipeline.review_work import identity
     profile = {k:v for k,v in USER.items() if k not in
-               ("search_learning_enabled", "learning_revision", "learning_changed_at")}
+               ("search_learning_enabled", "learning_revision", "learning_changed_at", "learning_window_days")}
     assert identity(profile) == identity(USER) == identity(dict(USER, search_learning_enabled=False))
     assert identity(dict(USER, cv_text="Android")) != identity(USER)
     original = dict(profile, search_queries=[{"search_term":"Android"}])
@@ -96,7 +104,7 @@ def test_moves_are_disjoint_and_cannot_cross_evidence_or_path_boundaries():
         session = Learning(USER)
         session.observe(pd.DataFrame([job(n)]))
         history.append(session.signals)
-    for change in (dict(path_matches=("mobile",)),dict(similarity=.5),dict(weighted_score=float("nan")),
+    for change in (dict(match_percentage=83),dict(path_matches=("mobile",)),dict(similarity=.5),dict(weighted_score=float("nan")),
                    dict(_early=True),dict(_no_known_gap=False),dict(_current_window=False),
                    dict(has_location_evidence=False), dict(location="United States only"),
                    dict(job_type="internship"),dict(origin="local"),dict(suspicious=True)):
@@ -158,3 +166,50 @@ def test_denials_and_appended_project_text_do_not_create_cv_evidence():
     learner = Learning(dict(USER, cv_text=cv))
     learner.observe(pd.DataFrame([job(9)]))
     assert not learner.signals["hits"]
+
+
+def test_no_provider_can_be_used_in_learning_scope():
+    from pipeline import core_llm, review_dispatch, core_embedding
+    from pipeline.learning_cost import measure
+    client = MagicMock()
+    with patch("socket.socket.connect", side_effect=AssertionError("Unexpected network access")) as connect, measure("test") as meter:
+        for send in (core_llm._call_cerebras, core_llm._call_groq, core_llm._call_gemini):
+            try:
+                send("example", "fake")
+            except PermissionError:
+                continue
+            raise AssertionError("Provider was not blocked")
+        try:
+            review_dispatch.public_call("public_embedding", "fake", "example", client)
+        except PermissionError:
+            pass
+        for call in (lambda: core_embedding._embed_text(client, "example"),
+                     lambda: review_dispatch.Router._send(client, "workers", "fake", "example")):
+            try:
+                call()
+            except PermissionError:
+                continue
+            raise AssertionError("Learning reached a model adapter")
+        assert meter["blocked"] == 6
+        connect.assert_not_called()
+        assert not client.mock_calls
+    with patch.object(review_dispatch, "active", return_value=False):
+        assert review_dispatch.public_call("test","model","text",lambda: 42) == 42
+
+
+def test_meter_counts_actual_usage_without_resetting_the_normal_tally():
+    from pipeline.learning_cost import measure, execute
+    from pipeline.core_llm_usage import _UsageTracker
+    tally = _UsageTracker()
+    tally.record("fake", "outside", tokens=100)
+    db = MagicMock()
+    db.execute.return_value.data = []
+    with measure("synthetic") as meter:
+        execute(db)
+        execute(db, dict(ok=True))
+        assert meter["model_calls"] == 0
+        assert meter["reads"] == meter["writes"] == 1
+        assert meter["response_bytes"] == 4 and meter["payload_bytes"] == 11
+        tally.record("fake", "inside", tokens=12)
+    assert meter["model_calls"] == 1 and meter["reported_tokens"] == 12
+    assert sum(item["tokens"] for item in tally.snapshot_and_reset()) == 112

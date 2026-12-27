@@ -183,14 +183,15 @@ def run_worker_with_model_outage(recovery, *, dry_run=False, location=ROW["locat
     }
     user = {"user_id": "test", "notification_email": "candidate@example.org", "cv_text": CV,
             "frequency_hours": 24, "next_run_at": "2026-12-20T07:00:00Z"}
-    user.update(search_learning_enabled=learning, learning_revision="rev", learning_changed_at="now")
+    user.update(search_learning_enabled=learning, learning_revision="rev", learning_changed_at="now", learning_window_days=30)
     with patch.multiple(worker, **config):
         with patch.dict("os.environ", {
             "CEREBRAS_API_KEY": "fake", "GEMINI_API_KEY": "fake", "APP_BASE_URL": "https://app.example.org",
         }):
-            with patch("pipeline.core_llm.call_llm_with_fallback", side_effect=RuntimeError("quota exhausted")):
+            with patch("pipeline.core_llm.call_llm_with_fallback", side_effect=RuntimeError("quota exhausted")) as primary:
                 with patch("pipeline.core_llm.call_gemini_verdict", side_effect=recovery) as gemini:
                     worker._run_for_user(user, Mock(), worker._ApiCache(), dry_run=dry_run, trigger=trigger)
+                    config["provider_inputs"] = (primary.call_args_list, gemini.call_args_list)
     return config, gemini.call_count, preferences.call_count
 
 
@@ -198,16 +199,21 @@ def test_learning_is_optional_and_only_records_completed_runs():
     verdict = lambda *_, **__: json.dumps(VERDICT)
     with patch("pipeline.search_learning.prepare", side_effect=lambda db, user, jobs, reserve, **kw: (reserve, session)) as prepare:
         session = Mock()
-        _, _, before = run_worker_with_model_outage(verdict)
+        baseline, _, before = run_worker_with_model_outage(verdict)
         run_worker_with_model_outage(verdict, learning=True, dry_run=True)
         prepare.assert_not_called()
         run_worker_with_model_outage(verdict, learning=True, persisted=0)
         session.save.assert_not_called()
-        _, _, after = run_worker_with_model_outage(verdict, learning=True)
+        prepare.side_effect = lambda db, user, jobs, matches, **kw: (matches.iloc[::-1], session)
+        learned, _, after = run_worker_with_model_outage(verdict, learning=True)
+        assert baseline["provider_inputs"] == learned["provider_inputs"]
+        assert all(baseline["provider_inputs"])
+        assert baseline["attach_similarity"].call_args.args[0].equals(learned["attach_similarity"].call_args.args[0])
         session.save.assert_called_once()
         assert before == after and before > 0
         from pipeline.search_learning import Learning
-        _, user, candidates, _ = prepare.call_args.args
+        _, user, candidates, matches = prepare.call_args.args
+        assert matches["is_valid"].all() and len(matches) == 7
         observer = Learning(user)
         observer.observe(candidates)
         assert len(observer.signals["hits"]) == 7

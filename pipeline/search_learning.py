@@ -10,9 +10,10 @@ from math import isfinite
 from pipeline.core_match import posting_key, text, is_internship, classify_posting_location
 from pipeline.cv_evidence import positive, skills
 from pipeline.funnel import source
+from pipeline.learning_cost import execute, measured
 
 WARMUP = 10
-FIELDS = ("search_learning_enabled", "learning_revision", "learning_changed_at")
+FIELDS = ("search_learning_enabled", "learning_revision", "learning_changed_at", "learning_window_days")
 logger = logging.getLogger(__name__)
 MAX_MOVES = 3
 _FLAGS = ("_complete_source", "_current_window", "path_fit", "type_fit",
@@ -28,6 +29,7 @@ def active(user):
             and os.getenv("DISABLE_SEARCH_LEARNING", "").lower() not in {"1", "true", "yes", "on"})
 
 
+@measured
 def capture(user, search, site, jobs):
     """Keep query provenance local to this run, outside all shared frames."""
     mapping = user.get("_learning_sources")
@@ -54,6 +56,9 @@ def _eligible(row):
 
 
 def _peers(left, right):
+    score = left.get("match_percentage")
+    if not isinstance(score, (float, int)) or not 0 < score <= 100 or score != right.get("match_percentage"):
+        return False
     if not (_eligible(left) and _eligible(right)):
         return False
     for key in ("origin", "hiring_route", "path_matches", "job_type", "_early"):
@@ -102,7 +107,7 @@ class Learning:
         return _hash(str((self.scope, source(row), query, paths, row["hiring_route"])))
 
     def observe(self, frame):
-        """Learn from verified inputs before any AI results or learned ordering."""
+        """Observe the original candidate pool independently of verdicts and ordering."""
         if not self.enabled:
             return
         seen = set()
@@ -150,19 +155,22 @@ class Learning:
             i += 1
         return frame.iloc[order] if self.moves else frame
 
+    @measured
     def save(self, client, run_id):
         try:
             if self.enabled and self.signals["hits"]:
-                client.table("search_learning_runs").insert(dict(
+                payload = dict(
                     user_id=self.uid, revision=self.revision, run_id=run_id,
-                    healthy=True, moves=self.moves, signals=self.signals)).execute()
+                    healthy=True, moves=self.moves, signals=self.signals)
+                execute(client.table("search_learning_runs").insert(payload), payload)
         except Exception:
             logger.warning("Skipped optional learning write.")
 
 
-def prepare(client, user, candidates, reserve, *, reposts=()):
-    """After the primary shortlist is frozen, prioritize comparable reserve jobs only."""
-    baseline = reserve, None
+@measured
+def prepare(client, user, candidates, matches, *, reposts=()):
+    """Only break ties after all model inputs, retries and verdicts are final."""
+    baseline = matches, None
     if not active(user) or user.get("_learning_sources", {}) is None:
         return baseline
     try:
@@ -171,10 +179,10 @@ def prepare(client, user, candidates, reserve, *, reposts=()):
         session.observe(candidates)
         if not session.signals["hits"]:
             return baseline
-        since = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
-        records = (client.table("search_learning_runs").select("run_id,user_id,revision,signals")
+        since = (datetime.now(timezone.utc) - timedelta(days=user["learning_window_days"])).isoformat()
+        records = execute(client.table("search_learning_runs").select("run_id,user_id,revision,signals")
                    .eq("user_id", session.uid).eq("revision", session.revision).eq("healthy", True)
-                   .gte("created_at", since).order("created_at", desc=True).limit(30).execute().data)
+                   .gte("created_at", since).order("created_at", desc=True).limit(30))
         history = []
         if len({r["run_id"] for r in records}) != len(records):
             return baseline
@@ -186,11 +194,14 @@ def prepare(client, user, candidates, reserve, *, reposts=()):
                            for hit in data["hits"])):
                 return baseline
             history.append(data)
-        current = (client.table("preferences").select(",".join(("user_id", *FIELDS)))
-                   .eq("user_id", session.uid).execute().data)
+        current = execute(client.table("preferences").select(",".join(("user_id", *FIELDS)))
+                   .eq("user_id", session.uid))
         if len(current) != 1 or any(current[0][k] != user[k] for k in ("user_id", *FIELDS)):
             return baseline
-        return session.rank(reserve, history), session
+        ordered = session.rank(matches, history)
+        logger.info("Learning evidence: %d prior runs, %d observations, %d swaps.",
+                    len(history), len(session.signals["hits"]), session.moves)
+        return ordered, session
     except Exception:
-        logger.warning("Using original reserve order. Optional learning data unavailable.")
+        logger.warning("Using original match order. Optional learning data unavailable.")
         return baseline
