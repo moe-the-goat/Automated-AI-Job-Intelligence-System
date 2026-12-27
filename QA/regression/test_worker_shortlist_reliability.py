@@ -154,8 +154,10 @@ def test_feedback_lookup_uses_the_checked_posting_and_skips_unreadable_jobs():
     preferences.assert_not_called()
 
 
-def run_worker_with_model_outage(recovery, *, dry_run=False, location=ROW["location"], persisted=7,
-                                 embed=None, history=None, trigger="scheduled", used=0, empty=False, count=7):
+def run_worker_with_model_outage(recovery, *, dry_run=False, location=ROW["location"], persisted=7, learning=False,
+                                 embed=None, history=None, trigger="scheduled", used=0, empty=False, count=7,
+                                 minimum=0, top_n=55, db=None, template=None, primary_ok=False,
+                                 profile=None, adapters=None):
     jobs = pd.DataFrame([
         {**ROW, "title": f"Backend Engineer {index}", "job_url": f"https://example.org/jobs/{index}",
          "location": location, "description": BODY, "description_completeness": "full"}
@@ -183,14 +185,77 @@ def run_worker_with_model_outage(recovery, *, dry_run=False, location=ROW["locat
     }
     user = {"user_id": "test", "notification_email": "candidate@example.org", "cv_text": CV,
             "frequency_hours": 24, "next_run_at": "2026-12-20T07:00:00Z"}
+    user.update(search_learning_enabled=learning, learning_revision="rev", learning_changed_at="now",
+                learning_window_days=30, min_match_percentage=minimum, ai_eval_top_n=top_n)
+    if template:
+        user["search_queries"] = [template]
+        config["_persist_job_results"].side_effect = lambda db, run, uid, top, leads: len(top)+len(leads)
+        def collected(profile, cache):
+            worker.search_learning.capture(profile, template, "indeed", jobs)
+            return jobs
+        config["_scrape_for_user"].side_effect = collected
+    if profile:
+        user.update(profile)
+    if adapters:
+        config.update(adapters)
     with patch.multiple(worker, **config):
         with patch.dict("os.environ", {
             "CEREBRAS_API_KEY": "fake", "GEMINI_API_KEY": "fake", "APP_BASE_URL": "https://app.example.org",
         }):
-            with patch("pipeline.core_llm.call_llm_with_fallback", side_effect=RuntimeError("quota exhausted")):
+            primary_result = recovery if primary_ok else RuntimeError("quota exhausted")
+            with patch("pipeline.core_llm.call_llm_with_fallback", side_effect=primary_result) as primary:
                 with patch("pipeline.core_llm.call_gemini_verdict", side_effect=recovery) as gemini:
-                    worker._run_for_user(user, Mock(), worker._ApiCache(), dry_run=dry_run, trigger=trigger)
+                    worker._run_for_user(user, db or Mock(), worker._ApiCache(), dry_run=dry_run, trigger=trigger)
+                    config["provider_inputs"] = (primary.call_args_list, gemini.call_args_list)
     return config, gemini.call_count, preferences.call_count
+
+
+def test_learning_is_optional_and_only_records_completed_runs():
+    verdict = lambda *_, **__: json.dumps(VERDICT)
+    with patch("pipeline.search_learning.prepare", side_effect=lambda db, user, jobs, reserve, **kw: (reserve, session)) as prepare:
+        session = Mock(uid="test",revision="rev",enabled=True,history=[],signals={"hits":[1]})
+        baseline, _, before = run_worker_with_model_outage(verdict)
+        run_worker_with_model_outage(verdict, learning=True, dry_run=True)
+        prepare.assert_not_called()
+        run_worker_with_model_outage(verdict, learning=True, persisted=0)
+        session.save.assert_not_called()
+        prepare.side_effect = lambda db, user, jobs, matches, **kw: (matches.iloc[::-1], session)
+        learned, _, after = run_worker_with_model_outage(verdict, learning=True)
+        assert baseline["provider_inputs"] == learned["provider_inputs"]
+        assert all(baseline["provider_inputs"])
+        assert baseline["attach_similarity"].call_args.args[0].equals(learned["attach_similarity"].call_args.args[0])
+        session.save.assert_called_once()
+        assert before == after and before > 0
+        from pipeline.search_learning import Learning
+        _, user, candidates, matches = prepare.call_args.args
+        assert matches["is_valid"].all() and len(matches) == 7
+        observer = Learning(user)
+        observer.observe(candidates)
+        assert len(observer.signals["hits"]) == 7
+
+
+def test_new_discovery_competes_and_reaches_the_normal_digest_only_when_approved():
+    url = "https://www.indeed.com/viewjob?jk=learned"
+    def expand(db, user, run_id, ordinary, *args, **kwargs):
+        extra = dict(ordinary.iloc[0], job_url=url, posting_key=url, company="New Employer",
+                     title="Backend Engineer Discovery")
+        return pd.concat([ordinary, pd.DataFrame([extra])], ignore_index=True), None
+    with patch("pipeline.search_learning.expand", side_effect=expand) as experiment:
+        verdict = lambda *a, **kw: json.dumps(VERDICT)
+        run_worker_with_model_outage(verdict, learning=False)
+        run_worker_with_model_outage(verdict, learning=True, dry_run=True)
+        experiment.assert_not_called()
+        config, _, _ = run_worker_with_model_outage(verdict, learning=True, persisted=8)
+        assert url in config["attach_similarity"].call_args.args[0].job_url.tolist()
+        assert url in config["_persist_job_results"].call_args.args[3].job_url.tolist()
+        assert url in str(config["send_email_transport"].call_args)
+        config["SupabaseJobTracker"].return_value.mark_seen.assert_any_call(url)
+        high, _, _ = run_worker_with_model_outage(verdict, learning=True, persisted=8, minimum=100)
+        assert url in high["_persist_job_results"].call_args.args[3].job_url.tolist()
+        high["send_email_transport"].assert_not_called()
+        capped, _, _ = run_worker_with_model_outage(verdict, learning=True, count=35, top_n=5, persisted=25)
+        normal, _, _ = run_worker_with_model_outage(verdict, learning=False, count=35, top_n=5, persisted=25)
+        assert list(map(len,capped["provider_inputs"])) == list(map(len,normal["provider_inputs"])) == [10,25]
 
 
 def _assert_no_writes(config):

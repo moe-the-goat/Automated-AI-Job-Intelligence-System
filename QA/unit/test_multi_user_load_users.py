@@ -97,6 +97,28 @@ def test_loads_due_user_with_merged_searches():
     assert {s["search_term"] for s in u["search_queries"]} == {"backend", "ml"}
 
 
+def test_learning_switch_is_individual_and_old_schema_keeps_manual_inputs():
+    from unittest.mock import patch
+    client = _Client({
+        "preferences": [_pref("u1", search_learning_enabled=True, learning_revision="r1"),
+                        _pref("u2", search_learning_enabled=False, learning_revision="r2")],
+        "search_queries": [_search("u1"), _search("u2")],
+    })
+    users = mur._load_due_users(client, skip_due_check=True)
+    assert [(u["search_learning_enabled"], u["learning_revision"]) for u in users] == [(True,"r1"),(False,"r2")]
+
+    def reject_new_columns(query, columns):
+        if "search_learning_enabled" in columns:
+            raise ValueError("column preferences.search_learning_enabled does not exist")
+        return query
+
+    client.store["preferences"] = [_pref("u1", preference_note="Android", willing_to_travel=False)]
+    with patch.object(_Query, "select", reject_new_columns):
+        user, = mur._load_due_users(client, skip_due_check=True)
+    assert user["search_learning_enabled"] is None
+    assert user["preference_note"] == "Android" and user["willing_to_travel"] is False
+
+
 def test_skips_non_whitelisted():
     client = _Client({
         "preferences": [_pref("u1", whitelisted=False)],

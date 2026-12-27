@@ -99,6 +99,8 @@ def failure(status, headers, attempt=0):
 
 def public_call(scope, model, text, send):
     """Public extraction/embedding only. No blind SDK retry on a denied reservation."""
+    from pipeline.learning_cost import require_model_access
+    require_model_access()
     if not active():
         return send()
     if os.getenv("REVIEW_PUBLIC_GEMINI") != "approved":
@@ -218,6 +220,8 @@ class Router:
             self.shadow_left = 0
 
     def _send(self, scope, model, prompt, *, summary=False):
+        from pipeline.learning_cost import require_model_access
+        require_model_access()
         cf = scope == "workers"
         if cf:
             acc, token = self.pair

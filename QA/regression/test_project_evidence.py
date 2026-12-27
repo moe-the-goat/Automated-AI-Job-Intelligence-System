@@ -1,6 +1,19 @@
 """Source-only recovery across flattened postings and structured resumes."""
 from pipeline.cv_evidence import recover
 
+
+def test_specialist_evidence_requires_literal_shared_skills():
+    from pipeline.cv_evidence import direct_support, skills
+    for term in ("FPGA circuits","Excel spreadsheets","Unity games","Unreal Engine projects",
+                 "Godot games","VHDL modules","RTOS systems","SIEM dashboards","SolidWorks models"):
+        cv, role = f"Built and tested {term}", f"Build and maintain {term}"
+        assert direct_support(cv,role,cv,role),term
+        assert not direct_support(cv,role,"Never "+cv,role)
+        assert not direct_support(cv,role,cv,"Planning to "+role)
+    for phrase in ("I excel at teamwork", "Excel in a fast environment", "Worked in unity",
+                   "Promoted team unity", "Unreal results", "Maintained engine parts"):
+        assert not skills(phrase),phrase
+
 BODY = "Build Python and PostgreSQL services."
 PROJECT = "Projects\nInventory tracker\nPython, PostgreSQL\n• Built the import service."
 INTERN = "Internship\nBuilt a Python importer.\nTechnical Skills\nProgramming Python, Java\nEngineering Docker, Linux"

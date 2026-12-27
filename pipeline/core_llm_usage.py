@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from collections import defaultdict
 from threading import Lock
+from pipeline.learning_cost import record_model_usage
 
 
 class _UsageTracker:
@@ -48,6 +49,7 @@ class _UsageTracker:
         """Record one call. `tokens` is best-effort (0 when unknown)."""
         if not provider or not model:
             return
+        record_model_usage(tokens)
         now = time.time()
         instant = datetime.fromtimestamp(now, timezone.utc)
         key = (provider, model, instant.astimezone(ZoneInfo("Asia/Jerusalem")).date().isoformat())

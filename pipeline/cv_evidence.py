@@ -20,7 +20,9 @@ aws azure git kubernetes terraform ansible jenkins bash github gitlab pytest sel
 etl pyspark tableau powerbi oracle elasticsearch swiftui reactnative nestjs angularjs symfony grpc
 nginx prometheus grafana openshift springboot junit sqlalchemy rabbitmq opencv keras cuda
 figma html css embedded firmware verilog matlab cybersecurity c++ c# .net ci/cd
+fpga vhdl rtos microcontroller siem autocad solidworks godot
 """.split()) | {
+    "unreal engine",
     "google cloud", "machine learning", "computer vision", "natural language processing",
     "data engineering", "power bi", "data pipelines", "semantic search", "retrieval augmented generation",
     "react native", "spring boot", "deep learning", "unit testing", "penetration testing", "ruby on rails",
@@ -53,6 +55,11 @@ def is_skill_name(value):
 
 def skills(s):
     hits = {m[0].casefold() for m in _SKILL.finditer(s)}
+    # Ordinary English uses of these words do not demonstrate tool experience.
+    if re.search(r"\b(?:microsoft excel|excel (?:spreadsheets?|workbooks?|macros?|dashboards?|formulas?|vba|pivot tables?))\b", s, re.I):
+        hits.add("excel")
+    if re.search(r"\bunity(?:3d| (?:engine|games?|3d|editor|projects?|scripts?|shaders?))\b", s, re.I):
+        hits.add("unity")
     if re.search(r"\bGo(?:lang)?\b(?=,|/| and | programming| developer| engineer)", s):
         hits.add("go")
     return {_ALIASES.get(term, term) for term in hits}
