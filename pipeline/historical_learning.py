@@ -3,7 +3,7 @@ from collections import defaultdict
 import re
 
 from pipeline import discovery
-from pipeline.core_match import classify_posting_location, experience_gap, posting_key, text
+from pipeline.core_match import MISSING_LOCATION, classify_posting_location, experience_gap, posting_key, text
 from pipeline.cv_evidence import skills
 from pipeline.learning_cost import execute
 
@@ -45,20 +45,20 @@ def suggestions(rows, session, user, denied, blocked):
         if (not url or not firm or not term or url in seen or identity in identities
                 or url in denied or firm in blocked or not row["run_id"]):
             continue
-        if paths and paths.isdisjoint(discovery._paths(term)):
+        if paths and paths.isdisjoint(discovery.term_paths(term)):
             continue
         body = text(row["description_excerpt"])
         if len(body)<100 or experience_gap(body,session.level,user["cv_text"]):
             continue
         location = text(row["location"])
         home = user.get("home_country") or "Palestine"
-        state,note,route = classify_posting_location(dict(row,description=body),home_country=home)
+        classification = classify_posting_location(dict(row,description=body),home_country=home)
+        state,_,route = classification
         # A truncated excerpt may omit the explicit scope. Only accept the
         # original deterministic routing statement when evidence is missing.
         if state!="eligible" or route not in {"remote","local"}:
             covered = row["worldwide"] is True or text(row.get("remote_country")).casefold()==home.casefold()
-            if not (state=="unknown" and note=="The posting does not establish where this applicant can work."
-                    and covered and location.casefold()=="remote"):
+            if not (classification == MISSING_LOCATION and covered and location.casefold()=="remote"):
                 continue
         common = skills(title+" "+body) & session.terms
         if not common:

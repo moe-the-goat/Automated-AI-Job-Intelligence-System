@@ -242,7 +242,7 @@ def expand(client, user, run_id, ordinary, local, tracker, prepare_candidates, *
             return ordinary, session
         historical = []
         if len(session.history)<WARMUP:
-            if not any(s.get("origin")=="auto" and site in {"indeed","linkedin"} and session.returns.get(q)
+            if not any(discovery.available_template(s,site,q,session.returns)
                        for q,(s,site) in session.options.items()):
                 return ordinary, session
             try:

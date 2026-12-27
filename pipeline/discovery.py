@@ -108,9 +108,14 @@ def _market(option):
             search.get("country_indeed"),search.get("hours_old"))
 
 
-def _paths(term):
+def term_paths(term):
     from pipeline.region_weighting import PATH_LABELS, matches_career_path
     return {path for path in PATH_LABELS if matches_career_path(term, [path])}
+
+
+def available_template(search, site, q, available):
+    return (search.get("origin")=="auto" and site in {"indeed","linkedin"}
+            and (available is None or bool(available.get(q))))
 
 
 def plan(history, options, weights, level, *, available=None, outcomes=None, seed_terms=()):
@@ -137,9 +142,7 @@ def plan(history, options, weights, level, *, available=None, outcomes=None, see
                 trials[market,trial["term"]].append((age,trial.get("approved",0)))
     choices = []
     for q, (search,site) in options.items():
-        if available is not None and not available.get(q):
-            continue
-        if search.get("origin") != "auto" or site not in {"indeed","linkedin"}:
+        if not available_template(search,site,q,available):
             continue
         stats = [r["queries"][q] for r in history if q in r.get("queries",{})]
         healthy = [s for s in stats if s[0]]
@@ -148,9 +151,9 @@ def plan(history, options, weights, level, *, available=None, outcomes=None, see
         yield_rate = sum(s[2] for s in healthy)/sum(s[0] for s in healthy) if healthy else 0
         if yield_rate >= .1:
             continue
-        paths = _paths(search["search_term"])
+        paths = term_paths(search["search_term"])
         for term in seed_terms if early else employers:
-            if paths and paths.isdisjoint(_paths(term)):
+            if paths and paths.isdisjoint(term_paths(term)):
                 continue
             if ((not early and (len(employers[term])<2 or len(vacancies[term])<3)) or term in existing
                     or phrase(term,level)!=term or weights.get(term,0)<0):
