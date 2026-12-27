@@ -224,6 +224,18 @@ def search_segments(users, day=None):
                 queries.append(query)
             if len(queries) == 8:
                 return tuple(queries)
+    # Some publishers omit seniority tags. Use only unallocated public feed
+    # slots for early-career wording, rotating across countries and days.
+    extra = ("graduate", "intern", "junior", "trainee", "engineer", "developer")
+    for step in range(len(extra)):
+        for country, level, _ in ordered:
+            if level != "Entry-level":
+                continue
+            query = (country, "", extra[(day + step) % len(extra)])
+            if query not in queries:
+                queries.append(query)
+            if len(queries) == 8:
+                return tuple(queries)
     return tuple(queries)
 
 
@@ -366,6 +378,7 @@ def parse_himalayas_payload(payload):
 # Public ATS boards with cross-border hiring on individual roles.
 # One board request per shared collection, no detail scraping or extra model calls.
 _INTERNATIONAL_BOARDS = {
+    "exa": "Exa",
     "Resonance": "Resonance",
     "stratos": "STRATOS Technologies",
     "refractal": "Refractal",
@@ -420,6 +433,7 @@ _INTERNATIONAL_BOARDS = {
 }
 
 _GREENHOUSE_BOARDS = {
+    "optiverus": "Optiver",
     "verkada": "Verkada",
     "nuancelabs": "Nuance Labs",
     "thealleninstitute": "Allen Institute for AI",
@@ -474,6 +488,8 @@ def _specialist_openings(token, rows):
 
 def _international_url(token):
     board = re.escape(quote(token, safe=""))
+    if token == "optiverus":
+        return re.compile(r"https://www\.optiver\.com/join-us/jobs/(\d+)/\?gh_jid=\1")
     if token == "wheely":
         # The live API still returns legacy links that redirect to job-boards.
         # A second requisition ID must identify the same application.
@@ -492,7 +508,7 @@ def _international_openings(token, rows):
     eligibility still go through the normal per-candidate checks downstream.
     """
     from pipeline.core_match import (
-        EARLY_CAREER, _NO_GLOBAL_REMOTE, _NO_SPONSOR, _WORLDWIDE, _sponsor_evidence, posting_key,
+        EARLY_CAREER, _NO_GLOBAL_REMOTE, _NO_SPONSOR, _WORLDWIDE, _sponsor_evidence, graduate_sponsorship, posting_key,
     )
     from pipeline.core_posting import source_description
 
@@ -501,6 +517,8 @@ def _international_openings(token, rows):
     openings = {}
     for row in rows:
         url = posting_key(row.get("job_url"))
+        if token in {"exa", "optiverus"} and not EARLY_CAREER.search(row.get("title") or ""):
+            continue
         research_intern = (token == "thealleninstitute"
                            and re.match(r"Research Internship, (?:Open Ecosystem|Robotics)\b", row.get("title") or "", re.I))
         if re.search(r"\b(?:mechanical|electrical|packaging|process|industrial) engineer(?:ing)? intern",
@@ -534,7 +552,7 @@ def _international_openings(token, rows):
             explicit.add(url)
         elif _NO_SPONSOR.search(posting.body):
             continue
-        elif _sponsor_evidence(posting.body):
+        elif _sponsor_evidence(posting.body) or graduate_sponsorship(row, posting.body):
             explicit.add(url)
         elif not re.search(r"\b(?:visas? (?:sponsorships?|and relocation support)|sponsor (?:work )?visas?)\b",
                            posting.body, re.I):
@@ -691,7 +709,7 @@ def board_openings(token, rows):
             row.update(is_remote=True, hiring_scope="Worldwide")
     # The international pass can discard domestic openings before the worker
     # knows who is looking. Reuse the same response for fresh domestic roles.
-    if scoped or token in REMOTE_BOARDS or token in {"ElevenLabs", "cohere"}:
+    if (scoped or token in REMOTE_BOARDS or token in {"ElevenLabs", "cohere"}) and token not in {"exa", "optiverus"}:
         from pipeline.core_match import posting_key
         vendor = "greenhouse" if token in _GREENHOUSE_BOARDS else "lever" if token in _LEVER_BOARDS else "ashby"
         kept = {posting_key(r["job_url"]) for r in rows}

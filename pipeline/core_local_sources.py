@@ -393,7 +393,7 @@ def _nvidia_palestine_jobs():
     try:
         response = requests.post(
             _NVIDIA_API + "/jobs", timeout=(3, 5), allow_redirects=False,
-            json={"appliedFacets": {}, "offset": 0, "limit": 10, "searchText": "Palestine"},
+            json={"appliedFacets": {}, "offset": 0, "limit": 20, "searchText": "Palestine"},
         )
         if response.status_code != 200:
             logger.warning("NVIDIA listings: HTTP %d", response.status_code)
@@ -405,7 +405,15 @@ def _nvidia_palestine_jobs():
     if not isinstance(data, dict) or not isinstance(data.get("jobPostings"), list):
         return []
     jobs, seen = [], set()
-    for listing in data["jobPostings"][:10]:
+    from pipeline.core_match import EARLY_CAREER
+    listings = [item for item in data["jobPostings"][:20] if isinstance(item, dict)]
+    # Reserve up to three checks for early career openings hidden behind the cap.
+    priority = [item for item in listings if EARLY_CAREER.search(text(item.get("title")))
+                and re.search(r"\b(?:software|data|developer|engineer|firmware|security|automation|qa|ai|ml)\b",
+                              text(item.get("title")), re.I)][:3]
+    for listing in priority + listings:
+        if len(seen) >= 10:
+            break
         if time.monotonic() >= deadline:
             break
         path = text(listing.get("externalPath")) if isinstance(listing, dict) else ""

@@ -239,6 +239,22 @@ def _scope_names(value):
             if (part := item.strip(" -–—:"))}
 
 
+def graduate_sponsorship(row, body):
+    """Only explicit first-party immigration support for the same intake."""
+    url = text(row.get("job_url"))
+    title = text(row.get("title"))
+    if _NO_SPONSOR.search(body) or re.search(r"\b(?:transfers only|existing work permit required)\b", body, re.I):
+        return False
+    if (re.fullmatch(r"https://www\.optiver\.com/join-us/jobs/(\d+)/\?gh_jid=\1", url)
+            and title.startswith("Graduate ") and text(row.get("company")) == "Optiver"):
+        return bool(re.search(r"(?m)(?:^|\.\s+)Optiver is supportive of US immigration sponsorship for this role\.\s*$", body)
+                    and "United States" in text(row.get("location")))
+    if (re.fullmatch(r"https://jobs\.ashbyhq\.com/exa/[a-f0-9-]{36}", url)
+            and text(row.get("company")) == "Exa" and title == "Software Engineer, Intern"):
+        return "We're happy to sponsor international candidates (e.g., STEM OPT, OPT, H1B, O1, TN)." in body
+    return False
+
+
 def _sponsor_evidence(body):
     # Require a complete, unconditional promise tied to this requisition.
     transfer = re.search(
@@ -409,6 +425,7 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
 def _location_policy(row, description, home_country):
     home = _country_labels(home_country).lower()
     home = _ALIASES.get(home, home)
+    # An enumerated applicant list wins over broad remote marketing language.
     location = _country_labels(text(row.get("location")))
     if re.fullmatch(r"(?:palestine|local)\s*/\s*remote", location, re.I) and not text(row.get("hiring_scope")):
         location = ""
@@ -420,6 +437,8 @@ def _location_policy(row, description, home_country):
         return "unknown", "The employer careers page needs a check for this role's full requirements.", ""
     if _CLOSED.search(body):
         return "excluded", "The posting says applications are closed.", ""
+    if text(row.get("source")) == "ats_macrocoderz" and home not in _scope_names(scope):
+        return "excluded", "The published applicant country list does not include your country.", ""
     # Punctuation in country abbreviations is not a sentence boundary.
     # Preserve country lists while retaining sentence boundaries.
     body = re.sub(r"\bU\.(S|K)\.(?:A\.)?(?=[,;)]|\s+(?:or|and|only|residents?|citizens?|work)\b)",
@@ -459,7 +478,7 @@ def _location_policy(row, description, home_country):
     boundary = re.search(
         r"\bwork(?:ing)? (?:remotely )?from anywhere (?:within|in) (?:the )?"
         r"(United States|USA|U\.S\.A?|United Kingdom|Canada|Australia|India|Germany)\b", body, re.I)
-    sponsorship = _sponsor_evidence(body) and not _NO_SPONSOR.search(body)
+    sponsorship = (_sponsor_evidence(body) or graduate_sponsorship(row, body)) and not _NO_SPONSOR.search(body)
     if (body.startswith("Visa: Will sponsor\n") and not _NO_SPONSOR.search(body)
             and re.fullmatch(r"https://www\.ycombinator\.com/companies/[\w-]+/jobs/[\w-]+",
                              text(row.get("job_url")))):
@@ -616,6 +635,15 @@ def _location_policy(row, description, home_country):
         return "unknown", f"The advertised hiring area is {scope}. Confirm eligibility from {home_country}.", ""
     if _NO_GLOBAL_REMOTE.search(body):
         return "unknown", "The posting limits remote work. Check the eligible locations.", ""
+    if (remote and not scope and location.casefold() == "remote"
+            and text(row.get("secondary_locations")) in {"", "[]", "()"}
+            and not authorization and not _CONDITIONAL_SCOPE.search(body)
+            and re.search(r"\bremote,\s*(?:(?:full|part)[- ]time,\s*)?"
+                          r"(?:open worldwide|worldwide (?:candidates|applicants) (?:are )?welcome)"
+                          r"(?=\)?[.!]|$)", body, re.I)
+            and not re.search(r"\b(?:except|excluding|only|restricted|limited to|cannot hire|"
+                              r"must reside|not available|not open|in[- ]office|on[- ]site)\b", body, re.I)):
+        return "eligible", "The remote role explicitly welcomes worldwide applicants.", "remote"
     # Some boards flatten the location field into the role description.
     # Require agreement with a global remote title and no narrower workplace.
     if (remote and not scope and location.casefold() in {"", "remote"}

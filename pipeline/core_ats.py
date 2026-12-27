@@ -1213,6 +1213,11 @@ def _employer_board(html, careers_url, company):
         if len(name) < 5 or len(name) > 140:
             continue
         job = _normalize_job(name, company, "", url, "", "")
+        if vatrin:
+            metadata = [p.get_text(" ", strip=True) for p in link.select("p")]
+            if (len(metadata) == 2 and metadata[0] == name
+                    and re.fullmatch(r"Full Time, Partially Remote, Ramallah Office", metadata[1], re.I)):
+                job.update(location="Ramallah", job_type="fulltime", job_type_is_inferred=False)
         job.update(source="careers_summary")
         jobs[url] = job
     if jobs:
