@@ -561,6 +561,26 @@ def _international_openings(token, rows):
     return sorted(ordered, key=lambda r: (posting_key(r["job_url"]) not in explicit, priority(r)))[:12]
 
 
+REMOTE_BOARDS = {
+    "harvey": "Harvey", "langchain": "LangChain", "baseten": "Baseten",
+    "PostHog": "PostHog", "polygon-labs": "Polygon Labs",
+}
+
+
+def _remote_openings(token, rows):
+    from pipeline.core_posting import source_description
+    from pipeline.core_shortlist import candidate_path_matches
+    from pipeline.region_weighting import PATH_LABELS
+    link = re.compile(rf"https://jobs\.ashbyhq\.com/{re.escape(token)}/[a-f0-9-]{{36}}/?")
+    for row in rows:
+        if (row.get("is_remote") is not True or not row.get("date_posted")
+                or not link.fullmatch(row.get("job_url") or "")):
+            continue
+        posting = source_description(row)
+        if posting.quality == "source" and candidate_path_matches(row.get("title"), posting.body, PATH_LABELS):
+            yield row
+
+
 def employer_boards():
     """Direct employer boards add coverage independently of scraped aggregators."""
     from pipeline.core_ats import fetch_ashby_jobs, fetch_greenhouse_jobs, fetch_lever_jobs
@@ -577,6 +597,7 @@ def employer_boards():
         (fetch_ashby_jobs, "ElevenLabs", "ElevenLabs"),
         (fetch_ashby_jobs, "cohere", "Cohere"),
         *((fetch_ashby_jobs, token, name) for token, name in _INTERNATIONAL_BOARDS.items()),
+        *((fetch_ashby_jobs, token, name) for token, name in REMOTE_BOARDS.items()),
         *((fetch_greenhouse_jobs, token, name) for token, name in _GREENHOUSE_BOARDS.items()),
         *((fetch_greenhouse_jobs, token, name) for token, name in SPECIALIST_BOARDS.items()),
         *((fetch_lever_jobs, token, name) for token, name in _LEVER_BOARDS.items()),
@@ -617,6 +638,8 @@ def board_openings(token, rows):
     scoped = token in _INTERNATIONAL_BOARDS or token in _GREENHOUSE_BOARDS or token in _LEVER_BOARDS
     if scoped:
         rows = _international_openings(token, rows)
+    elif token in REMOTE_BOARDS:
+        rows = list(_remote_openings(token, rows))
     elif token in SPECIALIST_BOARDS:
         rows = _specialist_openings(token, rows)
     elif token in {"ElevenLabs", "cohere"}:
@@ -644,7 +667,7 @@ def board_openings(token, rows):
         row["source"] = "ats_" + token.lower().replace(" ", "-")
         # Only exact requisition labels count. EMEA or company-wide
         # distributed work policies never imply worldwide eligibility.
-        if scoped:
+        if scoped or token in REMOTE_BOARDS:
             continue
         if global_remote_only or re.fullmatch(
             r"Home based - Worldwide|Remote, Global", row.get("location") or "", re.I,

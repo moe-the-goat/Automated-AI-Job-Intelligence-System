@@ -51,7 +51,7 @@ def _delivery_topics(value, *, candidate):
 
 def employer_windows(raw, hours, filter_fn):
     """Mark listings outside the user's window without changing shared cache rows."""
-    from pipeline.core_search import SPECIALIST_BOARDS
+    from pipeline.core_search import REMOTE_BOARDS, SPECIALIST_BOARDS
     # Include even long-running evergreen openings if still listed this tick.
     pool = filter_fn(raw, hours_old=24 * 365 * 10).copy()
     if pool.empty:
@@ -64,7 +64,7 @@ def employer_windows(raw, hours, filter_fn):
     if "source" in pool:
         # New specialty boards must have a genuine in-window publication date.
         # Apply after sharing so different users can have different windows.
-        specialty = pool["source"].isin({"ats_" + token for token in SPECIALIST_BOARDS})
+        specialty = pool["source"].isin({"ats_" + token.lower() for token in (*SPECIALIST_BOARDS, *REMOTE_BOARDS)})
         keep &= ~specialty | fresh
     pool["still_hiring"] = ~fresh
     pool["listed_date"] = dates.dt.strftime("%Y-%m-%d").fillna("date unknown")

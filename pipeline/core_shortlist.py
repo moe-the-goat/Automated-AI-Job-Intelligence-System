@@ -292,7 +292,7 @@ def split_shortlist(frame, top_n, wildcard_count, paths):
     if "_no_known_gap" in frame:
         order.append("_no_known_gap")
     order.extend(["has_location_evidence", "_regional"])
-    order.extend(key for key in ("type_fit", "_complete_source", "_early", "_current_window") if key in frame)
+    order.extend(key for key in ("type_fit", "_complete_source", "_current_window", "_early") if key in frame)
     frame = frame.sort_values(order, ascending=False, kind="stable").drop(columns="_regional").reset_index(drop=True)
     if len(frame) <= top_n:
         return frame, frame.iloc[0:0]
@@ -329,8 +329,12 @@ def split_shortlist(frame, top_n, wildcard_count, paths):
     primary = reserved + [index for index in frame.index if index not in reserved_set][:top_n - len(reserved)]
     primary.sort()
     rest = frame.drop(primary)
+    # Keep exploration random within each tier. Do not spend a wildcard
+    # on an unrelated role while a complete, on-path alternative is waiting.
     wildcards = rest.sample(frac=1, random_state=42)
-    if repeated:
-        wildcards = wildcards.loc[sorted(wildcards.index, key=repeated.__contains__)]
+    tiers = [k for k in ("path_fit", "type_fit", "_complete_source", "_no_known_gap") if k in rest]
+    wildcards = (wildcards.assign(_new_employer=~wildcards.index.isin(repeated))
+                 .sort_values([*tiers, "_new_employer"], ascending=False, kind="stable")
+                 .drop(columns="_new_employer"))
     wildcards = wildcards.head(wildcard_count)
     return pd.concat([frame.loc[primary], wildcards], ignore_index=True), rest.drop(wildcards.index)

@@ -14,7 +14,7 @@ try {
     create function auth.uid() returns uuid language sql as
       $$ select current_setting('test.uid')::uuid $$;
   `);
-  for (const n of [1,2,4,11,20,21,22,23,25,26,27,36,37,38]) {
+  for (const n of [1,2,4,11,20,21,22,23,25,26,27,36,37,38,39]) {
     const file = readdirSync("migrations").find(f => f.startsWith(String(n).padStart(4,"0")+"_"));
     let sql = readFileSync("migrations/"+file,"utf8");
     // No pgvector in this fixture. Keep the real feedback and job result definitions.
