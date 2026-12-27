@@ -1,0 +1,9 @@
+# Historical discovery before ten qualifying searches
+
+Apply app migration 0038 after 0037. The original 0037 transaction stamped the existing preferences with the same time. The migration records the revision and cutoff for those accounts once. It intentionally skips later revisions because a past reset cannot safely be distinguished from an edit. Other environments must substitute their own verified 0037 timestamp. The app SQL test substitutes the disposable database's exact timestamp.
+
+A service-only view supplies up to 120 recent scored results from successful runs without failed email. Require match and technical scores of at least 70, experience fit of at least 60, logistics fit of 100 and no quality flags or explicit exclusion. The live 30-day or 90-day window applies to the original run date. Results recorded by the new learner cannot be imported. Pausing hides the view for that user. Reset, a CV or path change, or a meaningful saved search edit breaks the revision match permanently.
+
+The worker checks the current CV, career paths, level and location, collapses duplicates and requires a common skill across three distinct runs and employers. Historical terms can suggest one optional board query and at most one candidate before the normal review stage. They cannot increase ranking progress, change scores or stand in for source attribution. After ten qualifying searches only the regular planner runs. A missing view leaves ordinary observations available.
+
+Verify with the app's `node QA/check-learning.mjs`, the worker's `python -m pytest QA/regression/test_historical_learning.py` and the [offline rehearsal](rehearsal.md). The rehearsal first checks a historical trial against actual SQL, simulated verdicts and captured mail, then exercises the ordinary new-account path for 90 simulated days. No live provider is needed.

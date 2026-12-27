@@ -11,7 +11,7 @@ from pipeline.core_match import posting_key, text, is_internship, classify_posti
 from pipeline.cv_evidence import positive
 from pipeline.funnel import source
 from pipeline.learning_cost import execute, measured
-from pipeline import discovery
+from pipeline import discovery, historical_learning
 
 WARMUP = discovery.WARMUP
 FIELDS = ("search_learning_enabled", "learning_revision", "learning_changed_at", "learning_window_days")
@@ -238,12 +238,24 @@ def expand(client, user, run_id, ordinary, local, tracker, prepare_candidates, *
     try:
         session = Learning(user)
         session.history = _history(client, user, session)
-        if len(session.history) < WARMUP or any(h["run_id"]==run_id for h in session.history):
+        if any(h["run_id"]==run_id for h in session.history):
             return ordinary, session
+        historical = []
+        if len(session.history)<WARMUP:
+            if not any(s.get("origin")=="auto" and site in {"indeed","linkedin"} and session.returns.get(q)
+                       for q,(s,site) in session.options.items()):
+                return ordinary, session
+            try:
+                historical = historical_learning.candidates(client,session)
+            except Exception:
+                # A missing migration must never disable normal observation.
+                return ordinary, session
+            if not historical:
+                return ordinary, session
         for frame in (ordinary, local):
             for field in ("job_url","job_url_direct","verified_posting_url"):
                 session.excluded.update(posting_key(url) for url in frame.get(field, []))
-        candidates = _experiment(session, client, user, tracker, prepare_candidates, board)
+        candidates = _experiment(session, client, user, tracker, prepare_candidates, board, historical)
         if not candidates:
             return ordinary, session
         if not _current(client,user,session):
@@ -270,7 +282,7 @@ def limit_new(frame, session):
     return frame if keep.all() else frame.loc[keep].reset_index(drop=True)
 
 
-def _experiment(session, client, user, tracker, prepare_candidates, board):
+def _experiment(session, client, user, tracker, prepare_candidates, board, historical):
     # Read only feedback fields used for discovery, never notes or contact details.
     reactions = execute(client.table("feedback").select("user_id,title,job_url,company,feedback_type")
                         .eq("user_id",session.uid).order("submitted_at",desc=True).limit(200))
@@ -285,26 +297,25 @@ def _experiment(session, client, user, tracker, prepare_candidates, board):
     if (len({r["run_id"] for r in outcomes}) != len(outcomes)
             or any(r["user_id"] != session.uid or r["revision"] != session.revision for r in outcomes)):
         raise ValueError("Invalid discovery outcomes")
-    decision = discovery.plan(session.history,session.options,weights,session.level,
-                              available=session.returns,outcomes=outcomes)
-    if not decision:
-        return
-    q,term,mode = decision
-    search,site = session.options[q]
-    if q not in session.returns or not session.returns[q]:
-        return
     blocks = execute(client.table("feedback").select("user_id,company").eq("user_id",session.uid)
                      .eq("feedback_type","block_company").limit(1000))
     if len(blocks)>=1000 or any(row["user_id"]!=session.uid for row in blocks):
         return
     blocked = {" ".join(text(row["company"]).casefold().split()) for row in blocks}
-    if not _current(client,user,session):
+    terms = historical_learning.suggestions(historical,session,user,denied,blocked) if historical else set()
+    decision = discovery.plan(session.history,session.options,weights,session.level,
+                              available=session.returns,outcomes=outcomes,seed_terms=terms)
+    if not decision or not _current(client,user,session):
         return
+    q,term,mode = decision
+    search,site = session.options[q]
     if board is None:
         from jobspy import scrape_jobs as board
     candidates = discovery.explore(session,user,search,site,term,tracker,blocked,prepare_candidates,board,
                                     excluded=session.excluded | denied)
     if candidates is not None:
+        if mode=="historical":
+            candidates = candidates[:1]
         session.signals["trial"] = dict(query=q,term=term,mode=mode,added=len(candidates))
     return candidates
 
