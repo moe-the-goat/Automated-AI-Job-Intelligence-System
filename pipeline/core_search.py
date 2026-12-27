@@ -607,26 +607,9 @@ def fetch_international_employer_jobs(boards=None):
 
 
 def fetch_themuse_jobs(page=0, category=None):
-    """https://www.themuse.com/api/public/jobs — 500 req/hour without API key.
-
-    Response shape:
-      {"page": 0, "page_count": N, "items_per_page": 20, "total": N, "results": [
-        {"name": "...", "company": {"name": "..."}, "locations": [{"name": "Remote"}],
-         "refs": {"landing_page": "..."}, "publication_date": "ISO8601", ...}
-      ]}
-    """
-    try:
-        params = {"page": page}
-        if category:
-            params["category"] = category
-        url = "https://www.themuse.com/api/public/jobs"
-        response = requests.get(url, params=params, timeout=HTTP_TIMEOUT, headers={"User-Agent": USER_AGENT})
-        response.raise_for_status()
-        payload = response.json()
-        return parse_themuse_payload(payload)
-    except Exception as e:
-        logger.warning("Failed to fetch The Muse jobs: %s", e)
-        return pd.DataFrame()
+    """Keep the worker's zero-based page convention for the public connector."""
+    from pipeline.muse import public_jobs
+    return parse_themuse_payload({"results": public_jobs(page + 1, category)})
 
 
 def parse_themuse_payload(payload):
