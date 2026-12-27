@@ -185,7 +185,74 @@ def _palestine_hiring_signals(rows):
     return pd.DataFrame(rows)
 
 
-def fetch_himalayas_jobs(limit=100):
+_FEED_TERMS = {
+    "backend": "backend", "frontend": "frontend", "fullstack": "full stack",
+    "ai_ml": "machine learning", "data_science": "data scientist",
+    "data_analysis": "data analyst", "data_engineering": "data engineer",
+    "embedded": "firmware", "game": "game developer", "mobile": "mobile",
+    "qa": "quality assurance", "security": "security", "devops": "devops",
+}
+
+
+def search_segments(users, day=None):
+    """Eight shared, rotating search slots plus one general page per shard."""
+    from pipeline.countries import COUNTRIES
+    day = int(time.time() // 86400) if day is None else day
+    groups = set()
+    for user in users:
+        country = user.get("country_code")
+        level = {"entry": "Entry-level", "mid": "Mid-level", "senior": "Senior"}.get(
+            user.get("experience_level"), "")
+        terms = sorted({_FEED_TERMS[p] for p in user.get("paths") or () if p in _FEED_TERMS})
+        groups.add((country if country in COUNTRIES else "", level, tuple(terms or ["engineer"])))
+    ordered = sorted(groups)
+    if not ordered:
+        return ()
+    offset = day % len(ordered)
+    ordered = ordered[offset:] + ordered[:offset]
+    queries = []
+    for turn in range(max(len(terms) for _, _, terms in ordered) + 2):
+        for country, level, terms in ordered:
+            if turn < len(terms):
+                term = terms[(day + turn) % len(terms)]
+                query = (country, level, term)
+            elif turn == len(terms):
+                query = (country, level, "")
+            else:
+                query = (country, "", terms[day % len(terms)])
+            if query not in queries:
+                queries.append(query)
+            if len(queries) == 8:
+                return tuple(queries)
+    return tuple(queries)
+
+
+def _balanced_pages(base, segments, limit):
+    from itertools import zip_longest
+    from urllib.parse import urlencode
+    from pipeline.core_posting import source_description
+    urls = [base + "?limit=20"]
+    for code, level, term in segments[:8]:
+        params = {"sort": "recent", "country": code, "seniority": level, "q": term}
+        urls.append(base + "/search?" + urlencode({k:v for k,v in params.items() if v}))
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pages = [frame.to_dict("records") for frame in pool.map(_himalayas_page, urls)]
+    # Preserve a fair prefix for each query instead of truncating later pages.
+    merged = {}
+    for batch in zip_longest(*pages):
+        for row in batch:
+            if not row or not row.get("job_url"):
+                continue
+            first = merged.setdefault(row["job_url"], row)
+            if (first is not row and all(first.get(k) == row.get(k)
+                    for k in ("company", "title", "date_posted", "hiring_scope"))
+                    and source_description(first).quality != "source"
+                    and source_description(row).quality == "source"):
+                first.update(description=row["description"], description_completeness="full")
+    return _palestine_hiring_signals(list(merged.values())[:limit])
+
+
+def fetch_himalayas_jobs(limit=100, *, segments=()):
     """Keep the general feed and add a Palestine + worldwide engineering search.
 
     Each page caps at 20. A dedicated junior page avoids a senior-heavy first
@@ -193,6 +260,8 @@ def fetch_himalayas_jobs(limit=100):
     Every user still needs independent evidence of workplace eligibility.
     """
     base = "https://himalayas.app/jobs/api"
+    if segments:
+        return _balanced_pages(base, segments, limit)
     with ThreadPoolExecutor(max_workers=3) as pool:
         pages = list(pool.map(_himalayas_page, [
             f"{base}/search?country=PS&sort=recent&q=engineer&seniority=Entry-level",

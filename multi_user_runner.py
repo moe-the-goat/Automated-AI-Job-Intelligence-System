@@ -83,6 +83,7 @@ from pipeline.core_shortlist import shortlist_metadata, split_shortlist
 from pipeline.evaluation_queue import SECONDARY_SLOT_LIMIT, evaluate_queue
 from pipeline import review_dispatch, review_work, search_learning
 from pipeline.funnel import Funnel, before_ranking, digest_leads
+from pipeline.countries import residence
 # Transport: Gmail SMTP (sends to any recipient, no domain needed). Replaced
 # Resend, which required a verified custom domain to reach arbitrary addresses.
 from pipeline.core_email_smtp import send_email as send_email_transport
@@ -178,6 +179,7 @@ class _ApiCache:
         from pipeline.core_posting import ProbeBudget
         self.probe_budget = ProbeBudget()
         self.discovery_retry = {}
+        self.feed_segments = ()
         self.client = client
         self._cache: dict = {}
 
@@ -567,7 +569,10 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
         ("Remote First Jobs", fetch_remote_first_jobs),
         ("Employer ATS", fetch_international_employer_jobs),
     ]:
-        raw = api_cache.get(name, fetch_fn)
+        if name == "Himalayas" and getattr(api_cache, "feed_segments", ()):
+            raw = api_cache.get(name, lambda: fetch_himalayas_jobs(segments=api_cache.feed_segments))
+        else:
+            raw = api_cache.get(name, fetch_fn)
         if raw.empty:
             continue
         filtered = (employer_windows(raw, api_hours_old, filter_api_jobs) if name == "Employer ATS"
@@ -779,7 +784,13 @@ def _load_due_users(client, *, only_user_id: Optional[str] = None, skip_due_chec
     try:
         try:
             try:
-                resp = _run_pref_query(", ".join((_ext_cols, *_MOBILITY, *search_learning.FIELDS)))
+                columns = ", ".join((_ext_cols, *_MOBILITY, *search_learning.FIELDS))
+                try:
+                    resp = _run_pref_query(columns + ", home_country")
+                except Exception as exc:
+                    if not _missing_column(exc, "home_country"):
+                        raise
+                    resp = _run_pref_query(columns)
             except Exception as exc:
                 if not any(_missing_column(exc, key) for key in search_learning.FIELDS):
                     raise
@@ -868,6 +879,7 @@ def _load_due_users(client, *, only_user_id: Optional[str] = None, skip_due_chec
             # in ranking + surfaced in the verdict prompt. Empty → legacy behavior.
             "paths": (row.get("paths") if isinstance(row.get("paths"), list) else []),
             **{key: row.get(key) for key in _MOBILITY},
+            **residence(row),
             **{key: row.get(key) for key in search_learning.FIELDS},
             "search_queries": searches,
             # The scheduled time that made this user due — used as the ANCHOR for
@@ -2009,6 +2021,8 @@ def main(argv: Optional[list] = None) -> int:
         return 0
 
     api_cache = _ApiCache(client)
+    from pipeline.core_search import search_segments
+    api_cache.feed_segments = search_segments(users)
     # Shared local-market jobs: loaded from the collect-local artifact when sharded
     # (so shards don't each re-scrape), otherwise scraped once on first use.
     local_cache = (

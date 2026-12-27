@@ -351,6 +351,16 @@ MISSING_LOCATION = ("unknown", "The posting does not establish where this applic
 def classify_posting_location(row, description=None, home_country="Palestine"):
     """Return the eligibility state, evidence note, and evidenced hiring route."""
     state, note, route = _location_policy(row, description, home_country)
+    body = text(row.get("description") if description is None else description)
+    if home_country == "Unspecified":
+        if (state != "eligible" or route != "remote"
+                or re.search(r"\b(?:except|excludes?|excluding|authorization|authorisation|"
+                             r"citizenship|residents only|based in|must live)\b", body, re.I)):
+            return "unknown", "Set your country to check this workplace and hiring area.", ""
+    if state != "excluded" and re.search(
+            r"\b(?:citizenship (?:is )?required|citizens only|must be (?:a )?(?:\w+ ){0,3}citizen|"
+            r"must (?:already )?(?:have|hold) (?:valid )?work authori[sz]ation)\b", body, re.I):
+        return "unknown", "Residence alone does not establish citizenship or work authorization.", ""
     if state == "international" and row.get("needs_visa_sponsorship") is True:
         body = text(row.get("description") if description is None else description)
         if _NO_SPONSOR.search(body) or re.search(
