@@ -1,4 +1,5 @@
 """Public discovery only. No profile inputs, model calls or off-site link crawling."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import re
@@ -11,6 +12,9 @@ import requests
 from pipeline.core_ats import advertised_job_type
 from pipeline.core_posting import clean_description, source_description
 from pipeline.core_search import HTTP_TIMEOUT, USER_AGENT
+from pipeline.logging_setup import get_logger
+
+logger = get_logger(__name__)
 
 
 def _get(url, **params):
@@ -38,6 +42,69 @@ def _frame(rows):
         if source_description(row).quality == "source":
             valid.setdefault(row["job_url"], row)
     return pd.DataFrame(valid.values())
+
+
+# Shared, fixed queries. A full-text search can match a passing reference in
+# a description, so only retain technical titles for the specialty searches.
+_CATEGORIES = ("software-development", "data", "devops", "qa", "cybersecurity")
+_HARDWARE = r"\b(?:embedded|firmware|hardware|fpga|silicon|asic|robotics)\b"
+_GAMES = r"\b(?:game|games|gameplay|unity|unreal)\b"
+_SPECIALTIES = {
+    "android": r"\b(?:android|mobile|flutter|ios|react native)\b",
+    "firmware": _HARDWARE,
+    "embedded": _HARDWARE,
+    "FPGA": _HARDWARE,
+    "gameplay": _GAMES,
+    "unity": _GAMES,
+    "computer vision": r"computer vision|machine learning|deep learning|\b(?:ml|ai)\b|perception",
+    "intern": r"\bintern(?:ship)?\b|\bgraduate\b",
+    "junior": r"\b(?:junior|jr|graduate|entry[ -]level)\b",
+}
+_REMOTE_FIRST_LINK = re.compile(r"https://remotefirstjobs\.com/(?:companies/[\w-]+/)?jobs/[\w-]+/?")
+
+
+def _remote_first_page(key):
+    params = {"category": key} if key in _CATEGORIES else {"query": key}
+    try:
+        payload = _get("https://remotefirstjobs.com/api/search-jobs", **params).json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
+            raise ValueError("Missing jobs")
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("Remote First Jobs %s unavailable (%s)", key, type(exc).__name__)
+        return []
+    rows = []
+    for item in payload["jobs"][:100]:
+        fields = ("title", "company_name", "description", "url", "published_at")
+        if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k].strip() for k in fields):
+            continue
+        if not _REMOTE_FIRST_LINK.fullmatch(item["url"]):
+            continue
+        if key in _SPECIALTIES and not re.search(_SPECIALTIES[key], item["title"], re.I):
+            continue
+        countries = item.get("locations")
+        if not isinstance(countries, list) or not all(isinstance(c, str) and c.strip() for c in countries):
+            continue
+        try:
+            posted = datetime.fromisoformat(item["published_at"].replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        # Free API returns offset-less ISO timestamps. Use the same UTC
+        # convention as the existing feed window, never the time of import.
+        if posted.tzinfo is None:
+            posted = posted.replace(tzinfo=timezone.utc)
+        scope = "; ".join(countries)
+        rows.append(dict(title=item["title"].strip(), company=item["company_name"].strip(),
+                         job_url=item["url"], date_posted=posted.isoformat(),
+                         location=scope or "Remote", is_remote=True, hiring_scope=scope,
+                         description=item["description"], source="remote_first_jobs",
+                         job_type="internship" if item.get("seniority") == "intern" else None))
+    return rows
+
+
+def fetch_remote_first_jobs():
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pages = pool.map(_remote_first_page, (*_CATEGORIES, *_SPECIALTIES))
+        return _frame(row for page in pages for row in page)
 
 
 def fetch_anywhere_jobs():

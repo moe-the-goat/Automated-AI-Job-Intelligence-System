@@ -48,7 +48,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from pipeline.logging_setup import configure_logging, get_logger
-from pipeline.public_feeds import fetch_anywhere_jobs, fetch_hn_jobs, fetch_python_jobs
+from pipeline.public_feeds import fetch_anywhere_jobs, fetch_hn_jobs, fetch_python_jobs, fetch_remote_first_jobs
 from pipeline.core_search import (
     fetch_remotive_jobs,
     fetch_arbeitnow_jobs,
@@ -545,6 +545,7 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
         ("Real Work From Anywhere", fetch_anywhere_jobs),
         ("HN Hiring", fetch_hn_jobs),
         ("Python.org", fetch_python_jobs),
+        ("Remote First Jobs", fetch_remote_first_jobs),
         ("Employer ATS", fetch_international_employer_jobs),
     ]:
         raw = api_cache.get(name, fetch_fn)

@@ -771,6 +771,8 @@ def format_match_digest(matches, leads, feedback_url=None, today=None, *, saved_
                 ]
                 details = list(filter(None, details))
                 url = text(row.get("verified_posting_url")) or text(row.get("job_url"))
+                if url.startswith("https://remotefirstjobs.com/"):
+                    details.append("Source: Remote First Jobs")
                 actionable = bool(posting_key(url))
                 badge = _fit_badge(row)
                 if jobs is uncertain:

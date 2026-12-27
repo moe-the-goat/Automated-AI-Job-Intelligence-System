@@ -58,3 +58,54 @@ def test_python_rss_matches_index_by_url_and_preserves_commas():
         jobs = feeds.fetch_python_jobs()
     assert list(jobs.company) == ["Examples, Inc."]
     assert jobs.iloc[0].title == "Engineer, Computer Vision" and jobs.iloc[0].description == BODY
+
+
+def test_remote_first_jobs_handles_category_outages_duplicates_and_scope():
+    from pipeline.core_match import posting_eligibility
+    from pipeline.core_notify import format_match_digest
+    from multi_user_runner import _ApiCache
+
+    link = "https://remotefirstjobs.com/companies/example/jobs/embedded-123"
+    job = dict(title="Firmware Engineer", company_name="Example", url=link,
+               locations=["United States"], published_at=NOW.replace(tzinfo=None).isoformat(),
+               description=BODY, seniority="senior")
+
+    def get(url, **params):
+        if params.get("category") == "devops":
+            raise feeds.requests.Timeout()
+        return Mock(**{"json.return_value": {"jobs": [
+            job, None, dict(job, url="https://remotefirstjobs.com.evil/jobs/other"),
+            dict(job, url=link+"1", published_at="yesterday"),
+            dict(job, url=link+"2", locations="Worldwide"),
+            dict(job, url=link+"3", locations=[], title="Android Developer Intern", seniority="intern"),
+        ]}})
+
+    cache = _ApiCache()
+    with patch.object(feeds, "_get", side_effect=get) as http:
+        raw = cache.get("Remote First Jobs", feeds.fetch_remote_first_jobs)
+        assert cache.get("Remote First Jobs", feeds.fetch_remote_first_jobs) is raw
+        assert http.call_count == len(feeds._CATEGORIES) + len(feeds._SPECIALTIES)
+    assert list(raw.job_url) == [link, link+"3"]
+    assert posting_eligibility(raw.iloc[0], BODY)[0] == "excluded"
+    assert raw.iloc[1].job_type == "internship" and not raw.iloc[1].hiring_scope
+    assert posting_eligibility(raw.iloc[1], BODY)[0] == "unknown"
+    html, plain, _ = format_match_digest([], [raw.iloc[1].to_dict()])
+    for content in (html, plain):
+        assert "Remote First Jobs" in content and link+"3" in content
+
+
+def test_remote_first_jobs_keeps_specialists_and_levels_without_relaxing_profile_filters():
+    from pipeline.core_filter import apply_pipeline_filters
+    titles = ["Android Developer Intern", "Computer Vision Engineer", "Senior Firmware Engineer",
+              "QA Engineer", "Senior Security Engineer", "Game Developer", "Data Scientist"]
+    jobs = [dict(title=t, company_name="Example", description=BODY, locations=["France"],
+                 published_at=NOW.isoformat(), url=f"https://remotefirstjobs.com/jobs/test-{i}")
+            for i, t in enumerate(titles)]
+    with patch.object(feeds, "_get", return_value=Mock(**{"json.return_value": {"jobs": jobs}})):
+        raw = feeds.fetch_remote_first_jobs()
+    recent = filter_api_jobs(raw, 72)
+    assert set(recent.title) == set(titles)
+    entry = apply_pipeline_filters(recent.copy(), experience_level="entry", preserve_postings=True)
+    senior = apply_pipeline_filters(recent.copy(), experience_level="senior", preserve_postings=True)
+    assert "Senior Firmware Engineer" not in set(entry.title)
+    assert set(senior.title) == set(titles)
