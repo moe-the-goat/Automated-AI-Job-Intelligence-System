@@ -10,6 +10,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 import requests
+from pipeline import source_access
 from bs4 import BeautifulSoup
 
 from pipeline.core_match import posting_key, text
@@ -305,7 +306,8 @@ class ProbeBudget:
         return max(0, self.until.get(_bucket(url), 0) - monotonic())
 
     def pause(self, url, header):
-        self.until[_bucket(url)] = monotonic() + _retry_seconds(header)
+        host = _bucket(url)
+        self.until[host] = max(self.until.get(host, 0), monotonic() + _retry_seconds(header))
 
 
 _FETCH_COUNTS = ContextVar("posting_fetch_counts", default=None)
@@ -329,6 +331,9 @@ def _record(outcome):
 
 
 def _read_public(url):
+    if not source_access.can_read(url):
+        _record("restricted")
+        return "", url
     # Redirects may be useful for canonical job links. Keep them on approved
     # posting hosts and preserve the exact identity across the hop.
     state = _PROBE_STATE.get()

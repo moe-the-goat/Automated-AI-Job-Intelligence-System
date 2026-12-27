@@ -168,7 +168,8 @@ def test_indeed_country_error_does_not_discard_other_configured_boards():
     jobs = pd.DataFrame([BASE])
     jobspy = Mock(side_effect=[ValueError("Invalid country string: 'sri lanka'"), jobs])
     user = {"search_queries": [{"sites": ["indeed", "linkedin"], "country_indeed": "sri lanka"}]}
-    with patch.dict(sys.modules, {"jobspy": SimpleNamespace(scrape_jobs=jobspy)}):
+    with patch("pipeline.source_access.permitted", return_value=True), \
+            patch.dict(sys.modules, {"jobspy": SimpleNamespace(scrape_jobs=jobspy)}):
         with patch.object(_ApiCache, "get", return_value=pd.DataFrame()):
             with patch.dict("os.environ", {"GEMINI_API_KEY": ""}):
                 out = _scrape_for_user(user, _ApiCache())

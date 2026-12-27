@@ -1,0 +1,40 @@
+from unittest.mock import Mock, patch
+
+import pandas as pd
+from pipeline import core_local_sources, core_posting, employer_inventory
+from multi_user_runner import _guarded_board
+from QA.regression.test_quality_funnel import BODY
+
+
+def test_no_network_for_restricted_boards_or_regional_aliases():
+    spy = Mock()
+    with patch("requests.get") as read, patch("requests.head") as head:
+        assert _guarded_board(spy, {}, site_name=["linkedin"]).empty
+        url = "https://de.linkedin.com/jobs/view/123"
+        assert not core_local_sources._live_search_hit(dict(job_url=url))
+        assert not core_posting.fetch_posting_description(url, {})
+        spy.assert_not_called()
+        read.assert_not_called()
+        head.assert_not_called()
+
+
+def test_remote_suffix_requires_consistent_requisition_and_location():
+    url = "https://boards.greenhouse.io/acme/jobs/12"
+    role = dict(source="ats_acme", company="Acme", title="Engineer", location="Remote",
+                job_url=url, description=BODY, description_completeness="full")
+    lead = dict(role, source="linkedin", job_url="https://www.linkedin.com/jobs/view/345",
+                job_url_direct=url, title="Engineer (Remote)", description="")
+    def size(item):
+        return len(employer_inventory.prefer_requisitions(pd.DataFrame([item, role])))
+    assert size(lead) == 1
+    for conflict in (dict(company="Other"), dict(location="Berlin"), dict(title="Senior Engineer"),
+                     dict(job_url_direct=url+"2")):
+        assert size(dict(lead, **conflict)) == 2
+
+
+def test_retry_window_cannot_shorten_an_existing_pause():
+    budget = core_posting.ProbeBudget()
+    with patch("pipeline.core_posting.monotonic", return_value=10):
+        budget.pause("https://indeed.com", "600")
+        budget.pause("https://www.indeed.com", "10")
+        assert budget.delay("https://indeed.com") == 600

@@ -22,6 +22,7 @@ GATHERS the raw local jobs.
 
 import os
 import re
+from pipeline import source_access
 import time
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
@@ -169,7 +170,7 @@ def ddg_search_for_jobs(company_name, domain, linkedin_handle=None):
         else:
             q1 = f'site:linkedin.com/posts {short_name} (hiring OR vacancy OR "looking for" OR job)'
             logger.info("Searching LinkedIn Posts for: %s (using '%s')...", company_name, short_name)
-        res1 = web_search(q1, max_results=3, timelimit="w")  # past week (DDG fallback only)
+        res1 = web_search(q1, max_results=3, timelimit="w") if source_access.permitted("linkedin") else []
         cutoff = datetime.now(timezone.utc) - timedelta(days=LOCAL_LOOKBACK_DAYS)
         for r in res1:
             title = r.get("title", "")
@@ -480,7 +481,7 @@ def _rotate(rows, day):
 def _live_search_hit(job):
     """Keep only a positive response for the exact link, not a login redirect."""
     url = text(job.get("job_url"))
-    if not url.startswith("https://") or not posting_key(url):
+    if not url.startswith("https://") or not posting_key(url) or not source_access.can_read(url):
         return False
     try:
         return 200 <= requests.head(url, timeout=4, allow_redirects=False).status_code < 300
@@ -578,6 +579,8 @@ def _collect_companies(frame, gemini_key, lookback_days, deadline, raw_jobs, sta
     empty = 0
     ordered = _rotate(companies, day)
     for name, _, _ in ordered:
+        if not source_access.permitted("linkedin"):
+            break
         if time.monotonic() >= stage_end or empty >= 8:
             stops += 1
             break
@@ -728,7 +731,7 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
         regional = _regional_linkedin_jobs(
             scrape_jobs, lookback_days, nvidia_fallback=not direct,
             deadline=min(deadline, time.monotonic() + 120),
-        )
+        ) if source_access.permitted("linkedin") else []
         logger.info("Regional LinkedIn contributed %d distinct listing(s).", len(regional))
         if regional:
             stats["jobspy_jobs"] += len(regional)
@@ -756,7 +759,7 @@ def drop_dead_ddg_urls(raw_jobs):
     def _is_ddg(j):
         return str(j.get("source", "")).startswith("ddg_")
 
-    ddg_urls = [j.get("job_url") for j in raw_jobs if _is_ddg(j) and j.get("job_url")]
+    ddg_urls = [j.get("job_url") for j in raw_jobs if _is_ddg(j) and source_access.can_read(j.get("job_url"))]
     if not ddg_urls:
         return raw_jobs
 

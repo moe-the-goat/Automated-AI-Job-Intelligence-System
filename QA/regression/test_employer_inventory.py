@@ -189,7 +189,8 @@ def test_linkedin_throttle_or_outage_does_not_erase_indeed():
                 raise error
             return pd.DataFrame([dict(job(2), site="indeed")])
         spy = Mock(side_effect=scrape)
-        with patch.dict("sys.modules", jobspy=SimpleNamespace(scrape_jobs=spy)), \
+        with patch("pipeline.source_access.permitted", return_value=True), \
+                patch.dict("sys.modules", jobspy=SimpleNamespace(scrape_jobs=spy)), \
                 patch.object(_ApiCache, "get", return_value=pd.DataFrame()):
             out = _scrape_for_user({"search_queries": searches}, _ApiCache())
         assert spy.call_count == calls and out.site.tolist() == ["indeed", "indeed"]

@@ -485,7 +485,10 @@ def _run_ai_loop(df, cv_text, *,
 
 def _guarded_board(board, retry, **options):
     """Share board cooldowns between saved searches and optional trials."""
+    from pipeline import source_access
     site, = options["site_name"]
+    if not source_access.permitted(site):
+        return pd.DataFrame()
     if retry.get(site, 0) > time.monotonic():
         return pd.DataFrame()
     if board is None:
@@ -532,6 +535,9 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
         # site's results. Keep the requested per-site cap and never retry
         # an already successful site after an unrelated failure.
         for site in dict.fromkeys(sites):
+            from pipeline import source_access
+            if not source_access.permitted(site):
+                continue
             try:
                 jobs = _guarded_board(scrape_jobs, api_cache.discovery_retry, **{**options, "site_name": [site],
                                      "country_indeed": options["country_indeed"] if site == "indeed" else "USA"})

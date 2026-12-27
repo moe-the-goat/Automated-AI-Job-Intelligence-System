@@ -118,6 +118,7 @@ def test_multiple_roles_on_one_careers_page_keep_separate_history():
     assert list(remaining.title) == ["Frontend Engineer"]
 
 
+@patch("pipeline.source_access.permitted", new=lambda site: True)  # Mock adapter only
 def test_shared_jobs_board_does_not_inherit_the_searched_employer():
     from pipeline.core_local_sources import ddg_search_for_jobs
     from pipeline.url_validation import is_specific_job_url_like

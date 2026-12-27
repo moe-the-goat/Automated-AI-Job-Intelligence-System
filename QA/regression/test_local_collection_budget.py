@@ -15,7 +15,8 @@ def _collect(frame, clock, employer, linkedin, web, seconds=1260):
     rows = []
     checkpoints = []
     counts = dict(ats_jobs=0, ddg_jobs=0, jobspy_jobs=0)
-    with patch.object(source, "AtsCache") as cache, patch.object(source, "save_careers_cache") as save, \
+    with patch("pipeline.source_access.permitted", return_value=True), \
+            patch.object(source, "AtsCache") as cache, patch.object(source, "save_careers_cache") as save, \
             patch.object(source, "get_ats_jobs", side_effect=employer), \
             patch("time.monotonic", side_effect=lambda: clock[0]), \
             patch.dict("sys.modules", {"jobspy": SimpleNamespace(scrape_jobs=linkedin)}), \

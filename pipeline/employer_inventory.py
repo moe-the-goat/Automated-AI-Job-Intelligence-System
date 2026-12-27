@@ -49,6 +49,16 @@ def _same_opening(lead, role):
     return len(body) >= 240 and body in _identity(clean_description(role.get("description")))
 
 
+def _pointer_title(row):
+    """Ignore a display suffix only for an independently verified remote location."""
+    title = _identity(row.get("title"))
+    location = _identity(row.get("location"))
+    if (re.search(r"\b(?:remote|home based)\b", location)
+            and not re.search(r"\b(?:hybrid|on.?site|not remote)\b", location)):
+        return re.sub(r"\s+(?:\(remote\)|[-–—] remote)$", "", title)
+    return title
+
+
 def prefer_requisitions(frame, other=None):
     """Keep the independently listed role, including its original date and scope.
 
@@ -57,7 +67,7 @@ def prefer_requisitions(frame, other=None):
     if frame.empty:
         return frame
     rows = frame.to_dict("records")
-    boards, links = {}, {}
+    boards, links, pointers = {}, {}, {}
     for row in rows + (other.to_dict("records") if other is not None else []):
         key = posting_key(row.get("job_url"))
         title = _identity(row.get("title"))
@@ -65,6 +75,7 @@ def prefer_requisitions(frame, other=None):
             continue
         if text(row.get("source")).startswith("ats_") and source_description(row).quality == "source":
             boards.setdefault(title, {})[key] = row
+            pointers.setdefault(key, []).append(row)
         if key.startswith("https://www.linkedin.com/jobs/view/"):
             direct = text(row.get("job_url_direct"))
             if supported_posting(direct, alternate=True):
@@ -92,6 +103,12 @@ def prefer_requisitions(frame, other=None):
                     frame["job_url_direct"] = frame["job_url_direct"].astype(object)
                 frame.iat[index, frame.columns.get_loc("job_url_direct")] = direct
         candidates = boards.get(title, {})
+        if linkedin and direct and len(pointers.get(direct, [])) == 1:
+            target = pointers[direct][0]
+            if (_identity(lead.get("location")) == _identity(target.get("location"))
+                    and _pointer_title(lead) == _pointer_title(target)
+                    and _same_company(target.get("company"), lead.get("company"))):
+                continue
         role = candidates.get(direct)
         if role and direct != key and _same_company(role.get("company"), lead.get("company")):
             continue
