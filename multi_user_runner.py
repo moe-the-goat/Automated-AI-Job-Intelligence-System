@@ -496,6 +496,8 @@ def _guarded_board(board, retry, *, budget=None, **options):
     # Use the same provider key as posting lookups. Never send user search
     # terms to the shared cooldown ledger.
     url = "https://indeed.com" if site == "indeed" else None
+    if budget and url and budget.delay(url):
+        return pd.DataFrame()
     ticket = budget.permit(url) if budget and url else 0
     if ticket > 0:
         retry[site] = time.monotonic() + ticket
@@ -512,11 +514,10 @@ def _guarded_board(board, retry, *, budget=None, **options):
         if getattr(response, "status_code", None) in (401, 403, 429, 503):
             from pipeline.core_posting import _retry_seconds
             delay = _retry_seconds(response.headers.get("Retry-After") or 300)
-            if response.status_code in (401, 403):
-                delay = max(86400, delay)
+            denied = response.status_code in (401, 403)
             if budget and url:
-                budget.pause(url, int(delay) + 1)
-            retry[site] = time.monotonic() + delay
+                budget.pause(url, int(delay) + 1, denied=denied)
+            retry[site] = float("inf") if denied else time.monotonic() + delay
         raise
 
 
@@ -1565,7 +1566,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 if resume:
                     work.begin_delivery()
                 if not dry_run:
-                    _finalize_run(client, run_id, status="success", **stats)
+                    _finalize_run(client, run_id, status="success", **stats,
+                                  search_counts=None if resume else audit.summary())
                     search_learning.diagnostics(client, user, run_id, prior=trial)
                     tracker.save()
                 return
@@ -1596,7 +1598,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 if resume:
                     work.begin_delivery()
                 if not dry_run:
-                    _finalize_run(client, run_id, status="success", **stats)
+                    _finalize_run(client, run_id, status="success", **stats,
+                                  search_counts=None if resume else audit.summary())
                     search_learning.diagnostics(client, user, run_id, prior=trial)
                     tracker.save()
                 return
@@ -1627,7 +1630,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 else:
                     if resume:
                         work.begin_delivery()
-                    _finalize_run(client, run_id, status="success", **stats)
+                    _finalize_run(client, run_id, status="success", **stats,
+                                  search_counts=None if resume else audit.summary())
                     search_learning.diagnostics(client, user, run_id, prior=trial)
                     save_turn(client, user_id, run_id, admitted)
                 return
@@ -1703,7 +1707,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 if resume:
                     work.begin_delivery()
                 if not dry_run:
-                    _finalize_run(client, run_id, status="success", **stats)
+                    _finalize_run(client, run_id, status="success", **stats,
+                                  search_counts=None if resume else audit.summary())
                     search_learning.diagnostics(client, user, run_id, prior=trial)
                     save_turn(client, user_id, run_id, admitted)
                     tracker.save()

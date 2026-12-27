@@ -65,3 +65,20 @@ def test_discovery_and_detail_share_provider_pause_without_search_terms():
     spy.assert_not_called()
     client.rpc.assert_called_once_with("source_permit", {"p_host": "indeed.com"})
     assert retry["indeed"] > 0
+
+
+def test_access_denial_requires_review_across_saved_searches_and_details():
+    client = Mock()
+    budget = core_posting.ProbeBudget(client)
+    client.rpc.return_value.execute.return_value.data = 0
+    error = RuntimeError("denied")
+    error.response = Mock(status_code=403, headers={})
+    board = Mock(side_effect=error)
+    try:
+        _guarded_board(board, {}, budget=budget, site_name=["indeed"])
+    except RuntimeError:
+        pass
+    assert budget.delay("https://indeed.com") == float("inf")
+    client.rpc.assert_called_with("source_permit", {"p_host":"indeed.com", "p_wait":-1})
+    assert _guarded_board(board, {}, budget=budget, site_name=["indeed"]).empty
+    board.assert_called_once()

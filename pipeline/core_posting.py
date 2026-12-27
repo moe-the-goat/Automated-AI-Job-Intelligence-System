@@ -323,14 +323,14 @@ class ProbeBudget:
     def delay(self, url):
         return max(0, self.until.get(_bucket(url), 0) - monotonic())
 
-    def pause(self, url, header):
+    def pause(self, url, header, *, denied=False):
         host = _bucket(url)
         from math import ceil
-        delay = ceil(_retry_seconds(header))
+        delay = float("inf") if denied else ceil(_retry_seconds(header))
         self.until[host] = max(self.until.get(host, 0), monotonic() + delay)
         if self.client is not None:
             try:
-                self.client.rpc("source_permit", {"p_host": host, "p_wait": delay}).execute()
+                self.client.rpc("source_permit", {"p_host": host, "p_wait": -1 if denied else delay}).execute()
             except Exception:
                 _record("ledger_unavailable")
 
@@ -373,6 +373,7 @@ def _read_public(url):
         _record("cooldown_skipped")
         return "", url
     for _ in range(2):
+        _record("transport_attempt")
         with requests.get(
             url, timeout=(3, 5), allow_redirects=False, stream=True,
             headers={"User-Agent": "Mozilla/5.0 (compatible; JobAlerts/1.0)"},
@@ -385,8 +386,8 @@ def _read_public(url):
                 continue
             if response.status_code != 200:
                 if state and response.status_code in (429, 503, 401, 403):
-                    state.pause(url, 86400 if response.status_code in (401, 403)
-                                else response.headers.get("Retry-After"))
+                    state.pause(url, response.headers.get("Retry-After"),
+                                denied=response.status_code in (401, 403))
                 _record(f"http_{response.status_code}")
                 return "", url
             content = bytearray()
