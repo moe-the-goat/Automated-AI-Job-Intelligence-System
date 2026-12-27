@@ -78,7 +78,7 @@ _OTHER_ACTOR = re.compile(
     r"(?:use[sd]?|using|ship(?:s|ping|ped)?|build(?:s|ing)?|built|develop(?:s|ing|ed)?)\b", re.I)
 _ASSIGNED = re.compile(
     r"^(?:you(?:['’]ll| will) (?:be |work directly with (?:our founder|the team)"
-    r"(?:, [\w’-]+(?: [\w’-]+){0,3})?, )|you are responsible for )"
+    r"(?:, [\w’-]+(?: [\w’-]+){0,3} ?)?, )|you are responsible for )"
     r"(?:shipping|building|testing|maintaining|deploying|implementing|developing)\s+"
     r"(?:new |our |the )?(?:features?|improvements?|services?|tools?|applications?|"
     r"models?|systems?|pipelines?|tests?|firmware|software|apis?|sdks?|dashboards?)\b", re.I)
@@ -170,14 +170,48 @@ def _required_sections(body):
 
 def _duties(body, *, long_sentences=False):
     for section in _required_sections(body):
+        # HTML link text can put a person's name on its own line. Join
+        # only a comma-delimited apposition in an applicant duty. Keep
+        # whitespace before the second comma so the quote stays literal.
+        section = re.sub(
+            r"(?i)(you(?:['’]ll| will) work directly with (?:our founder|the team),)"
+            r"\s*\n\s*([\w’-]+(?: [\w’-]+){0,3})\s*\n\s*(, [a-z]+ing\b)",
+            r"\1 \2 \3", section)
         lines = _ROLE_BREAK.sub("\n", _LINUX_PREFERENCE.sub("\n", section))
         for quote, terms, duty in _lines(lines, _ROLE, long_sentences=long_sentences):
             if pair := _FRAMEWORK_PAIR.fullmatch(quote):
                 # A broad mention of machine learning cannot prove use of
                 # a framework. Keep the language as the literal anchor.
                 yield quote, {pair["language"].casefold()}
-            elif duty:
+            elif duty or (re.match(r"^Data work (?:against|with|using) ", quote, re.I)
+                          and len(terms - _SUPPORTING) >= 2
+                          and re.search(r"(?im)^what you (?:would|will) work on[ \t]*\n"
+                                        r"(?:[^\n]{1,200}\n){0,3}" + re.escape(quote), section)):
                 yield quote, terms
+
+
+def novice_code_evidence(cv, body):
+    """An entry internship's basic code-edit task can be proven by actual coding work."""
+    duties = re.compile(
+        r"(?:make (?:small )?changes to (?:existing )?code(?: with guidance)?|"
+        r"help identify and fix bugs|modify existing code under supervision)\.?", re.I)
+    if not re.search(r"\b(?:beginners|students|programming fundamentals|basic understanding of programming)\b",
+                     body, re.I):
+        return "", ""
+    for section in _required_sections(body):
+        for line in section.splitlines():
+            role = line.strip(" -*•")
+            if not duties.fullmatch(role) or not positive(role, body):
+                continue
+            for quote, terms, action in _cv_lines(cv):
+                if (action and terms & _LANGUAGES and positive(quote, cv)
+                        and re.match(r"^(?:built|developed|implemented|wrote|maintained)\b", quote, re.I)
+                        and re.search(r"\b(?:API|app|application|service|agent|software|code|library|SDK)\b",
+                                      quote, re.I)):
+                    if "bugs" in role.lower() and not re.search(r"\b(?:debugged|fixed bugs)\b", quote, re.I):
+                        continue
+                    return quote, role
+    return "", ""
 
 
 _CATEGORY_NAME = (r"(?:programming(?: languages)?|engineering|frameworks|languages|tools|"

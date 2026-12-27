@@ -352,7 +352,7 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
     """Return the eligibility state, evidence note, and evidenced hiring route."""
     state, note, route = _location_policy(row, description, home_country)
     body = text(row.get("description") if description is None else description)
-    if home_country == "Unspecified":
+    if home_country == "Unspecified" and not _CLOSED.search(body):
         if (state != "eligible" or route != "remote"
                 or re.search(r"\b(?:except|excludes?|excluding|authorization|authorisation|"
                              r"citizenship|residents only|based in|must live)\b", body, re.I)):
@@ -1159,6 +1159,11 @@ def assess_match(row, result, cv_text, description, experience_level, *, posting
                            {m[1] for m in _EXPECTED_UNDERGRAD.finditer(resume)} == {cohort[1]})
             found_cv, found_role = recover(cv_text, body, *hints, long_sentences=True,
                                            graduate_cohort=aligned)
+            if (not found_cv and experience_level == "entry" and is_internship(row)
+                    and re.search(r"\b(?:developer|software|programming)\b", text(row.get("title")), re.I)
+                    and not any(hints)):
+                from pipeline.cv_evidence import novice_code_evidence
+                found_cv, found_role = novice_code_evidence(resume, body)
         if found_cv and found_role:
             cv_quote, role_quote = found_cv, found_role
             evidence = True
