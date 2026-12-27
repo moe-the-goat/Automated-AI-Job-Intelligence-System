@@ -444,6 +444,8 @@ def parse_ashby_payload(payload, company_name):
             out[-1]["secondary_locations"] = places
         if j.get("isRemote") is True and j.get("workplaceType") in ("Remote", None):
             out[-1]["is_remote"] = True
+        elif j.get("isRemote") is False or j.get("workplaceType") in ("OnSite", "Hybrid"):
+            out[-1]["is_remote"] = False
     return out
 
 

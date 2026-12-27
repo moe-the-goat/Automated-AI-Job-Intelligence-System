@@ -437,8 +437,15 @@ def _location_policy(row, description, home_country):
         return "unknown", "The employer careers page needs a check for this role's full requirements.", ""
     if _CLOSED.search(body):
         return "excluded", "The posting says applications are closed.", ""
-    if text(row.get("source")) == "ats_macrocoderz" and home not in _scope_names(scope):
+    publisher_list = (text(row.get("source")) == "ats_discovery_public" and scope
+                      and scope != "Worldwide")
+    if (text(row.get("source")) == "ats_macrocoderz" or publisher_list) and home not in _scope_names(scope):
         return "excluded", "The published applicant country list does not include your country.", ""
+    if (text(row.get("source")) == "ats_discovery_public"
+            and re.search(r"\b(?:almost anywhere|where (?:our |the )?EOR|where we can (?:hire|employ)|"
+                          r"only in countries|eligibility (?:may )?var(?:y|ies) (?:by|depending on) (?:your )?location)"
+                          r"\b", body, re.I)):
+        return "unknown", "Confirm whether the employer can hire in your country.", ""
     # Punctuation in country abbreviations is not a sentence boundary.
     # Preserve country lists while retaining sentence boundaries.
     body = re.sub(r"\bU\.(S|K)\.(?:A\.)?(?=[,;)]|\s+(?:or|and|only|residents?|citizens?|work)\b)",

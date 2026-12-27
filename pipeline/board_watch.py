@@ -42,7 +42,9 @@ def identity(vendor, token, url):
     elif vendor in ("lever", "ashby"):
         if host != {"lever": "jobs.lever.co", "ashby": "jobs.ashbyhq.com"}[vendor]:
             return ""
-        if parts.query or not re.fullmatch(rf"/{re.escape(token)}/{_UUID}/?", parts.path):
+        # Ashby returns a canonical tenant spelling even for a lower-case board link.
+        flags = re.ASCII | re.I if vendor == "ashby" else 0
+        if parts.query or not re.fullmatch(rf"/{re.escape(token)}/{_UUID}/?", parts.path, flags):
             return ""
     else:
         return ""

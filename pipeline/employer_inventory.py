@@ -20,7 +20,7 @@ from pipeline.run_mode import preview
 
 logger = logging.getLogger(__name__)
 # Bump on parser, registry policy or evidence changes.
-VERSION = "7"
+VERSION = "8"
 PUBLIC_FIELDS = (
     "source", "title", "company", "location", "secondary_locations", "job_url",
     "description", "description_completeness", "job_type", "job_type_is_inferred",
@@ -57,6 +57,24 @@ def _pointer_title(row):
             and not re.search(r"\b(?:hybrid|on.?site|not remote)\b", location)):
         return re.sub(r"\s+(?:\(remote\)|[-–—] remote)$", "", title)
     return title
+
+
+def _same_remote_copy(lead, role):
+    """Some directories remove hyperlinks and publish the copy as new."""
+    if (text(lead.get("source")) != "remote_first_jobs" or text(lead.get("hiring_scope"))
+            or _identity(lead.get("location")) != "remote"
+            or _identity(role.get("location")) not in {"remote", "remote, global", "remote, worldwide"}
+            or text(role.get("secondary_locations")) not in {"", "[]"}
+            or text(role.get("is_remote")).lower() != "true"
+            or not _same_company(role.get("company"), lead.get("company"))):
+        return False
+
+    def words(row):
+        body = re.sub(r"https?://[^\s)]+", "", source_description(row).body)
+        return re.findall(r"[\w+#]+", body.casefold())
+
+    body = words(lead)
+    return len(body) >= 100 and body == words(role)
 
 
 def prefer_requisitions(frame, other=None):
@@ -103,6 +121,8 @@ def prefer_requisitions(frame, other=None):
                     frame["job_url_direct"] = frame["job_url_direct"].astype(object)
                 frame.iat[index, frame.columns.get_loc("job_url_direct")] = direct
         candidates = boards.get(title, {})
+        if len(candidates) == 1 and _same_remote_copy(lead, next(iter(candidates.values()))):
+            continue
         if linkedin and direct and len(pointers.get(direct, [])) == 1:
             target = pointers[direct][0]
             if (_identity(lead.get("location")) == _identity(target.get("location"))

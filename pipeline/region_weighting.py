@@ -305,7 +305,7 @@ PATH_ROLE_PATTERNS = {
     "qa": (r"\bqa\b", r"\bquality\s+assurance\b", r"\btest\s+(?:engineer|automation)\b",
            r"\bsdet\b", r"\bautomation\s+engineer\b"),
     "security": (r"أمن (?:المعلومات|سيبراني)|الأمن السيبراني", r"\bsecurity\s+(?:engineer|analyst)\b", r"\bappsec\b", r"\binfosec\b",
-                 r"\bpenetration\s+tester\b", r"\bcyber\s*security\b"),
+                 r"\bpenetration\s+tester\b", r"\bcyber\s*security\b", r"\bsecops\s+(?:engineer|analyst)\b"),
     "embedded": (r"\bembedded\b", r"\bfirmware\b", r"\brtos\b", r"\biot\b", r"\blinux kernel engineer\b",
                  r"\bhardware\s+engineer\b"),
     "game": (r"\bgame\s+(?:developer|engineer|programmer)\b", r"\bunity\b",

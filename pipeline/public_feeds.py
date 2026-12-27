@@ -165,6 +165,8 @@ def fetch_hn_jobs():
     story = _get(_HN + "/items/" + str(thread["objectID"])).json()
     if story.get("author") != "whoishiring" or story.get("title") != thread["title"]:
         return pd.DataFrame()
+    from pipeline.employer_discovery import hiring_boards
+    seeds = hiring_boards(story)
     rows = []
     for post in story.get("children", []):
         # Only single-role employer posts. Replies and multi-role ads can
@@ -189,4 +191,6 @@ def fetch_hn_jobs():
                          job_type=next(iter(types)) if len(types) == 1 else None,
                          job_url=f"https://news.ycombinator.com/item?id={post['id']}",
                          description=body, date_posted=post.get("created_at"), source="hn_hiring"))
-    return _frame(rows)
+    frame = _frame(rows)
+    frame.attrs["public_boards"] = seeds
+    return frame

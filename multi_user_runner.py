@@ -575,6 +575,12 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
 
     # 2) Shared public APIs (cached across users this tick)
     api_hours_old = int(user_row.get("api_hours_old", 72))
+    from pipeline.employer_discovery import discover
+
+    def public_boards():
+        return discover(api_cache.get("HN Hiring", fetch_hn_jobs),
+                        api_cache.get("Real Work From Anywhere", fetch_anywhere_jobs), api_cache)
+
     for name, fetch_fn in [
         ("Remotive", fetch_remotive_jobs),
         ("Arbeitnow", fetch_arbeitnow_jobs),
@@ -588,6 +594,7 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
         ("Python.org", fetch_python_jobs),
         ("Remote First Jobs", fetch_remote_first_jobs),
         ("Employer ATS", fetch_international_employer_jobs),
+        ("Discovered employers", public_boards),
     ]:
         if name == "Himalayas" and getattr(api_cache, "feed_segments", ()):
             raw = api_cache.get(name, lambda: fetch_himalayas_jobs(segments=api_cache.feed_segments))
@@ -595,7 +602,8 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
             raw = api_cache.get(name, fetch_fn)
         if raw.empty:
             continue
-        filtered = (employer_windows(raw, api_hours_old, filter_api_jobs) if name == "Employer ATS"
+        filtered = (employer_windows(raw, api_hours_old, filter_api_jobs)
+                    if name in {"Employer ATS", "Discovered employers"}
                     else filter_api_jobs(raw, hours_old=api_hours_old))
         if not filtered.empty:
             all_dfs.append(filtered)
@@ -669,7 +677,7 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
             continue
         row["company"] = posting_text(row.get("company"))
         channel = posting_text(row.get("source"))
-        if blocked_companies and channel in {"ats_discovery_clera", "followed_board"}:
+        if blocked_companies and channel in {"ats_discovery_clera", "followed_board", "ats_discovery_public"}:
             # An agency can conceal its client. A tenant ID is not a verified
             # legal company name either. Never bypass a user's manual block.
             if channel == "ats_discovery_clera":
@@ -703,6 +711,14 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
         viable, _ = quick_viability_check(row, experience_level=experience_level, legacy_geo=False)
         if viable and not mandatory_mismatch(row, body, user.get("cv_text") or ""):
             row.update(shortlist_metadata(row, paths, body))
+            if channel == "ats_discovery_public":
+                from pipeline.core_match import classify_posting_location
+                state, _, route = classify_posting_location(row, body, row["home_country"])
+                if (not row["_complete_source"] or state not in {"eligible", "international"}
+                        or (route != "remote" and not any(
+                            q.get("is_remote") is False and (not q.get("job_type") or q["job_type"] == job_type)
+                            for q in user.get("search_queries", [])))):
+                    continue
             if channel in {"arbeitnow_local", "himalayas_entry"}:
                 route = "local" if channel == "arbeitnow_local" else "remote"
                 if (not row["_complete_source"] or row["hiring_route"] != route
