@@ -4,11 +4,26 @@ Local synthetic measurements on Windows, AMD64, Python 3.11.9 and pandas 2.3.0. 
 
 ## Adaptive discovery
 
-Run `python -X utf8 QA/benchmark_discovery.py` in the worker repository. Socket connections are blocked. The benchmark covers query attribution, scoring-independent title extraction, history validation, feedback and block reads, trial planning, a fake board, the real deterministic screening pipeline and a simulated history insert. There are 100 baseline candidates, 30 history records with 100 hits and 200 title observations each, one automatic query, five synthetic returns and three extra leads per measured run. The worker made no AI or embedding calls. After three warm-ups, 30 trials took 249.07 ms at the median and 284.67 ms at p95. An additional pass peaked at 6,371,448 bytes of tracked Python allocations. Seven simulated database requests transferred 24,973 bytes of compact write payloads and 752,281 bytes of response bodies per trial. These figures exclude remote latency, headers and the board's own network overhead.
+Run `python -X utf8 QA/benchmark_discovery.py` in the worker repository. Socket connections are blocked. The benchmark covers query attribution, scoring-independent title extraction, history validation, feedback and block reads, trial planning, a fake board, the real deterministic screening pipeline and a simulated history insert. There are 100 baseline candidates, 30 history records with 100 hits and 200 title observations each, one automatic query, five synthetic returns and three admitted postings. After three warm-ups, 30 trials took 253.06 ms at the median and 297.51 ms at p95. An additional pass peaked at 6,240,740 bytes of tracked Python allocations. Seven simulated database requests transferred 24,525 bytes of compact write payloads and 752,002 bytes of response bodies per trial. These timings exclude remote latency and normal AI review. The benchmark simulates verdicts. No live calls were made.
 
 The extra board query has a cost in network traffic and worker time. One board query can involve several HTTP requests, including LinkedIn descriptions. Only automatic Indeed and LinkedIn searches are eligible as templates. After ten qualifying runs, the worker can test one public occupational phrase when a template has at least three nonempty observations with fewer than 10% exclusive eligible results. A phrase needs at least three distinct observed vacancies across at least two employers. Application and bookmark reactions increase priority. Negative relevance feedback reduces it. A wrong-location report excludes the vacancy without penalizing the role. A company block excludes the employer. Missing reactions are neutral.
 
-The trial never edits saved searches. Two productive trials out of the latest three with better yield per requested slot can keep the term in rotation. Two consecutive measured misses pause that term in the same market for ten qualifying runs. Unavailable or empty boards provide no negative evidence. The app shows fresh, unscored leads in a separate section of the selected run. The trial does not add leads to the AI queue, seen tracker, feedback tables or email. A pause hides extra leads. A reset clears learning history while preserving explicit feedback.
+The trial leaves saved searches intact. It joins the ordinary candidate pool before filtering and ranking. The worker tracks admissions, selections, verdicts, approvals and inclusion in the digest by posting identity. Two productive trials out of three with sufficient approvals can keep a title in rotation. Two consecutive measured misses pause the title in the same market for ten qualifying runs. Unavailable boards and missing verdicts do not count as rejections. Disabling learning stops future trials. A reset clears automatic history while preserving feedback and delivered results.
+
+## Integrated review cost
+
+Run `python -m QA.analysis.discovery_usage` from the worker root. It exercises the normal prompt builder and email renderer with mocked providers, an in-memory database, and a fake board. One learned job has a substantially longer description than each of the short baseline postings.
+
+| Original jobs | Verdict requests off / on | Prompt bytes off / on | Embedding inputs off / on |
+| ---: | ---: | ---: | ---: |
+| 7 | 7 / 8 | 23,331 / 28,958 | 7 / 8 |
+| 35 | 35 / 36 | 116,680 / 122,307 | 35 / 36 |
+| 60 | 60 / 60 | 200,030 / 202,323 | 60 / 61 |
+| 65 | 60 / 60 | 200,030 / 202,323 | 65 / 66 |
+
+Prompt bytes are a size comparison only. They exclude output tokens, embedding requests, caching, throttles and retries. They cannot establish billable token use. With fewer than 20 ordinary candidates passing initial checks, at most one learned posting reaches embedding. With 20–29 the cap is two, then three. No verdict slot is reserved. A user with 30 ranked slots keeps five wildcard slots and the shared 25-slot secondary budget, including primary retries. A full queue can change which jobs are reviewed. A thin queue may use previously idle slots. The per-user ranked count remains configurable through the existing ai_eval_top_n setting.
+
+The offline model in `python -m QA.analysis.review_capacity` and [the review capacity plan](analysis/REVIEW_CAPACITY.md) do not establish spare capacity for every user. No allowance was increased. Before expanding allocations, verify measured peak input and output tokens, successful and failed calls, retry load, other workloads and reset windows per independent provider quota across all users and shards.
 
 ## Earlier worker baseline before discovery trials
 
@@ -31,6 +46,6 @@ In the public app project run `node QA/check-learning.mjs --benchmark`. The in-m
 
 ## Interpreting costs
 
-The original pipeline still pays for ordinary scoring and embeddings. Learning runs locally, protects provider entry points, and makes ordering decisions only after scoring and deduplication. It can reorder equally scored, comparable confirmed matches by one place and issue the separate board query after normal delivery. It cannot change the AI candidate set, issue new prompts, or increase the evaluation budget. The worker logs aggregate execution time, attempted learning database reads and writes, compact JSON sizes, blocked accesses and tracked model calls and tokens. The normal usage tracker remains independent.
+Discovery planning uses no AI. Admitted jobs use normal embeddings, feedback retrieval and AI evaluation. The worker records those calls in the existing model usage tracker. Discovery logs cover local planning and optional database operations only.
 
 The first ten qualifying runs only collect evidence. A qualifying run requires usable overlap, a successful evaluation and persistence, and no unresolved evaluation or email failure. Run 11 may break ties if there is repeated source evidence. At most the latest 30 qualifying runs within the schedule window are read. Retention is time based, so more than 30 records can be stored. Weekly uses 90 days. Hourly debug, daily and every two days use 30 days. The normal two-run daily limit still applies. Missed or unqualified runs can delay readiness indefinitely. This benchmark does not measure job quality.
