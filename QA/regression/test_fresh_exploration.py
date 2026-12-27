@@ -28,3 +28,12 @@ def test_exploration_keeps_valid_alternatives_and_reserve():
     selected, reserve = split_shortlist(frame, 30, 5, ["backend"])
     assert selected.path_fit.all() and len(selected) == 35 and len(reserve) == 55
     assert set(selected.job_url).isdisjoint(reserve.job_url)
+
+
+def test_wildcards_keep_at_least_as_many_location_backed_rows():
+    frame = pd.DataFrame([dict(job_url=str(i), path_fit=i<50, path_matches=("backend",) if i<50 else (),
+        type_fit=True, _complete_source=True, hiring_route="local" if i<30 or i>=50 else "",
+        has_location_evidence=i<30 or i>=50) for i in range(100)])
+    baseline = frame.iloc[30:].sample(frac=1, random_state=42).head(5)
+    selected, _ = split_shortlist(frame, 30, 5, ["backend"])
+    assert selected.has_location_evidence.sum() >= 30 + baseline.has_location_evidence.sum()

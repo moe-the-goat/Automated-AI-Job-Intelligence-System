@@ -329,12 +329,16 @@ def split_shortlist(frame, top_n, wildcard_count, paths):
     primary = reserved + [index for index in frame.index if index not in reserved_set][:top_n - len(reserved)]
     primary.sort()
     rest = frame.drop(primary)
-    # Keep exploration random within each tier. Do not spend a wildcard
-    # on an unrelated role while a complete, on-path alternative is waiting.
+    # Preserve the original sample's number of location-backed opportunities.
+    # Prefer on-path alternatives within each stratum (or a stronger route).
     wildcards = rest.sample(frac=1, random_state=42)
+    if repeated:
+        wildcards = wildcards.loc[sorted(wildcards.index, key=repeated.__contains__)]
+    protected = int(wildcards.head(wildcard_count)["has_location_evidence"].eq(True).sum())
     tiers = [k for k in ("path_fit", "type_fit", "_complete_source", "_no_known_gap") if k in rest]
     wildcards = (wildcards.assign(_new_employer=~wildcards.index.isin(repeated))
                  .sort_values([*tiers, "_new_employer"], ascending=False, kind="stable")
                  .drop(columns="_new_employer"))
-    wildcards = wildcards.head(wildcard_count)
+    located = wildcards[wildcards["has_location_evidence"].eq(True)].head(protected)
+    wildcards = pd.concat([located, wildcards.drop(located.index).head(wildcard_count - len(located))])
     return pd.concat([frame.loc[primary], wildcards], ignore_index=True), rest.drop(wildcards.index)
