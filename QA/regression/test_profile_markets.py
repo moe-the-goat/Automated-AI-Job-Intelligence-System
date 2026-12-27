@@ -42,3 +42,13 @@ def test_workplace_is_individual_and_citizenship_is_not_inferred():
         home = residence(dict(home_country=country))["home_country"]
         assert classify_posting_location(row, "", home)[0] == expected
     assert classify_posting_location(row, "Canadian citizenship is required.", "Canada")[0] == "unknown"
+
+
+def test_region_is_neither_exclusion_nor_proof_and_preserves_explicit_limits():
+    for region, country in [("Europe", "Germany"), ("North America", "Canada"), ("APAC", "Japan")]:
+        vacancy = dict(is_remote=True, location="Remote - " + region)
+        assert classify_posting_location(vacancy, "Work from anywhere in the world.", country)[0] == "unknown"
+        assert classify_posting_location(vacancy, f"We cannot hire in {country}.", country)[0] == "excluded"
+    assert classify_posting_location(dict(location="Remote", hiring_scope="Turkey"), "", "Türkiye")[0] == "eligible"
+    for body in ("You must be legally authorized to work in Canada.", "Work authorization is required."):
+        assert classify_posting_location(dict(location="Toronto, Canada"), body, "Canada")[0] == "unknown"

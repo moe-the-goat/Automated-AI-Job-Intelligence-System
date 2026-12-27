@@ -127,7 +127,10 @@ _NAMED_SCOPES = {
     "ghana", "indonesia", "kenya", "morocco", "south africa", "hong kong", "chile",
     "united states and canada", "usa and canada",
 }
+_REGION_SCOPES = {"eu", "europe", "north america", "latin america", "latam", "apac",
+                  "asia pacific", "emea", "mena", "middle east", "americas"}
 _ALIASES = {
+    "türkiye": "turkey", "czech republic": "czechia",
     "usa": "united states", "us": "united states", "u.s.": "united states",
     "u.s.a.": "united states", "uk": "united kingdom", "gb": "united kingdom",
     "uae": "united arab emirates", "eu only": "eu", "tr": "turkey",
@@ -359,7 +362,10 @@ def classify_posting_location(row, description=None, home_country="Palestine"):
             return "unknown", "Set your country to check this workplace and hiring area.", ""
     if state != "excluded" and re.search(
             r"\b(?:citizenship (?:is )?required|citizens only|must be (?:a )?(?:\w+ ){0,3}citizen|"
-            r"must (?:already )?(?:have|hold) (?:valid )?work authori[sz]ation)\b", body, re.I):
+            r"must (?:already )?(?:have|hold) (?:valid )?work authori[sz]ation|"
+            r"must (?:already )?be (?:legally )?authori[sz]ed to work|"
+            r"must (?:already )?have (?:the |a )?(?:legal )?right to work|"
+            r"work authori[sz]ation (?:is )?required)\b", body, re.I):
         return "unknown", "Residence alone does not establish citizenship or work authorization.", ""
     if state == "international" and row.get("needs_visa_sponsorship") is True:
         body = text(row.get("description") if description is None else description)
@@ -449,9 +455,13 @@ def _location_policy(row, description, home_country):
                           r"to ensure a smooth transition to Japan\.", body, re.I)
             and not _NO_SPONSOR.search(body)):
         sponsorship = True
+    # A region is not a country. Do not exclude a German resident from
+    # Europe or infer that the employer hires in every European country.
+    # Keep an exact, narrower country restriction authoritative.
+    named = _NAMED_SCOPES if home == "palestine" else _NAMED_SCOPES - _REGION_SCOPES
     listed = _listed_hiring_countries(body)
     if listed is not None and home not in listed:
-        if listed and listed <= _NAMED_SCOPES and not sponsorship:
+        if listed and listed <= named and not sponsorship:
             return "excluded", f"The employer's listed hiring countries do not include {home_country}.", ""
         return "unknown", f"Check the employer's hiring list for {home_country}.", ""
     restrictions = list(_REMOTE_REQUIREMENT.finditer(re.sub(r"[.!?]\s+", "\n", body)))
@@ -469,16 +479,16 @@ def _location_policy(row, description, home_country):
                 return "unknown", f"The posting names {invitation[1]} for this role. Verify hiring from {home_country}.", ""
     for restriction in restrictions:
         body_scopes = _scope_names(restriction[1])
-        if body_scopes and body_scopes <= (_NAMED_SCOPES | {home}):
+        if body_scopes and body_scopes <= (named | {home}):
             if home not in body_scopes:
                 return "excluded", f"The posting limits remote hiring to {restriction[1]}.", ""
             body_includes_home = True
-    if scope and _REMOTE.search(location) and location_scopes and location_scopes <= (_NAMED_SCOPES - {home}):
+    if scope and _REMOTE.search(location) and location_scopes and location_scopes <= (named - {home}):
         return "excluded", f"The posted remote workplace is limited to {location}.", ""
     if (home == "palestine" and remote and len(location_scopes) > 1
             and home not in location_scopes and location_scopes <= _NAMED_SCOPES and not sponsorship):
         return "excluded", "The employer lists only foreign work locations.", ""
-    if remote and scopes and scopes <= (_NAMED_SCOPES | {home}) and home not in scopes:
+    if remote and scopes and scopes <= (named | {home}) and home not in scopes:
         return "excluded", f"Remote hiring is limited to {scope or location}.", ""
     region = ""
     if home == "palestine" and not office and not _NO_GLOBAL_REMOTE.search(body):
@@ -493,7 +503,7 @@ def _location_policy(row, description, home_country):
             continue
         place = re.split(r"\s+(?:at the time of|prior to|before applying|when applying)\b", requirement[1], flags=re.I)[0]
         required = _scope_names(place)
-        if required and required <= (_NAMED_SCOPES | {home}) and home not in required:
+        if required and required <= (named | {home}) and home not in required:
             if not sponsorship:
                 return "excluded", f"The posting requires local residence or work authorization in {place}.", ""
             return "unknown", "Check how the local work-authorization requirement interacts with sponsorship.", ""
@@ -514,7 +524,7 @@ def _location_policy(row, description, home_country):
         elif explicit:
             if sponsorship:
                 return "international", "The posting welcomes international applicants or offers visa sponsorship. Check the relocation terms.", "international"
-            if (required := _scope_names(place)) and required <= _NAMED_SCOPES:
+            if (required := _scope_names(place)) and required <= named:
                 return "excluded", f"The posting says this role is based in {place}.", ""
             return "unknown", f"The posting says this role is based in {place}. Check the workplace requirement.", ""
     if not local and _RELOCATION_REQUIRED.search(body):
@@ -572,6 +582,8 @@ def _location_policy(row, description, home_country):
         name = "Middle East" if region.lower() == "middle east" else region.upper()
         return ("unknown", f"The {source} lists {name} for remote work. "
                 f"Check whether the employer hires in {home_country}.", "regional")
+    if home != "palestine" and remote and (location_scopes | scopes) & _REGION_SCOPES:
+        return "unknown", f"Check whether the advertised region includes hiring in {home_country}.", ""
     if home == "palestine" and re.search(
         r"\b(?:remote|home[- ]based)\s*[-,|:(]\s*"
         r"(?:Americas|EMEA excluding the Middle East|Europe|North America|EU|APAC)(?: only)?\)?$",
