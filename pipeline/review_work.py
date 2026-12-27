@@ -15,8 +15,8 @@ LEASE_SECONDS = 1200
 
 
 def identity(user):
-    # Checkpoints store the baseline order. A learning toggle must never
-    # invalidate a pending review or cause another scrape.
+    # Restore checks trial rows individually. A toggle should never force
+    # a repeat scrape for the remaining ordinary reviews.
     from pipeline.search_learning import FIELDS
     profile = {k: v for k, v in user.items() if k not in ("next_run_at", "_learning_sources", "_learning_returns", *FIELDS)}
     if "search_queries" in profile:
@@ -58,7 +58,7 @@ def records(frame):
               "description_quality description_completeness posting_key origin source site "
               "home_country hiring_scope selected_paths path_fit type_fit still_hiring "
               "pre_flagged_low_quality review_priority has_location_evidence _complete_source "
-              "_no_known_gap _early _current_window date_posted job_type is_remote "
+              "_no_known_gap _early _current_window date_posted job_type is_remote _trial_version _trial_expiry "
               "salary_source min_amount max_amount interval currency similarity weighted_score")
     safe = frame[[k for k in public.split() if k in frame]]
     return json.loads(safe.to_json(orient="records", date_format="iso", force_ascii=False))
@@ -126,16 +126,26 @@ class LostLease(Exception):
     pass
 
 
-def restore(state, tracker, blocked):
+def restore(state, tracker, blocked, *, user=None):
     """Recheck seen and blocked rules and retain the verified source for short deferrals."""
     from pipeline.core_posting import PostingDescription, _posting_cache_key
     from pipeline.core_match import listing_key, text
+    from pipeline.search_learning import active
     cache = {}
     blocked = {text(company).casefold() for company in blocked}
 
     def frame(rows):
         accepted = []
         for row in rows:
+            if row.get("_trial_version"):
+                if (not user or not active(user)
+                        or row["_trial_version"] != f"{user['learning_revision']}:{user['learning_changed_at']}"):
+                    continue
+                try:
+                    if datetime.fromisoformat(row["_trial_expiry"]) <= now():
+                        continue
+                except (KeyError, TypeError, ValueError):
+                    continue
             if (tracker.is_seen(listing_key(row)) or tracker.is_seen(row.get("verified_posting_url"))
                     or tracker.is_seen(row.get("job_url_direct"))
                     or tracker.is_repost(row) is True

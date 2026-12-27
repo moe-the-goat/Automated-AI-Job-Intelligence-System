@@ -120,7 +120,9 @@ def plan(history, options, weights, level, *, available=None):
         trial = row.get("trial")
         if trial and trial["query"] in options:
             market = _market(options[trial["query"]])
-            trials[market,trial["term"]].append((n,trial["added"]))
+            # A missing verdict (e.g. retry budget exhausted) is not a rejection.
+            if trial.get("evaluated") or not trial["added"]:
+                trials[market,trial["term"]].append((n,trial.get("approved",0)))
     choices = []
     for q, (search,site) in options.items():
         if available is not None and not available.get(q):
@@ -220,7 +222,7 @@ def explore(learner, user, template, site, term, tracker, blocked, prepare_candi
             return None
         ready = before_ranking(complete,user.get("paths",[]),user["cv_text"],level,{},Funnel(),
                                limit=0,seconds=0,tracker=tracker)
-        leads = []
+        candidates = []
         seen = set()
         for row in ready.to_dict("records"):
             identity = (text(row["title"]).casefold(),text(row["company"]).casefold())
@@ -230,6 +232,7 @@ def explore(learner, user, template, site, term, tracker, blocked, prepare_candi
                     or template.get("is_remote",True) and row["hiring_route"]!="remote"):
                 continue
             seen.add(identity)
-            leads.append(dict(title=text(row["title"])[:130],company=text(row["company"])[:90],
-                              location=text(row["location"])[:100],term=term,url=row["job_url"],expires=row["expires"]))
-        return leads[:3]
+            # Return the original board record. The shared pipeline owns all
+            # ranking, description checks, scoring, persistence and delivery.
+            candidates.append(next(item for item in records if item["job_url"]==row["job_url"]))
+        return candidates[:3]

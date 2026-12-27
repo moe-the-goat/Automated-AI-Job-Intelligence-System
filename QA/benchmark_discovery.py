@@ -29,8 +29,7 @@ def benchmark():
         signals["queries"] = {q:[30,0,0]}
         signals["titles"] = [[title,url,employer] for url,employer,_ in signals["hits"]
                              for title in ("backend engineer","python backend engineer")]
-    db.tables.update(search_learning_runs=encode(records), feedback=encode([]),
-                     runs=encode([dict(status="success",email_status="sent")]))
+    db.tables.update(search_learning_runs=encode(records), feedback=encode([]))
     tracker = Mock()
     tracker.is_seen.return_value = tracker.is_repost.return_value = False
     baseline = pd.DataFrame([dict(job_url=f"https://example.org/original/{i}") for i in range(30)])
@@ -47,10 +46,16 @@ def benchmark():
         profile = dict(user,_learning_sources={})
         start = perf_counter()
         learning.capture(profile,search,"indeed",baseline)
-        _, session = learning.prepare(db,profile,candidates,matches)
-        learning.complete(session,db,100,profile,tracker,_prepare_candidates,board=board)
+        merged, prior = learning.expand(db,profile,100,candidates,pd.DataFrame(),tracker,
+                                        _prepare_candidates,board=board)
+        merged["posting_key"] = merged["job_url"]
+        pool = learning.limit_new(merged,prior)
+        # Simulate verdicts without invoking embedding or AI providers.
+        scored = pd.concat([matches,pool.tail(3)]).assign(verdict_received=True)
+        _, session = learning.prepare(db,profile,pool,matches,prior=prior)
+        learning.complete(session,db,100,scored,scored,scored)
         elapsed = 1000*(perf_counter()-start)
-        assert board.call_count==1 and len(session.signals["leads"])==3
+        assert board.call_count==1 and session.signals["trial"]["approved"]==3
         assert db.calls==7
         assert len(json.dumps(session.signals).encode())<65536
         return elapsed

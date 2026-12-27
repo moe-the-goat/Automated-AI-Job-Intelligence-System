@@ -57,7 +57,7 @@ def test_feedback_retention_and_reversion_are_scoped():
     assert weights["backend engineer"] == 3 and len(denied)==1
     assert plan(history,options,weights,"entry")[1] == "backend engineer"
     for row in history[:2]:
-        row["trial"] = dict(query="a",term="backend engineer",added=1)
+        row["trial"] = dict(query="a",term="backend engineer",added=1,evaluated=1,approved=1)
     assert plan(history,options,weights,"entry")[1] == "python developer"
     history[1],history[2] = history[2],history[1]
     assert plan(history,options,weights,"entry")[2] == "retained"
@@ -111,7 +111,7 @@ def test_live_adapter_contract_with_fake_board_and_strict_screening():
 
 def test_complete_run_learns_then_adds_only_one_isolated_trial():
     from multi_user_runner import _prepare_candidates
-    from pipeline.search_learning import prepare, capture, complete
+    from pipeline.search_learning import prepare, capture, complete, expand
     from QA.regression.test_search_learning import USER, job
     from types import SimpleNamespace
     history = []
@@ -149,24 +149,25 @@ def test_complete_run_learns_then_adds_only_one_isolated_trial():
         current = dict(user,_learning_sources={})
         capture(current,SEARCH,"indeed",pd.DataFrame([dict(job_url=f"https://example.org/irrelevant/{turn}")]))
         pool = pd.DataFrame([job(turn,title="Backend Engineer",job_url=f"https://example.org/jobs/{turn}")])
-        matches, session = prepare(db,current,pool,pool)
-        assert session is not None
-        complete(session,db,turn+1,current,tracker,_prepare_candidates,board=board)
+        merged, trial = expand(db,current,turn+1,pool,pd.DataFrame(),tracker,_prepare_candidates,board=board)
+        assert len(merged)==1+int(turn==10)
         assert board.call_count == int(turn==10)
-    assert len(history)==11 and history[0]["signals"]["leads"][0]["company"]=="Extra"
-    assert history[0]["signals"]["trial"]["added"]==1
+        scored = merged.assign(posting_key=merged.job_url, verdict_received=True)
+        matches, session = prepare(db,current,scored,scored,prior=trial)
+        assert session is not None
+        complete(session,db,turn+1,scored,matches,matches.iloc[:1])
+    assert len(history)==11 and "leads" not in history[0]["signals"]
+    outcome = history[0]["signals"]["trial"]
+    assert outcome["added"]==outcome["evaluated"]==outcome["approved"]==1
+    assert outcome["digest"]==0 and "indeed.com" not in str(outcome)
     assert list(history[0]["signals"]["queries"].values())==[[1,0,0]]
-    # A temporary board failure leaves the original results and observations intact.
-    _, newer = prepare(db,current,pool,pool)
+    assert len(history[0]["signals"]["hits"])==1
     board.side_effect = TimeoutError()
-    complete(newer,db,12,current,tracker,_prepare_candidates,board=board)
-    assert "trial" not in history[0]["signals"] and board.call_count==2
-    assert len(history)==12
-    complete(newer,db,13,dict(current,user_id="another"),tracker,_prepare_candidates,board=board)
-    assert board.call_count==2
+    original, _ = expand(db,current,12,pool,pd.DataFrame(),tracker,_prepare_candidates,board=board)
+    assert original is pool and board.call_count==2
     user["search_learning_enabled"]=False
-    complete(session,db,13,current,tracker,_prepare_candidates,board=board)
-    assert board.call_count==2 and len(history)==12
+    assert expand(db,current,13,pool,pd.DataFrame(),tracker,_prepare_candidates,board=board)[0] is pool
+    assert board.call_count==2 and len(history)==11
 
 
 def test_each_discipline_has_literal_skill_evidence_and_sensible_trial_alternatives():
@@ -242,3 +243,30 @@ def test_trials_share_a_cooldown_across_equivalent_saved_searches():
     options={"a":(SEARCH,"indeed"),"clone":(dict(SEARCH,id=2,search_term="Web Developer"),"indeed")}
     assert plan(history,options,{},"entry") is None
     assert plan(history,{"a":(SEARCH,"indeed")},{"backend engineer":3},"entry") is None
+
+
+def test_pausing_or_resetting_excludes_pending_personalized_reviews_only():
+    from pipeline.review_work import restore, records
+    from QA.regression.test_search_learning import USER
+    original = dict(job_url="https://example.org/jobs/1",company="One",title="Developer")
+    learned = dict(original,job_url="https://example.org/jobs/2",_trial_version="rev:start",
+                   _trial_expiry="2099-01-01T00:00:00+00:00")
+    state = dict(primary=records(pd.DataFrame([original,learned])),reserve=[])
+    tracker = Mock()
+    tracker.is_seen.return_value = tracker.is_repost.return_value = False
+    assert len(restore(state,tracker,set(),user=USER)[0])==2
+    for profile in [dict(USER,search_learning_enabled=False),dict(USER,learning_revision="new"),
+                    dict(USER,learning_changed_at="later")]:
+        assert restore(state,tracker,set(),user=profile)[0].job_url.tolist()==[original["job_url"]]
+
+
+def test_embedding_growth_is_bounded_after_both_pools_pass_filters():
+    from pipeline.search_learning import limit_new
+    for original, extra in [(0,1),(4,1),(19,1),(20,2),(29,2),(30,3),(500,3)]:
+        frame = pd.DataFrame({"posting_key":list(range(original+3))})
+        trial = Mock(trial_keys=set(range(original,original+3)),signals={"trial":{}})
+        result = limit_new(frame,trial)
+        assert len(result)==original+extra
+        assert result.posting_key.tolist()[:original]==list(range(original))
+        assert trial.signals["trial"]["admitted"]==extra
+        assert limit_new(frame,None) is frame

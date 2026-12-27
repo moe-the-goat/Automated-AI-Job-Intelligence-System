@@ -90,6 +90,7 @@ class Learning:
         self.reposts = set()
         self.queries = user.get("_learning_sources", {})
         self.history = []
+        self.trial_keys = set()
         self.level = user.get("experience_level","entry")
         self.options = {}
         self.returns = {}
@@ -200,42 +201,120 @@ class Learning:
             logger.warning("Skipped optional learning write.")
 
 
+def _history(client, user, session):
+    since = (datetime.now(timezone.utc) - timedelta(days=user["learning_window_days"])).isoformat()
+    records = execute(client.table("search_learning_runs").select("run_id,user_id,revision,signals")
+               .eq("user_id", session.uid).eq("revision", session.revision).eq("healthy", True)
+               .gte("created_at", since).order("created_at", desc=True).limit(30))
+    history = []
+    if len({r["run_id"] for r in records}) != len(records):
+        raise ValueError('Invalid learning history')
+    for r in records:
+        data = r["signals"]
+        if (r["user_id"] != session.uid or r["revision"] != session.revision
+                or data["scope"] != session.scope or not 1 <= len(data["hits"]) <= 100
+                or any(len(hit) != 3 or not all(re.fullmatch("[a-f0-9]{24}", v) for v in hit)
+                       for hit in data["hits"])):
+            raise ValueError('Invalid learning history')
+        history.append(dict(data, run_id=r["run_id"]))
+    return history
+
+
+def _current(client, user, session):
+    current = execute(client.table("preferences").select(",".join(("user_id", *FIELDS)))
+               .eq("user_id", session.uid))
+    return len(current)==1 and all(current[0][k]==user[k] for k in ("user_id", *FIELDS))
+
+
 @measured
-def prepare(client, user, candidates, matches, *, reposts=()):
-    """Only break ties after all model inputs, retries and verdicts are final."""
+def expand(client, user, run_id, ordinary, local, tracker, prepare_candidates, *, board=None):
+    """Return an unchanged pool on any uncertainty. Never call a verdict provider."""
+    import pandas as pd
+    baseline = ordinary, None
+    if not active(user) or not user.get("_learning_returns"):
+        return baseline
+    try:
+        session = Learning(user)
+        session.history = _history(client, user, session)
+        if len(session.history) < WARMUP or any(h["run_id"]==run_id for h in session.history):
+            return ordinary, session
+        for frame in (ordinary, local):
+            for field in ("job_url","job_url_direct","verified_posting_url"):
+                session.excluded.update(posting_key(url) for url in frame.get(field, []))
+        candidates = _experiment(session, client, user, tracker, prepare_candidates, board)
+        if not candidates:
+            return ordinary, session
+        if not _current(client,user,session):
+            return baseline
+        extra = pd.DataFrame(candidates)
+        extra["_trial_version"] = f"{session.revision}:{user['learning_changed_at']}"
+        extra["_trial_expiry"] = extra.pop("expires")
+        session.trial_keys = {posting_key(url) for url in extra["job_url"]}
+        session.signals["trial"]["vacancies"] = sorted(_hash(session.scope+k) for k in session.trial_keys)
+        return pd.concat([ordinary,extra],ignore_index=True), session
+    except Exception as error:
+        logger.warning("Using ordinary search after optional discovery failure (%s).",type(error).__name__)
+        return baseline
+
+
+def limit_new(frame, session):
+    """Bound extra embedding inputs, without reserving any verdict positions."""
+    if session is None or not session.trial_keys or frame.empty:
+        return frame
+    new = frame["posting_key"].isin(session.trial_keys)
+    cap = min(3, max(1, int((~new).sum()) // 10))
+    keep = ~new | (new.cumsum() <= cap)
+    session.signals["trial"]["admitted"] = int((keep & new).sum())
+    return frame if keep.all() else frame.loc[keep].reset_index(drop=True)
+
+
+def _experiment(session, client, user, tracker, prepare_candidates, board):
+    # Read only feedback fields used for discovery, never notes or contact details.
+    reactions = execute(client.table("feedback").select("user_id,title,job_url,company,feedback_type")
+                        .eq("user_id",session.uid).order("submitted_at",desc=True).limit(200))
+    weights, denied = discovery.preferences(reactions,session.uid,session.level)
+    decision = discovery.plan(session.history,session.options,weights,session.level,available=session.returns)
+    if not decision:
+        return
+    q,term,mode = decision
+    search,site = session.options[q]
+    if q not in session.returns or not session.returns[q]:
+        return
+    blocks = execute(client.table("feedback").select("user_id,company").eq("user_id",session.uid)
+                     .eq("feedback_type","block_company").limit(1000))
+    if len(blocks)>=1000 or any(row["user_id"]!=session.uid for row in blocks):
+        return
+    blocked = {" ".join(text(row["company"]).casefold().split()) for row in blocks}
+    if not _current(client,user,session):
+        return
+    if board is None:
+        from jobspy import scrape_jobs as board
+    candidates = discovery.explore(session,user,search,site,term,tracker,blocked,prepare_candidates,board,
+                                    excluded=session.excluded | denied)
+    if candidates is not None:
+        session.signals["trial"] = dict(query=q,term=term,mode=mode,added=len(candidates))
+    return candidates
+
+
+@measured
+def prepare(client, user, candidates, matches, *, reposts=(), prior=None):
+    """Learn only from the baseline cohort, keeping trial outcomes separate."""
     baseline = matches, None
     if not active(user) or user.get("_learning_sources", {}) is None:
         return baseline
     try:
-        session = Learning(user)
+        session = prior or Learning(user)
         session.reposts = set(reposts)
+        if session.trial_keys:
+            candidates = candidates[~candidates["posting_key"].isin(session.trial_keys)]
         session.observe(candidates)
-        if not session.signals["hits"]:
+        if not session.signals["hits"] and "trial" not in session.signals:
             return baseline
-        since = (datetime.now(timezone.utc) - timedelta(days=user["learning_window_days"])).isoformat()
-        records = execute(client.table("search_learning_runs").select("run_id,user_id,revision,signals")
-                   .eq("user_id", session.uid).eq("revision", session.revision).eq("healthy", True)
-                   .gte("created_at", since).order("created_at", desc=True).limit(30))
-        history = []
-        if len({r["run_id"] for r in records}) != len(records):
+        if prior is None:
+            session.history = _history(client,user,session)
+        if not _current(client,user,session):
             return baseline
-        for r in records:
-            data = r["signals"]
-            if (r["user_id"] != session.uid or r["revision"] != session.revision
-                    or data["scope"] != session.scope or not 1 <= len(data["hits"]) <= 100
-                    or any(len(hit) != 3 or not all(re.fullmatch("[a-f0-9]{24}", v) for v in hit)
-                           for hit in data["hits"])):
-                return baseline
-            history.append(data)
-        current = execute(client.table("preferences").select(",".join(("user_id", *FIELDS)))
-                   .eq("user_id", session.uid))
-        if len(current) != 1 or any(current[0][k] != user[k] for k in ("user_id", *FIELDS)):
-            return baseline
-        ordered = session.rank(matches, history)
-        session.history = [dict(r["signals"],run_id=r["run_id"]) for r in records]
-        logger.info("Learning evidence: %d prior runs, %d observations, %d swaps.",
-                    len(history), len(session.signals["hits"]), session.moves)
-        return ordered, session
+        return session.rank(matches,session.history), session
     except Exception:
         logger.warning("Using original match order. Optional learning data unavailable.")
         return baseline
@@ -255,53 +334,15 @@ def diagnostics(client, user, run_id):
 
 
 @measured
-def complete(session, client, run_id, user, tracker, prepare_candidates, *, board=None):
-    """Only try new terms after normal delivery. A failed trial cannot fail the search."""
-    if (not active(user) or not session.enabled or session.uid!=user["user_id"]
-            or session.revision!=user["learning_revision"]):
-        return
+def complete(session, client, run_id, scored, approved, digest):
+    """Only credit the winning copy, after successful persistence and delivery."""
     try:
-        if len(session.history) >= WARMUP and session.options:
-            _experiment(session,client,run_id,user,tracker,prepare_candidates,board)
-    except Exception as error:
-        logger.warning("Optional discovery skipped (%s).",type(error).__name__)
-    session.save(client,run_id)
-
-
-def _experiment(session, client, run_id, user, tracker, prepare_candidates, board):
-    if any(h.get("run_id")==run_id for h in session.history):
-        return
-    # Read only feedback fields used for discovery, never notes or contact details.
-    reactions = execute(client.table("feedback").select("user_id,title,job_url,company,feedback_type")
-                        .eq("user_id",session.uid).order("submitted_at",desc=True).limit(200))
-    weights, denied = discovery.preferences(reactions,session.uid,session.level)
-    decision = discovery.plan(session.history,session.options,weights,session.level,available=session.returns)
-    if not decision:
-        return
-    q,term,mode = decision
-    search,site = session.options[q]
-    if q not in session.returns or not session.returns[q]:
-        return
-    blocks = execute(client.table("feedback").select("user_id,company").eq("user_id",session.uid)
-                     .eq("feedback_type","block_company").limit(1000))
-    if len(blocks)>=1000 or any(row["user_id"]!=session.uid for row in blocks):
-        return
-    blocked = {" ".join(text(row["company"]).casefold().split()) for row in blocks}
-    run = execute(client.table("runs").select("status,email_status").eq("user_id",session.uid).eq("id",run_id))
-    if len(run)!=1 or run[0]["status"]!="success" or run[0]["email_status"]=="failed":
-        return
-    current = execute(client.table("preferences").select(",".join(("user_id",*FIELDS)))
-                      .eq("user_id",session.uid))
-    if len(current)!=1 or any(current[0][k]!=user[k] for k in ("user_id",*FIELDS)):
-        session.enabled = False
-        return
-    for record in session.history:
-        denied.update(posting_key(item["url"]) for item in record.get("leads",[]))
-    if board is None:
-        from jobspy import scrape_jobs as board
-    leads = discovery.explore(session,user,search,site,term,tracker,blocked,prepare_candidates,board,
-                              excluded=session.excluded | denied)
-    if leads is not None:
-        session.signals["trial"] = dict(query=q,term=term,mode=mode,added=len(leads))
-        session.signals["leads"] = leads
-        logger.info("Discovery %s produced %d additional unscored leads.",mode,len(leads))
+        if "trial" in session.signals:
+            def count(frame):
+                return len(session.trial_keys.intersection(frame.get("posting_key", [])))
+            session.signals["trial"].update(
+                selected=count(scored), evaluated=count(scored[scored["verdict_received"]]),
+                approved=count(approved), digest=count(digest))
+        session.save(client,run_id,healthy=bool(session.signals["hits"]))
+    except Exception:
+        logger.warning("Skipped optional learning outcomes.")

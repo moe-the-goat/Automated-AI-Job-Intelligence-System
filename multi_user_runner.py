@@ -1381,6 +1381,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
     user = dict(user)
     resume = user.pop("_resume_id", None) if managed else None
     learning = None
+    trial = None
     used = 0 if resume else _runs_used_today(client, user_id)
     if used is None and not admin_override:
         # Preserve the due time so the next tick can retry the count.
@@ -1467,7 +1468,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         audit = Funnel()
         if state and not work.stale(state):
             ai_set, lower_ranked, description_cache = review_work.restore(
-                state, tracker, load_blocked_companies(user_id, client))
+                state, tracker, load_blocked_companies(user_id, client), user=user)
             # Review checkpoints deliberately retain only posting fields.
             for frame in (ai_set, lower_ranked):
                 for key, answer in _mobility_answers(user).items():
@@ -1501,6 +1502,9 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             if not global_jobs.empty and not local_jobs.empty:
                 from pipeline.employer_inventory import prefer_requisitions
                 global_jobs = prefer_requisitions(global_jobs, local_jobs)
+            if not dry_run and not resume and search_learning.active(user):
+                global_jobs, trial = search_learning.expand(
+                    client, user, run_id, global_jobs, local_jobs, tracker, _prepare_candidates)
             stats["scraped"] = int(len(global_jobs) + len(local_jobs))
             if global_jobs.empty and local_jobs.empty:
                 logger.info("User %s: no jobs scraped this tick.", user_id)
@@ -1559,6 +1563,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             combined = before_ranking(combined, paths, user["cv_text"], experience_level,
                                       description_cache, audit, limit=probe_limit, tracker=tracker,
                                       budget=getattr(api_cache, 'probe_budget', None))
+            combined = search_learning.limit_new(combined, trial)
             logger.info("Source quality before ranking: %s", dict(audit.counts))
             stats["filtered"] = int(len(combined))
             if combined.empty:
@@ -1703,12 +1708,12 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         ].sort_values(
             ["path_fit", "logistics_fit", "review_priority", "has_cv_evidence", "match_percentage"], ascending=False, kind="stable"
         ).drop_duplicates("display_key")
-        # Changing even one pre-verdict candidate could change token use or retries.
-        # Apply learning only to the display order of confirmed, deduplicated ties.
+        # Only the final tie break happens after scoring. Discovery already
+        # competed in the normal candidate, embedding and review queues.
         if (not dry_run and not resume and search_learning.active(user)
                 and stats["ai_evaluated"] and not scored["evaluation_failed"].any()):
             valid_top, learning = search_learning.prepare(
-                client, user, combined, valid_top, reposts=reposts)
+                client, user, combined, valid_top, reposts=reposts, prior=trial)
         # Attribute a duplicate to its winning copy, matching the saved order.
         unique = pd.concat([valid_top, lower_ranked, scored]).drop_duplicates("display_key")
         logger.info("Unique shortlist outcomes by source: %s", _source_yield(unique))
@@ -1813,7 +1818,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             save_turn(client, user_id, run_id, admitted, scored.loc[scored["verdict_received"], "posting_key"])
         if (learning and stats["ai_evaluated"] and not scored["evaluation_failed"].any()
                 and email_status != "failed"):
-            search_learning.complete(learning,client,run_id,user,tracker,_prepare_candidates)
+            search_learning.complete(learning, client, run_id, scored, valid_top, digest)
         elif (not learning and email_status != "failed" and not scored["evaluation_failed"].any()):
             search_learning.diagnostics(client,user,run_id)
 
