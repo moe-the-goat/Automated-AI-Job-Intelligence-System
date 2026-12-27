@@ -44,7 +44,6 @@ def test_remote_pause_and_failed_ledger_prevent_external_requests():
     client = Mock()
     budget = core_posting.ProbeBudget(client)
     client.rpc.return_value.execute.return_value.data = 120
-    counts = {}
     from collections import Counter
     counts = Counter()
     with patch("requests.get") as read, core_posting.observe_fetches(counts, budget):
@@ -54,3 +53,15 @@ def test_remote_pause_and_failed_ledger_prevent_external_requests():
         read.assert_not_called()
     assert counts["ledger_unavailable"] == 1
     assert counts["cooldown_skipped"] == 2
+
+
+def test_discovery_and_detail_share_provider_pause_without_search_terms():
+    client = Mock()
+    budget = core_posting.ProbeBudget(client)
+    client.rpc.return_value.execute.return_value.data = 120
+    spy = Mock()
+    retry = {}
+    assert _guarded_board(spy, retry, budget=budget, site_name=["indeed"], search_term="private").empty
+    spy.assert_not_called()
+    client.rpc.assert_called_once_with("source_permit", {"p_host": "indeed.com"})
+    assert retry["indeed"] > 0

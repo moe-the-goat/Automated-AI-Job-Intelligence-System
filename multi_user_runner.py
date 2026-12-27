@@ -485,7 +485,7 @@ def _run_ai_loop(df, cv_text, *,
     return out
 
 
-def _guarded_board(board, retry, **options):
+def _guarded_board(board, retry, *, budget=None, **options):
     """Share board cooldowns between saved searches and optional trials."""
     from pipeline import source_access
     site, = options["site_name"]
@@ -493,15 +493,29 @@ def _guarded_board(board, retry, **options):
         return pd.DataFrame()
     if retry.get(site, 0) > time.monotonic():
         return pd.DataFrame()
+    # Use the same provider key as posting lookups. Never send user search
+    # terms to the shared cooldown ledger.
+    url = "https://indeed.com" if site == "indeed" else None
+    ticket = budget.permit(url) if budget and url else 0
+    if ticket > 0:
+        retry[site] = time.monotonic() + ticket
+        return pd.DataFrame()
     if board is None:
         from jobspy import scrape_jobs as board
     try:
-        return board(**options)
+        results = board(**options)
+        if ticket < 0 and not results.empty:
+            budget.recovered(url, ticket)
+        return results
     except Exception as exc:
         response = getattr(exc, "response", None)
-        if getattr(response, "status_code", None) in (403, 429, 503):
+        if getattr(response, "status_code", None) in (401, 403, 429, 503):
             from pipeline.core_posting import _retry_seconds
             delay = _retry_seconds(response.headers.get("Retry-After") or 300)
+            if response.status_code in (401, 403):
+                delay = max(86400, delay)
+            if budget and url:
+                budget.pause(url, int(delay) + 1)
             retry[site] = time.monotonic() + delay
         raise
 
@@ -541,7 +555,8 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
             if not source_access.permitted(site):
                 continue
             try:
-                jobs = _guarded_board(scrape_jobs, api_cache.discovery_retry, **{**options, "site_name": [site],
+                jobs = _guarded_board(scrape_jobs, api_cache.discovery_retry, budget=api_cache.probe_budget,
+                                     **{**options, "site_name": [site],
                                      "country_indeed": options["country_indeed"] if site == "indeed" else "USA"})
                 if not jobs.empty and "site" in jobs.columns:
                     jobs = jobs.copy()
@@ -1542,7 +1557,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             if not dry_run and not resume and search_learning.active(user):
                 global_jobs, trial = search_learning.expand(
                     client, user, run_id, global_jobs, local_jobs, tracker, _prepare_candidates,
-                    board=lambda **opts: _guarded_board(None, api_cache.discovery_retry, **opts))
+                    board=lambda **opts: _guarded_board(None, api_cache.discovery_retry,
+                                                      budget=api_cache.probe_budget, **opts))
             stats["scraped"] = int(len(global_jobs) + len(local_jobs))
             if global_jobs.empty and local_jobs.empty:
                 logger.info("User %s: no jobs scraped this tick.", user_id)
