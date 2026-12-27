@@ -154,7 +154,7 @@ def test_feedback_lookup_uses_the_checked_posting_and_skips_unreadable_jobs():
     preferences.assert_not_called()
 
 
-def run_worker_with_model_outage(recovery, *, dry_run=False, location=ROW["location"], persisted=7,
+def run_worker_with_model_outage(recovery, *, dry_run=False, location=ROW["location"], persisted=7, learning=False,
                                  embed=None, history=None, trigger="scheduled", used=0, empty=False, count=7):
     jobs = pd.DataFrame([
         {**ROW, "title": f"Backend Engineer {index}", "job_url": f"https://example.org/jobs/{index}",
@@ -183,6 +183,7 @@ def run_worker_with_model_outage(recovery, *, dry_run=False, location=ROW["locat
     }
     user = {"user_id": "test", "notification_email": "candidate@example.org", "cv_text": CV,
             "frequency_hours": 24, "next_run_at": "2026-12-20T07:00:00Z"}
+    user.update(search_learning_enabled=learning, learning_revision="rev", learning_changed_at="now")
     with patch.multiple(worker, **config):
         with patch.dict("os.environ", {
             "CEREBRAS_API_KEY": "fake", "GEMINI_API_KEY": "fake", "APP_BASE_URL": "https://app.example.org",
@@ -191,6 +192,25 @@ def run_worker_with_model_outage(recovery, *, dry_run=False, location=ROW["locat
                 with patch("pipeline.core_llm.call_gemini_verdict", side_effect=recovery) as gemini:
                     worker._run_for_user(user, Mock(), worker._ApiCache(), dry_run=dry_run, trigger=trigger)
     return config, gemini.call_count, preferences.call_count
+
+
+def test_learning_is_optional_and_only_records_completed_runs():
+    verdict = lambda *_, **__: json.dumps(VERDICT)
+    with patch("pipeline.search_learning.prepare", side_effect=lambda db, user, jobs, reserve, **kw: (reserve, session)) as prepare:
+        session = Mock()
+        _, _, before = run_worker_with_model_outage(verdict)
+        run_worker_with_model_outage(verdict, learning=True, dry_run=True)
+        prepare.assert_not_called()
+        run_worker_with_model_outage(verdict, learning=True, persisted=0)
+        session.save.assert_not_called()
+        _, _, after = run_worker_with_model_outage(verdict, learning=True)
+        session.save.assert_called_once()
+        assert before == after and before > 0
+        from pipeline.search_learning import Learning
+        _, user, candidates, _ = prepare.call_args.args
+        observer = Learning(user)
+        observer.observe(candidates)
+        assert len(observer.signals["hits"]) == 7
 
 
 def _assert_no_writes(config):

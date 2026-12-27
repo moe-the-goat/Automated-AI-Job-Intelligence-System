@@ -81,7 +81,7 @@ from pipeline.core_match import is_internship, listing_key, mandatory_mismatch, 
 from pipeline.core_posting import clean_description, source_description
 from pipeline.core_shortlist import shortlist_metadata, split_shortlist
 from pipeline.evaluation_queue import SECONDARY_SLOT_LIMIT, evaluate_queue
-from pipeline import review_dispatch, review_work
+from pipeline import review_dispatch, review_work, search_learning
 from pipeline.funnel import Funnel, before_ranking, digest_leads
 # Transport: Gmail SMTP (sends to any recipient, no domain needed). Replaced
 # Resend, which required a verified custom domain to reach arbitrary addresses.
@@ -524,6 +524,7 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
                     jobs.loc[jobs["site"].eq("indeed"), "description_completeness"] = "full"
                 logger.info("JobSpy %s: %d jobs.", site, len(jobs))
                 all_dfs.append(jobs)
+                search_learning.capture(user_row, search, site, jobs)
             except Exception as exc:
                 response = getattr(exc, "response", None)
                 if getattr(response, "status_code", None) in (403, 429, 503):
@@ -759,7 +760,12 @@ def _load_due_users(client, *, only_user_id: Optional[str] = None, skip_due_chec
 
     try:
         try:
-            resp = _run_pref_query(", ".join((_ext_cols, *_MOBILITY)))
+            try:
+                resp = _run_pref_query(", ".join((_ext_cols, *_MOBILITY, *search_learning.FIELDS)))
+            except Exception as exc:
+                if not any(_missing_column(exc, key) for key in search_learning.FIELDS):
+                    raise
+                resp = _run_pref_query(", ".join((_ext_cols, *_MOBILITY)))
         except Exception as exc:
             if not any(_missing_column(exc, key) for key in _MOBILITY):
                 raise
@@ -781,17 +787,24 @@ def _load_due_users(client, *, only_user_id: Optional[str] = None, skip_due_chec
     # Query 2: active search_queries for exactly those users, in one round trip.
     user_ids = [r["user_id"] for r in pref_rows]
     searches_by_user: dict[str, list] = {}
-    try:
-        searches_resp = (
+    def load_searches(extra):
+        return (
             client.table("search_queries")
             .select(
                 "user_id, search_term, location, sites, job_type, is_remote, "
-                "results_wanted, hours_old, country_indeed, is_active"
+                "results_wanted, hours_old, country_indeed, is_active" + extra
             )
             .in_("user_id", user_ids)
             .eq("is_active", True)
             .execute()
         )
+    try:
+        try:
+            searches_resp = load_searches(", id, origin" if any(map(search_learning.active, pref_rows)) else "")
+        except Exception as exc:
+            if not _missing_column(exc, "origin"):
+                raise
+            searches_resp = load_searches("")
         for s in searches_resp.data or []:
             searches_by_user.setdefault(s["user_id"], []).append(s)
     except Exception as e:
@@ -837,6 +850,7 @@ def _load_due_users(client, *, only_user_id: Optional[str] = None, skip_due_chec
             # in ranking + surfaced in the verdict prompt. Empty → legacy behavior.
             "paths": (row.get("paths") if isinstance(row.get("paths"), list) else []),
             **{key: row.get(key) for key in _MOBILITY},
+            **{key: row.get(key) for key in search_learning.FIELDS},
             "search_queries": searches,
             # The scheduled time that made this user due — used as the ANCHOR for
             # the next run so a late fire doesn't drift the schedule (see
@@ -1365,6 +1379,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
     managed = not dry_run and review_dispatch.active()
     user = dict(user)
     resume = user.pop("_resume_id", None) if managed else None
+    learning = None
     used = 0 if resume else _runs_used_today(client, user_id)
     if used is None and not admin_override:
         # Preserve the due time so the next tick can retry the count.
@@ -1471,6 +1486,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             # splits Local vs Global/Remote sections on this). The local rows'
             # fine-grained `source` (ddg_linkedin / telegram / jobs_ps …) is
             # collapsed to one 'local' value; source itself stays worker-side.
+            if not dry_run and not resume and search_learning.active(user):
+                user["_learning_sources"] = {}
             global_jobs = _scrape_for_user(user, api_cache)
             if not global_jobs.empty:
                 global_jobs["origin"] = "global"
@@ -1590,10 +1607,12 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             # Identical wording can belong to different requisitions. Use semantic
             # similarity as a ranking signal and leave URL/requisition checks to dedup.
             history = load_job_embedding_history(user_id, client=client)
+            reposts = set()
             if history and trusted_embeddings:
                 distinct = drop_semantic_duplicates(combined, trusted_embeddings, history=history)
                 possible_reposts = combined[~combined["job_url"].isin(distinct["job_url"])]
                 if not possible_reposts.empty:
+                    reposts = set(possible_reposts["job_url"])
                     combined = pd.concat([distinct, possible_reposts], ignore_index=True)
                     logger.info("User %s: deprioritized %d possible repost(s).", user_id, len(possible_reposts))
 
@@ -1632,6 +1651,12 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             if managed:
                 lower_ranked = lower_ranked.head(LOWER_RANKED_EVAL_LIMIT)
                 work.start(ai_set, lower_ranked, admitted, stats, replace=bool(resume))
+
+            # Never persist a learned order in a checkpoint. A resumed search
+            # uses the original review queue and cannot double-count evidence.
+            if not dry_run and not resume and user.get("search_learning_enabled") is True:
+                lower_ranked, learning = search_learning.prepare(
+                    client, user, combined, lower_ranked, reposts=reposts)
 
         # Keep both providers productive during transient rate limits.
         backup = None
@@ -1781,6 +1806,9 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                       email_status=email_status, email_error=email_error)
         if admitted:
             save_turn(client, user_id, run_id, admitted, scored.loc[scored["verdict_received"], "posting_key"])
+        if (learning and stats["ai_evaluated"] and not scored["evaluation_failed"].any()
+                and email_status != "failed"):
+            learning.save(client, run_id)
 
     except review_work.LostLease:
         logger.warning("Review lease expired. Leaving delivery to the current owner.")
