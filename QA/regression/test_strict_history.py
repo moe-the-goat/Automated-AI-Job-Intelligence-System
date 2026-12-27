@@ -44,6 +44,7 @@ def test_seen_still_hiring_lead_never_reaches_probe_ranking_or_delivery():
         config[name].assert_not_called()
 
 
+@patch("pipeline.source_access.permitted", new=lambda site: True)  # Mock adapter only
 def test_known_direct_alias_skips_probe_and_newly_resolved_alias_skips_embedding():
     direct = "https://boards.greenhouse.io/acme/jobs/123"
     tracker = SupabaseJobTracker("u", _FakeClient())

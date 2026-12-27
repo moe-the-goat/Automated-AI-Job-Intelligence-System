@@ -6,6 +6,7 @@ from time import monotonic, sleep
 from zlib import crc32
 
 import pandas as pd
+from pipeline import source_access
 
 from pipeline.core_ai import _prepare_posting
 from pipeline.core_match import EARLY_CAREER, experience_gap, posting_key, text
@@ -121,6 +122,9 @@ def before_ranking(frame, paths, cv, level, cache, audit, *, limit=60, seconds=1
         elif not alternate and (not supported_posting(original) or source(row) == "careers_page"):
             quality = source_description(row).quality
             audit.counts[source(row)]["unsupported_" + quality] += 1
+        elif not alternate and not source_access.can_read(original):
+            # Old partial rows cannot consume a probe or delay permitted hosts.
+            audit.counts[source(row)]["restricted"] += 1
         else:
             pending.append(row)
     ordered = _probe_order(pending, cv, level)
@@ -140,7 +144,7 @@ def before_ranking(frame, paths, cv, level, cache, audit, *, limit=60, seconds=1
             original = text(row.get("job_url"))
             direct = text(row.get("job_url_direct"))
             urls = [url for url, alternate in ((direct, True), (original, False))
-                    if supported_posting(url, alternate=alternate)]
+                    if supported_posting(url, alternate=alternate) and source_access.can_read(url)]
             # Honor host cooldowns. A direct employer link is independent
             # of a blocked aggregator. Only pace reads of LinkedIn itself.
             reason = ""

@@ -564,7 +564,9 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
                     jobs.loc[jobs["site"].eq("indeed"), "description_completeness"] = "full"
                 logger.info("JobSpy %s: %d jobs.", site, len(jobs))
                 all_dfs.append(jobs)
-                if user_row.get("_learning_sources") is not None:
+                # JobSpy can suppress transport errors and report zero results.
+                # Keep these queries unavailable for learning, like trial queries.
+                if not jobs.empty and user_row.get("_learning_sources") is not None:
                     search_learning.capture(user_row, search, site, jobs)
             except Exception as exc:
                 logger.warning("JobSpy %s unavailable (%s).", site, type(exc).__name__)

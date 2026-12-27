@@ -82,3 +82,18 @@ def test_access_denial_requires_review_across_saved_searches_and_details():
     client.rpc.assert_called_with("source_permit", {"p_host":"indeed.com", "p_wait":-1})
     assert _guarded_board(board, {}, budget=budget, site_name=["indeed"]).empty
     board.assert_called_once()
+
+
+def test_incomplete_restricted_rows_take_no_probe_time_or_budget():
+    from QA.regression.test_quality_funnel import job
+    from multi_user_runner import _prepare_candidates
+    from pipeline.funnel import Funnel, before_ranking
+    frame = _prepare_candidates(pd.DataFrame([job(1), job(2), job(3, True)]),
+                                {"paths": ["backend"]}, "entry")
+    audit = Funnel()
+    with patch("pipeline.funnel.resolve_posting_description") as probe, patch("pipeline.funnel.sleep") as wait:
+        selected = before_ranking(frame, ["backend"], BODY, "entry", {}, audit, limit=1)
+    assert list(selected.company) == ["Company 3"]
+    assert audit.counts["linkedin"]["restricted"] == 2
+    probe.assert_not_called()
+    wait.assert_not_called()

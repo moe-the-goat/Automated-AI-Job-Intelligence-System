@@ -16,6 +16,7 @@ def job(i, complete=False):
                 description=BODY if complete else "", description_completeness="full" if complete else "")
 
 
+@patch("pipeline.source_access.permitted", new=lambda site: True)  # Mock adapter only
 def test_only_full_usable_postings_compete_for_embedding():
     rows = _prepare_candidates(pd.DataFrame([job(1), job(2), job(3), job(4, True)]),
                                {"paths": ["backend"]}, "entry")
@@ -83,6 +84,7 @@ def test_promising_employers_get_a_turn_before_repeat_listings():
     assert set(shortlist.head(2).company) == {"One", "Two"}
 
 
+@patch("pipeline.source_access.permitted", new=lambda site: True)  # Mock adapter only
 def test_partial_collection_is_accounted_for_when_probes_run_out():
     frame = _prepare_candidates(pd.DataFrame([job(1), job(2), job(3)]),
                                 {"paths": ["backend"]}, "entry")

@@ -33,7 +33,7 @@ def _job(job_id, title, location, body=BODY, **attrs):
     }
 
 
-def replay():
+def replay(*, independent_link=False):
     """Run this same fixture from either checkout. No external calls or writes."""
     jobs = [
         _job("internal", "ML Engineer (Internal applicants only)", "Rawabi"),
@@ -44,6 +44,8 @@ def replay():
         _job("remote", "Graduate Software Engineer", "", SHORT, job_url=REMOTE_URL,
              description_completeness="partial", company="VisionCo"),
     ]
+    if independent_link:
+        jobs[-1]["job_url_direct"] = DIRECT_URL
     worthy = {job["job_url"] for job in jobs[2:] if job["job_url"] != REMOTE_URL} | {DIRECT_URL}
     scores = {job["job_url"]: 0.96 - index * 0.02 for index, job in enumerate(jobs)}
 
@@ -115,12 +117,22 @@ def replay():
     }
 
 
+@patch("pipeline.source_access.permitted", new=lambda site: True)  # Simulated authorized broker
 def test_replay_recovers_eligible_generic_remote_and_sponsored_roles_within_model_budget():
     metrics = replay()
     assert metrics["confirmed_top_five"] == metrics["apply_worthy_top_five"] == 5
     assert metrics["model_calls"] == 5
     assert metrics["posting_reads"] == 2  # The results reuse both prefetched pages.
     assert metrics["direct_remote_link"] and metrics["sponsored_result"]
+
+
+def test_outage_preserves_independent_role_without_claiming_exclusive_jobs():
+    exclusive = replay()
+    assert exclusive["posting_reads"] == 0 and not exclusive["direct_remote_link"]
+    direct = replay(independent_link=True)
+    assert direct["posting_reads"] == 1 and direct["direct_remote_link"]
+    assert direct["confirmed_top_five"] == direct["apply_worthy_top_five"] == direct["model_calls"] == 5
+    assert direct["sponsored_result"]
 
 
 def test_hard_blockers_require_profile_evidence_and_honor_alternatives():
