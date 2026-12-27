@@ -64,8 +64,19 @@ def _pre_flag_reputation(df):
 # that the CJK Unicode pre-filter misses. Optional dependency — if missing, we
 # silently keep every title.
 try:
-    from langdetect import detect, DetectorFactory, LangDetectException
+    from threading import Lock
+    from langdetect import detect as _detect, DetectorFactory, LangDetectException
+    from langdetect.detector_factory import init_factory
     DetectorFactory.seed = 0
+    _language_init = Lock()
+
+    def detect(value):
+        # langdetect publishes its singleton before loading all profiles.
+        # Serialize initialization only. Each classification has its own detector.
+        with _language_init:
+            init_factory()
+        return _detect(value)
+
     _HAS_LANGDETECT = True
 except ImportError:
     _HAS_LANGDETECT = False
