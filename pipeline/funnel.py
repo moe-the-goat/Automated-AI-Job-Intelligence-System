@@ -32,6 +32,39 @@ class Funnel:
         for row in frame.to_dict("records"):
             self.counts[source(row)][name] += 1
 
+    def outcomes(self, scored, unique, digest):
+        """One terminal disposition per selected observation. No quotes or identifiers."""
+        remaining = Counter(unique["posting_key"])
+        mailed = set(digest["posting_key"])
+        for row in scored.to_dict("records"):
+            counts = self.counts[source(row)]
+            key = row["posting_key"]
+            if not remaining[key]:
+                counts["out_duplicate"] += 1
+                continue
+            remaining[key] -= 1
+            if row.get("evaluation_failed"):
+                outcome = "failed"
+            elif not row.get("verdict_received"):
+                outcome = "skipped"
+            elif row.get("is_valid"):
+                outcome = "match"
+            elif row.get("review_lead"):
+                outcome = "review"
+            else:
+                outcome = "reject"
+            counts["out_" + outcome] += 1
+            if outcome in ("match", "review") and key not in mailed:
+                counts["dashboard_only"] += 1
+            if outcome in ("review", "reject"):
+                for field, flag in (("path_fit", "path"), ("type_fit", "type"),
+                                    ("has_cv_evidence", "evidence"), ("logistics_fit", "location")):
+                    if field in row and not row[field]:
+                        counts["gap_" + flag] += 1
+                for field in ("experience_fit", "tech_fit"):
+                    if field in row and row[field] < 55:
+                        counts["gap_" + field] += 1
+
 
 def _probe_order(rows, cv, level):
     # Spread opportunities across employers before taking more of the same.

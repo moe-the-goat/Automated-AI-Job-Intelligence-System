@@ -1739,6 +1739,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         audit.stage(lower_ranked, "review")
         digest = pd.concat([email_top, email_lower])
         audit.stage(digest, "email")
+        audit.outcomes(scored, unique, digest)
         logger.info("Source quality after review: %s", dict(audit.counts))
         if dry_run:
             from pipeline.preview_report import show_report

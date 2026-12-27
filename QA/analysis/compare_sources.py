@@ -68,6 +68,7 @@ def _arm(days, profile, budget, disabled):
     history, daily = {}, []
     selected_families, fresh_hits, positive, independent = set(), set(), set(), set()
     all_hits, confirmed_families = set(), set()
+    targets = {}
     for index, (stamp, observations) in enumerate(days):
         available = [r for r in observations if not (disabled and r["linkedin"])]
         picked, admitted, pool = _select(available, profile, history, budget)
@@ -81,7 +82,15 @@ def _arm(days, profile, budget, disabled):
         hits = {r["family"] for r in picked if r["apply_worthy"]}
         fresh = {r["family"] for r in picked if r["apply_worthy"] and r["fresh"]}
         chosen = {r["family"] for r in picked}
+        supply, delivered = targets.setdefault(stamp, (set(), set()))
+        supply.update(r["family"] for r in observations
+                      if r["apply_worthy"] and r["fresh"] and not r["seen"])
+        delivered.update(r["family"] for r in picked
+                         if r["apply_worthy"] and r["fresh"] and r["confirmed"])
         daily.append({
+            "run_index": index,
+            "known_hits_at": {str(k): len({r["family"] for r in picked[:k] if r["apply_worthy"]})
+                              for k in (5, 7, 10, 35)},
             "day": stamp.isoformat(), "observations": len(available),
             "complete_descriptions": sum(r["_complete_source"] for r in available),
             "already_seen": sum(r["seen"] for r in available),
@@ -101,6 +110,9 @@ def _arm(days, profile, budget, disabled):
         independent.update(direct)
     return {
         "days": daily, "distinct_fresh_apply_worthy": len(fresh_hits),
+        "calendar": [{"day": day.isoformat(), "known_fresh_supply": len(supply),
+                      "known_fresh_confirmed": len(hits), "known_shortfall": len(supply - hits)}
+                     for day, (supply, hits) in targets.items()],
         "distinct_known_positives": len(positive), "distinct_independent_positives": len(independent),
         "distinct_missed_positives": len(positive - all_hits),
         "distinct_independent_missed": len(independent - all_hits),
@@ -112,7 +124,10 @@ def _arm(days, profile, budget, disabled):
 
 def compare(snapshot):
     start = date.fromisoformat(snapshot["start"])
-    expected = {start + timedelta(days=i) for i in range(7)}
+    span = snapshot.get("span", 7)
+    if type(span) is not int or not 1 <= span <= 366:
+        raise ValueError("Expected 1 to 366 calendar days")
+    expected = {start + timedelta(days=i) for i in range(span)}
     budget = snapshot["budget"]
     if type(budget) is not int or budget < 1 or not snapshot["profiles"]:
         raise ValueError("Expected a positive selection budget and at least one profile")
@@ -121,13 +136,14 @@ def compare(snapshot):
         days = {}
         for entry in profile["days"]:
             stamp = date.fromisoformat(entry["day"])
-            if stamp in days or stamp not in expected:
-                raise ValueError("Duplicate date or date outside comparison week")
-            days[stamp] = [_observation(row) for row in entry["rows"]]
-        ordered = sorted(days.items())
+            sequence = entry.get("sequence", 0)
+            if type(sequence) is not int or sequence < 0 or (stamp, sequence) in days or stamp not in expected:
+                raise ValueError("Invalid or duplicate run outside comparison window")
+            days[stamp, sequence] = [_observation(row) for row in entry["rows"]]
+        ordered = [(day, rows) for (day, _), rows in sorted(days.items())]
         reports.append({
             "profile_index": index,
-            "missing_days": [d.isoformat() for d in sorted(expected - days.keys())],
+            "missing_days": [d.isoformat() for d in sorted(expected - {day for day, _ in ordered})],
             "unlabeled_observations": sum(row["apply_worthy"] is None for rows in days.values() for row in rows),
             "normal": _arm(ordered, profile, budget, False),
             "without_linkedin": _arm(ordered, profile, budget, True),
