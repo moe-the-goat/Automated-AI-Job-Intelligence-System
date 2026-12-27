@@ -198,7 +198,7 @@ def run_worker_with_model_outage(recovery, *, dry_run=False, location=ROW["locat
 def test_learning_is_optional_and_only_records_completed_runs():
     verdict = lambda *_, **__: json.dumps(VERDICT)
     with patch("pipeline.search_learning.prepare", side_effect=lambda db, user, jobs, reserve, **kw: (reserve, session)) as prepare:
-        session = Mock()
+        session = Mock(uid="test",revision="rev",enabled=True,history=[])
         baseline, _, before = run_worker_with_model_outage(verdict)
         run_worker_with_model_outage(verdict, learning=True, dry_run=True)
         prepare.assert_not_called()

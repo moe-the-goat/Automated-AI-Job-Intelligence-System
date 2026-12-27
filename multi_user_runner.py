@@ -1508,6 +1508,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                     work.begin_delivery()
                 if not dry_run:
                     _finalize_run(client, run_id, status="success", **stats)
+                    search_learning.diagnostics(client, user, run_id)
                     tracker.save()
                 return
 
@@ -1538,6 +1539,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                     work.begin_delivery()
                 if not dry_run:
                     _finalize_run(client, run_id, status="success", **stats)
+                    search_learning.diagnostics(client, user, run_id)
                     tracker.save()
                 return
             combined = _prepare_candidates(
@@ -1567,6 +1569,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                     if resume:
                         work.begin_delivery()
                     _finalize_run(client, run_id, status="success", **stats)
+                    search_learning.diagnostics(client, user, run_id)
                     save_turn(client, user_id, run_id, admitted)
                 return
 
@@ -1642,6 +1645,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                     work.begin_delivery()
                 if not dry_run:
                     _finalize_run(client, run_id, status="success", **stats)
+                    search_learning.diagnostics(client, user, run_id)
                     save_turn(client, user_id, run_id, admitted)
                     tracker.save()
                 return
@@ -1809,7 +1813,9 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             save_turn(client, user_id, run_id, admitted, scored.loc[scored["verdict_received"], "posting_key"])
         if (learning and stats["ai_evaluated"] and not scored["evaluation_failed"].any()
                 and email_status != "failed"):
-            learning.save(client, run_id)
+            search_learning.complete(learning,client,run_id,user,tracker,_prepare_candidates)
+        elif (not learning and email_status != "failed" and not scored["evaluation_failed"].any()):
+            search_learning.diagnostics(client,user,run_id)
 
     except review_work.LostLease:
         logger.warning("Review lease expired. Leaving delivery to the current owner.")

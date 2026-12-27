@@ -18,7 +18,7 @@ def identity(user):
     # Checkpoints store the baseline order. A learning toggle must never
     # invalidate a pending review or cause another scrape.
     from pipeline.search_learning import FIELDS
-    profile = {k: v for k, v in user.items() if k not in ("next_run_at", "_learning_sources", *FIELDS)}
+    profile = {k: v for k, v in user.items() if k not in ("next_run_at", "_learning_sources", "_learning_returns", *FIELDS)}
     if "search_queries" in profile:
         profile["search_queries"] = [
             {k: v for k, v in query.items() if k not in ("id", "origin")}
