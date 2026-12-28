@@ -50,6 +50,12 @@ def candidate_path_matches(title, body, paths):
     """Use named duties to disambiguate generic titles when the body is verified."""
     title = text(title)
     duties = []
+    # IT controls assurance is relevant to security governance. Generic
+    # financial audit and quality assurance titles do not establish this.
+    if (body and re.search(r"\bIT audit\b", title, re.I)
+            and re.search(r"\btesting and evaluating records, systems, and controls\b", body, re.I)
+            and re.search(r"\brisk assessment\b", body, re.I)):
+        duties.append("information security analyst")
     if (body and re.search(r"\brobotics\b", title, re.I)
             and re.search(r"\brobotics software and hardware\b", body, re.I)
             and re.search(r"\b(?:Arduino|Raspberry Pi|microcontrollers?)\b", body, re.I)):

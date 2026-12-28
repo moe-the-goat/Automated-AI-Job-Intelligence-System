@@ -34,6 +34,9 @@ def identity(vendor, token, url):
         return ""
     host = parts.netloc.lower()
     if vendor == "greenhouse":
+        if token == "towerresearchcapital" and re.fullmatch(
+                r"https://www\.tower-research\.com/open-positions/\?gh_jid=[0-9]+", url):
+            return posting_key(url)
         if host not in {"boards.greenhouse.io", "job-boards.greenhouse.io", "job-boards.eu.greenhouse.io"}:
             return ""
         match = re.fullmatch(rf"/{re.escape(token)}/jobs/([0-9]+)/?", parts.path)

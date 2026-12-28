@@ -12,6 +12,7 @@ from pipeline.core_posting import job_postings, posting_expired, posting_records
 
 
 CAREERS = {
+    "scalable": ("Scalable Capital", "https://api.smartrecruiters.com/v1/companies/ScalableGmbH/postings?limit=100"),
     "macrocoderz": ("MacroCoderz", "https://macrocoderz.com/careers"),
     "yc-mixrank": ("MixRank", "https://www.ycombinator.com/companies/mixrank/jobs"),
     "yc-terrakotta": ("Terrakotta", "https://www.ycombinator.com/companies/terrakotta/jobs"),
@@ -382,6 +383,9 @@ def fetch_careers_jobs(token, company, *, reader=None):
     expected, index = CAREERS[token]
     if company != expected:
         raise ValueError("Unexpected employer")
+    if token == "scalable":
+        from pipeline.scalable_careers import openings
+        return openings(index, company)
     if token == "macrocoderz":
         return _remote_entry(index, _page, datetime.now(timezone.utc))
     if token.startswith("yc-"):

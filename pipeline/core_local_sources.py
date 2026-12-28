@@ -374,6 +374,14 @@ def _nvidia_posting(info, path):
     if (not isinstance(country, dict) or country.get("descriptor") != "Palestine"
             or not location.startswith("Palestine, ")):
         return None
+    # Workday has one application per requisition, even when a syndicated
+    # board lists Rawabi, Nablus and Hebron as separate jobs.
+    alternatives = info.get("additionalLocations")
+    if isinstance(alternatives, list):
+        location = " / ".join(dict.fromkeys([location] + [
+            place for place in alternatives if isinstance(place, str)
+            and re.fullmatch(r"Palestine, [\w .'-]{2,60}", place)
+        ]))
     date = _parse_job_date(info.get("startDate"))
     now = datetime.now(timezone.utc)
     if not date or not now - timedelta(days=ATS_MAX_AGE_DAYS) <= date <= now:
@@ -513,10 +521,11 @@ def _collect_companies(frame, gemini_key, lookback_days, deadline, raw_jobs, sta
         domain = extract_domain(website).casefold()
         # Shared boards are handled at source level. Don't send a blocked
         # jobs.ps page back through alternate per-company fetch paths.
-        if domain == "jobs.ps" or domain.endswith(".jobs.ps"):
+        hosted = domain == "jobs.ps" or domain.endswith(".jobs.ps")
+        if hosted:
             domain = ""
         companies.append((name, domain, text(item.get("linkedin profile"))))
-        if name in DISCOVERY and (not website or website == BOARDS.get(name)):
+        if name in DISCOVERY and (hosted or not website or website == BOARDS.get(name)):
             domains.append((name, DISCOVERY[name]))
         elif not website and name in WATCH:
             pending.append((name, WATCH[name]))

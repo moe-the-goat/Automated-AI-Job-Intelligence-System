@@ -260,6 +260,15 @@ def parse_greenhouse_payload(payload, company_name):
         loc = ""
         if isinstance(j.get("location"), dict):
             loc = j["location"].get("name", "") or ""
+        # A city by itself cannot establish domestic eligibility. Accept a
+        # single corroborating office only, never a remote or regional label.
+        offices = j.get("offices")
+        if (isinstance(loc, str) and isinstance(offices, list) and len(offices) == 1
+                and isinstance(offices[0], dict) and loc == offices[0].get("name")
+                and re.fullmatch(r"[^\W\d_][\w .'-]+", loc) and not re.search(r"\bremote\b", loc, re.I)):
+            address = offices[0].get("location")
+            if isinstance(address, str) and address.startswith(loc + ", "):
+                loc = address
         employment = next((field.get("value") for field in j.get("metadata") or []
                            if isinstance(field, dict) and field.get("name") in
                            {"Employment Length", "Employment Type", "Job Type"}), None)
@@ -425,6 +434,13 @@ def parse_ashby_payload(payload, company_name):
         loc = j.get("location", "")
         if isinstance(loc, dict):
             loc = loc.get("name", "") or ""
+        address = j.get("address")
+        postal = address.get("postalAddress") if isinstance(address, dict) else None
+        if (isinstance(postal, dict) and j.get("isRemote") is False
+                and not j.get("secondaryLocations") and isinstance(loc, str)
+                and loc and loc == postal.get("addressLocality") and loc.lower() != "remote"
+                and isinstance(postal.get("addressCountry"), str) and postal["addressCountry"]):
+            loc = f"{loc}, {postal['addressCountry']}"
         out.append(_normalize_job(
             title=j.get("title", ""),
             company=company_name,

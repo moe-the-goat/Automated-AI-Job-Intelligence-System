@@ -667,10 +667,19 @@ REMOTE_BOARDS = {
 # These boards also publish region-specific roles without visa sponsorship.
 # Keep their original restrictions for the per-user eligibility check.
 ADDITIONAL_BOARDS = {
+    # Verified employer feeds for companies seen in historical search results.
+    # Only the employer's current listings participate, never archived ads.
+    "openai": "OpenAI", "cerebras": "Cerebras", "Toku": "Toku",
     "Clera": "Clera (recruiting agency)", "legora": "Legora", "weave": "Weave",
     "openrouter": "OpenRouter", "runpod": "Runpod", "weaviate": "Weaviate",
 }
-ADDITIONAL_GREENHOUSE = {"point72": "Point72", "deliveroo": "Deliveroo", "okta": "Okta"}
+ADDITIONAL_GREENHOUSE = {
+    "point72": "Point72", "deliveroo": "Deliveroo", "okta": "Okta",
+    "quberesearchandtechnologies": "Qube Research & Technologies",
+    "careem": "Careem", "sonyinteractiveentertainmentglobal": "PlayStation Global",
+    "towerresearchcapital": "Tower Research Capital", "doordashusa": "DoorDash USA",
+    "practicebetter": "Practice Better",
+}
 
 
 def _remote_openings(token, rows):
