@@ -181,6 +181,7 @@ class _ApiCache:
         self.probe_budget = ProbeBudget(client if not preview.get() else None)
         self.discovery_retry = {}
         self.watch = {}
+        self.employer_leads = {}
         self.feed_segments = ()
         self.client = client
         self._cache: dict = {}
@@ -566,6 +567,9 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
                     jobs.loc[jobs["site"].eq("indeed"), "description_completeness"] = "full"
                 logger.info("JobSpy %s: %d jobs.", site, len(jobs))
                 all_dfs.append(jobs)
+                if not jobs.empty and site in {"linkedin", "indeed"} and api_cache.client is not None:
+                    from pipeline.employer_leads import capture
+                    capture(api_cache.employer_leads, jobs.to_dict("records"))
                 # JobSpy can suppress transport errors and report zero results.
                 # Keep these queries unavailable for learning, like trial queries.
                 if not jobs.empty and user_row.get("_learning_sources") is not None:
@@ -2162,6 +2166,9 @@ def main(argv: Optional[list] = None) -> int:
     # reuses them instead of re-embedding the same slowly-churning feed jobs.
     if not args.dry_run:
         save_job_embedding_cache(job_embed_cache)
+        if api_cache.employer_leads:
+            from pipeline.employer_leads import enqueue
+            enqueue(client, api_cache.employer_leads)
 
     logger.info(
         "Multi-user runner: %d user(s), %d failed, %.1fs elapsed.",

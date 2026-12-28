@@ -234,8 +234,11 @@ def collect(client, batch):
         except Exception as exc:
             logger.warning("Employer %s snapshot unavailable (%s)", token, type(exc).__name__)
 
+    from pipeline.employer_leads import monitor
     with ThreadPoolExecutor(max_workers=4) as pool:
+        discovery = pool.submit(monitor, client, batch, prior)
         list(pool.map(process, employer_boards()))
+        discovery.result()
 
 
 def record_local(client, batch, jobs):
@@ -246,6 +249,10 @@ def record_local(client, batch, jobs):
     """
     if preview.get() or not batch:
         return
+    from pipeline.employer_leads import capture, enqueue
+    leads = {}
+    capture(leads, jobs)
+    enqueue(client, leads)
     groups = {}
     for job in jobs:
         if job.get("source") in {
@@ -282,6 +289,9 @@ def shared_jobs(client, batch):
         rows = [{k: row[k] for k in PUBLIC_FIELDS if k in row}
                 for _, key, _ in boards if current.get(key, {}).get("status") == "ok"
                 for row in current[key]["listings"]]
+        rows.extend({k: row[k] for k in PUBLIC_FIELDS if k in row}
+                    for key, record in current.items() if key.startswith("auto:") and record["status"] == "ok"
+                    for row in record["listings"] if row.get("source") == "ats_discovery_public")
     except Exception as exc:
         logger.warning("Shared inventory unavailable (%s)", type(exc).__name__)
         return fetch_international_employer_jobs()

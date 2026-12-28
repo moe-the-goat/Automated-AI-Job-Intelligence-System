@@ -77,7 +77,7 @@ def technical_listings(vendor, token, rows, *, limit=30):
     return [r for _, r in sorted(seen.values(), key=lambda pair: pair[0], reverse=True)[:limit]]
 
 
-def _read(vendor, token, budget):
+def _read(vendor, token, budget, *, verify=None):
     def reader(url, parse, name, kind):
         if kind != vendor or budget.delay(url):
             return []
@@ -102,11 +102,15 @@ def _read(vendor, token, budget):
             listings = payload if kind == "lever" else payload.get("jobs")
             if not isinstance(listings, list):
                 return []
+            if verify is not None:
+                listings = [item for item in listings if isinstance(item, dict) and verify(item)]
+                payload = listings if kind == "lever" else dict(payload, jobs=listings)
             rows = parse(payload, name)
             if listings and not rows:
                 return []
             budget.recovered(url, ticket)
-            return technical_listings(vendor, token, rows)
+            # Screen hiring scope before capping automatically discovered boards.
+            return technical_listings(vendor, token, rows, limit=len(rows) if verify else 30)
 
     # The public API endpoint comes from our connector, never from a user.
     return VENDORS[vendor](token, token, reader=reader)
