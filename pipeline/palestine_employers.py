@@ -1,5 +1,6 @@
 """Deterministic local hiring routes. Never infer a role from a company name or CV form."""
 from datetime import datetime
+import json
 import re
 from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
@@ -44,6 +45,29 @@ def _krioza_links(page, base):
             yield f"{base}/{match[1]}", _text(anchor.h3)
 
 
+def _krioza_posted(page, slug):
+    for script in page.select('script[type="application/ld+json"]'):
+        try:
+            data = json.loads(script.string or "")
+        except ValueError:
+            continue
+        graph = data.get("@graph") if isinstance(data, dict) else None
+        if not isinstance(graph, list):
+            continue
+        for item in graph:
+            if (not isinstance(item, dict) or item.get("@type") != "JobPosting"
+                    or not re.fullmatch(r"https://(?:www\.)?krioza\.com/jobs/" + re.escape(slug)
+                                        + r"/?#jobposting", str(item.get("@id")))):
+                continue
+            try:
+                posted = datetime.fromisoformat(str(item.get("datePosted")))
+            except ValueError:
+                continue
+            if posted.tzinfo:
+                return posted.isoformat()
+    return ""
+
+
 def _krioza_detail(page, title, url, company):
     slug = url.rsplit("/", 1)[1]
     main = page.select_one("main #wrap.js_hr_recruitment")
@@ -53,6 +77,7 @@ def _krioza_detail(page, title, url, company):
         # inside a single alternative must not split it into two requirements.
         from pipeline.core_posting import clean_description
         row = _job(company, "krioza", url, title, main, _text(main.address))
+        row["date_posted"] = _krioza_posted(page, slug)
         row["description"] = clean_description(str(main))
         return row
 

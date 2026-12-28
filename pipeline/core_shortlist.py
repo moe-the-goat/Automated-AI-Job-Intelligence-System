@@ -50,6 +50,10 @@ def candidate_path_matches(title, body, paths):
     """Use named duties to disambiguate generic titles when the body is verified."""
     title = text(title)
     duties = []
+    if (body and re.search(r"\brobotics\b", title, re.I)
+            and re.search(r"\brobotics software and hardware\b", body, re.I)
+            and re.search(r"\b(?:Arduino|Raspberry Pi|microcontrollers?)\b", body, re.I)):
+        duties.append("embedded")
     ai_evaluation = False
     if body and title.casefold() == "agent trust and identity intern":
         ai_evaluation = bool(re.search(r"\bbuild and test multi-agent systems\b", body, re.I))

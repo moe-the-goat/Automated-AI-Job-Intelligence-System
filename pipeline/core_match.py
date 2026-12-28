@@ -152,7 +152,7 @@ _MIN_YEARS = re.compile(
     r"years?\b(?:[’']?\s+(?:of\s+)?(?:(?:post[- ]?graduat(?:e|ion)|after graduation)\s+)?"
     r"(?:(?:relevant|professional|hands-on|work(?:ing)?|industry|commercial|full[- ]time|practical)\s+){0,3}"
     r"(?:[\w+#-]+ ){0,2}experience\b"
-    r"|\s+(?:in|building|developing|working))", re.I
+    r"|\s+(?:in|building|developing|working|shipping production software)\b)", re.I
 )
 _GRAD_REQUIRED = re.compile(
     r"\b(?:current(?:ly)? (?:enrolled in|pursuing|a) (?:an? )?(?:master[’']?s|ph\.?d\.?|doctoral)"
@@ -250,7 +250,7 @@ def graduate_sponsorship(row, body):
         return bool(re.search(r"(?m)(?:^|\.\s+)Optiver is supportive of US immigration sponsorship for this role\.\s*$", body)
                     and "United States" in text(row.get("location")))
     if (re.fullmatch(r"https://jobs\.ashbyhq\.com/exa/[a-f0-9-]{36}", url)
-            and text(row.get("company")) == "Exa" and title == "Software Engineer, Intern"):
+            and text(row.get("company")) == "Exa" and re.match(r"^(?:Software|Research) Engineer\b", title)):
         return "We're happy to sponsor international candidates (e.g., STEM OPT, OPT, H1B, O1, TN)." in body
     return False
 
@@ -642,17 +642,32 @@ def _location_policy(row, description, home_country):
         return "unknown", f"The advertised hiring area is {scope}. Confirm eligibility from {home_country}.", ""
     if _NO_GLOBAL_REMOTE.search(body):
         return "unknown", "The posting limits remote work. Check the eligible locations.", ""
+    if re.search(r"\b\d+ (?:business )?days (?:of )?remote working(?: a year)?\s*:\s*"
+                 r"work from anywhere in the world\b", body, re.I):
+        return "unknown", "Temporary remote days do not establish a remote workplace.", ""
     if (remote and not scope and location.casefold() == "remote"
             and text(row.get("secondary_locations")) in {"", "[]", "()"}
             and not authorization and not _CONDITIONAL_SCOPE.search(body)
-            and re.search(r"\bremote,\s*(?:(?:full|part)[- ]time,\s*)?"
-                          r"(?:open worldwide|worldwide (?:candidates|applicants) (?:are )?welcome)"
-                          r"(?=\)?[.!]|$)", body, re.I)
+            and (re.search(r"\bremote,\s*(?:(?:full|part)[- ]time,\s*)?"
+                           r"(?:open worldwide|worldwide (?:candidates|applicants) (?:are )?welcome)"
+                           r"(?=\)?[.!]|$)", body, re.I)
+                 or (not office and re.search(r"^University students and graduates from all countries can apply\.$",
+                                               body, re.I | re.M)))
             and not re.search(r"\b(?:except|excluding|only|restricted|limited to|cannot hire|"
                               r"must reside|not available|not open|in[- ]office|on[- ]site)\b", body, re.I)):
         return "eligible", "The remote role explicitly welcomes worldwide applicants.", "remote"
-    # Some boards flatten the location field into the role description.
-    # Require agreement with a global remote title and no narrower workplace.
+    # A standalone field immediately under the matching job title is
+    # stronger evidence than "global" somewhere in a flattened paragraph.
+    header = re.match(r"(?:Role|Job) Title:[ \t]*([^\n]{3,100})\n"
+                      r"Location:[ \t]*(?:global|worldwide), fully remote[ \t]*\nJob Type:", body, re.I)
+    if (header and remote and not scope and location.casefold() == "remote"
+            and not office and not authorization and not _CONDITIONAL_SCOPE.search(body)
+            and text(row.get("secondary_locations")) in {"", "[]", "()"}
+            and re.fullmatch(r"[^\w]*" + re.escape(header[1].strip()) + r"\s*[,|–—-]\s*remote(?:\s*[-–—|].*)?", title, re.I)
+            and not re.search(r"\b(?:except|excluding|only|restricted|limited to|cannot hire|"
+                              r"must reside|not available|not open|in[- ]office|on[- ]site)\b", body, re.I)):
+        return "eligible", "The role's location field specifies global remote work.", "remote"
+    # Flattened fields need corroboration from the global remote title.
     if (remote and not scope and location.casefold() in {"", "remote"}
             and not office and text(row.get("secondary_locations")) in {"", "[]", "()"}
             and re.search(r"[|–—-]\s*(?:global|worldwide),\s*remote(?:\s*[-–—|]|$)", title, re.I)
@@ -841,6 +856,12 @@ def experience_gap(description, experience_level, cv_text=None):
     if experience_level != "entry":
         return ""
     body = text(description)
+    # A labelled minimum on Arabic notices is distinct from a graduation
+    # date, contract length or an optional preference in the prose.
+    years = re.search(r"^(?:الخبرة|سنوات الخبرة)(?: المطلوبة)?\s*:\s*(\d{1,2})\s*سنوات[.،]?[ \t]*$",
+                      body, re.M)
+    if years and int(years[1]) >= 2:
+        return f"The posting asks for {years[1]} years of experience."
     for match in _GRAD_REQUIRED.finditer(body):
         before = re.split(r"[.!?;\n]", body[max(0, match.start() - 80):match.start()])[-1]
         after = re.split(r"[.!?;\n]", body[match.end():match.end() + 80])[0]

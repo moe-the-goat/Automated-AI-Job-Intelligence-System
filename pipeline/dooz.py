@@ -13,7 +13,7 @@ from pipeline.core_posting import source_description
 INDEX = "https://www.dooz.ps/cat/19"
 _TECH = re.compile(
     r"مبرمج|برمجيات|مطور|التقني|تكنولوجيا المعلومات|نظم المعلومات|تحليل البيانات|محلل (?:بيانات|إحصائي)|"
-    r"شبكات|مصمم.*(?:جرافيك|واجهات)|الأمن السيبراني|الدعم الفني|ذكاء اصطناعي|software|developer|data analyst", re.I)
+    r"شبكات|مصمم.*(?:جرافيك|واجهات)|الأمن السيبراني|الدعم الفني|دعم فني|ذكاء اصطناعي|software|developer|data analyst", re.I)
 
 
 def _field(node):
@@ -21,10 +21,15 @@ def _field(node):
 
 
 def _employer(body):
+    named = re.search(r"^About ([A-Z][\w&-]{1,40}):\s*\n(\1 [\w’' .&-]{2,55}) is a technology company\b",
+                      body, re.M)
+    if named:
+        return named[2]
     announced = re.search(r"تعلن (.{3,85}?) عن (?:توفر|حاجتها|رغبتها|فتح باب|شاغر)", body)
     if announced:
         return announced[1].strip()
     for pattern in (r"(?:الجهة المعلنة|اسم الشركة|اسم المؤسسة):\s*(.{3,80})$",
+                    r"للانضمام إلى فريقنا في (شركة [^.\n،]{3,60})\.",
                     r"^About ([A-Z][\w’' .&-]{2,65})$",
                     r"^([A-Z][\w’' .&-]{2,65}) (?:takes action for|is seeking|is hiring) "):
         match = re.search(pattern, body, re.M)

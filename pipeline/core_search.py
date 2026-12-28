@@ -122,22 +122,23 @@ def fetch_arbeitnow_jobs():
         return pd.DataFrame()
 
 def fetch_jobicy_jobs():
-    """Fetches remote jobs from the Jobicy API and filters down to tech industries.
-
-    Jobicy's v2 API does NOT accept a `tag` query parameter (returns 0 results),
-    so we pull the unfiltered feed and filter by `jobIndustry` client-side.
-    """
+    """Keep technical titles even when Jobicy assigns a non-software industry."""
+    from pipeline.region_weighting import matches_career_path
     try:
         url = "https://jobicy.com/api/v2/remote-jobs?count=100"
         response = requests.get(url, timeout=10)
         response.raise_for_status()
         jobs = response.json().get("jobs", [])
 
-        tech_industry_keywords = ("tech", "engineer", "software", "data", "ai", "develop", "it ", "information")
+        tech_industry = re.compile(r"tech|engineer|software|data|\b(?:ai|it)\b|develop|information")
         parsed_jobs = []
         for j in jobs:
-            industries = " ".join(j.get("jobIndustry", []) if isinstance(j.get("jobIndustry"), list) else []).lower()
-            if industries and not any(k in industries for k in tech_industry_keywords):
+            if not isinstance(j, dict):
+                continue
+            tags = j.get("jobIndustry")
+            industries = " ".join(map(str, tags)).lower() if isinstance(tags, list) else ""
+            if (industries and not tech_industry.search(industries)
+                    and not matches_career_path(j.get("jobTitle") or "")):
                 continue
             parsed_jobs.append({
                 "title": j.get("jobTitle", ""),
@@ -596,7 +597,7 @@ def _international_openings(token, rows):
     openings = {}
     for row in rows:
         url = posting_key(row.get("job_url"))
-        if token in {"exa", "optiverus"} and not EARLY_CAREER.search(row.get("title") or ""):
+        if token == "optiverus" and not EARLY_CAREER.search(row.get("title") or ""):
             continue
         research_intern = (token == "thealleninstitute"
                            and re.match(r"Research Internship, (?:Open Ecosystem|Robotics)\b", row.get("title") or "", re.I))
@@ -788,7 +789,7 @@ def board_openings(token, rows):
             row.update(is_remote=True, hiring_scope="Worldwide")
     # The international pass can discard domestic openings before the worker
     # knows who is looking. Reuse the same response for fresh domestic roles.
-    if (scoped or token in REMOTE_BOARDS or token in {"ElevenLabs", "cohere"}) and token not in {"exa", "optiverus"}:
+    if (scoped or token in REMOTE_BOARDS or token in {"ElevenLabs", "cohere"}) and token != "optiverus":
         from pipeline.core_match import posting_key
         vendor = "greenhouse" if token in _GREENHOUSE_BOARDS else "lever" if token in _LEVER_BOARDS else "ashby"
         kept = {posting_key(r["job_url"]) for r in rows}

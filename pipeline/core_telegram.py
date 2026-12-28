@@ -29,6 +29,7 @@ import re
 from datetime import datetime, timezone, timedelta
 from html import unescape
 from typing import List, Dict, Optional
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -94,11 +95,27 @@ def _extract_apply_link(fragment: str) -> Optional[str]:
     """
     hrefs = re.findall(r'href="(https?://[^"]+)"', fragment or "")
     for h in hrefs:
+        h = unescape(h)
         # skip telegram-internal + share links
         if "t.me/" in h or "telegram." in h:
             continue
         return h
     return None
+
+
+def _applications_closed(text, now):
+    # Palestinian university notices often give a separate opening and
+    # closing date. Ignore unrelated dates and keep the full closing day.
+    deadlines = re.findall(
+        r"(?:آخر موعد للتقديم|يبدأ تقديم الطلبات[^.\n]{0,140}وينتهي)"
+        r"(?: يوم(?: [ء-ي]+)?)?[ :]*(\d{1,2}/\d{1,2}/\d{4})\b", text)
+    if len(deadlines) != 1:
+        return False
+    try:
+        closing = datetime.strptime(deadlines[0], "%d/%m/%Y").date()
+    except ValueError:
+        return False
+    return now.astimezone(ZoneInfo("Asia/Jerusalem")).date() > closing
 
 
 def parse_telegram_preview(html: str, channel: str, lookback_days: int,
@@ -140,8 +157,8 @@ def parse_telegram_preview(html: str, channel: str, lookback_days: int,
         )
         fragment = text_m.group(1) if text_m else ""
         text = _strip_html(fragment)
-        if not text:
-            continue  # image-only / caption-less — nothing for the AI to read
+        if not text or _applications_closed(text, now):
+            continue
 
         low = text.lower()
         if not any(sig in low for sig in _HIRING_SIGNALS):
