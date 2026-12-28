@@ -7,6 +7,7 @@ from itertools import islice
 
 from pipeline import board_watch, core_websearch
 from pipeline.core_match import EARLY_CAREER, classify_posting_location, posting_key, text
+from pipeline.core_match import employer_slug as _slug
 from pipeline.core_posting import ProbeBudget, _same_company, source_description
 from pipeline.employer_discovery import _opening, board_link
 from pipeline.run_mode import preview
@@ -14,11 +15,6 @@ from pipeline.run_mode import preview
 log = logging.getLogger(__name__)
 _NAME = re.compile(r"[\w][\w &.'’()+,-]{2,99}")
 _UNKNOWN = {"unknown", "confidential", "company", "anonymous", "confidentialcompany", "nan", "none"}
-
-
-def _slug(name):
-    clean = re.sub(r"[\s,]+(?:inc|ltd|llc|corp|limited|gmbh|incorporated)\.?$", "", name.casefold())
-    return re.sub(r"[\W_]", "", clean.replace("&", "and"))
 
 
 def _hint(value):
@@ -39,7 +35,10 @@ def capture(leads, rows):
             continue
         name = " ".join(text(row.get("company")).split())
         slug = _slug(name)
-        if not _NAME.fullmatch(name) or len(slug) < 3 or slug in _UNKNOWN or not any(c.isalpha() for c in slug):
+        # Expanding '&' to 'and' can overflow the database limit even for
+        # valid display names. A single invalid key rejects the entire batch.
+        if (not _NAME.fullmatch(name) or not 3 <= len(slug) <= 100
+                or slug in _UNKNOWN or not any(c.isalpha() for c in slug)):
             continue
         seed = (board_link(row.get("job_url_direct")) or board_link(row.get("company_url_direct"))
                 or _hint(row.get("employer_board_hint")))
@@ -161,10 +160,13 @@ def monitor(client, batch, prior, *, now=None):
         seed = _hint(":".join(parts[1:3]))
         if seed and _NAME.fullmatch(name) and _slug(name) not in known:
             active.append((key, seed, name))
-    # Move the first slot even when the board count divides the batch size.
-    # Otherwise a slow first board can starve the same suffix indefinitely.
-    offset = (now.toordinal() + now.hour // 6) % max(1, len(active))
-    for key, seed, name in (active[offset:] + active[:offset])[:12]:
+    # Cover a full page per day even for users on a fixed schedule.
+    # Shift the starting board each sweep in case the deadline truncates a page.
+    page = 12
+    sweep, start = divmod((now.toordinal() + now.hour // 6) * page, max(1, len(active)))
+    window = (active[start:] + active[:start])[:page]
+    offset = sweep % max(1, len(window))
+    for key, seed, name in window[offset:] + window[:offset]:
         if monotonic() >= deadline - 10:
             break
         try:

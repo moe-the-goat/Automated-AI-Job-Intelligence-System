@@ -19,6 +19,38 @@ CARD = dict(company_name="Sample Co", title="Junior Backend Engineer", content=B
 LEAD = dict(company="Sample Co", site="indeed", job_url="https://uk.indeed.com/viewjob?jk=abcd")
 
 
+def test_every_daily_window_visits_all_boards_within_two_days():
+    client = Mock()
+    pending = client.table.return_value.select.return_value.lte.return_value
+    pending.order.return_value.order.return_value.limit.return_value.execute.return_value.data = []
+    prior = {f"auto:greenhouse:sample{i}:Sample {i}": {} for i in range(20)}
+    previous = set()
+    for day in range(6):
+        with patch.object(leads, "qualifying", return_value=[]) as check:
+            leads.monitor(client, str(day), prior, now=NOW + timedelta(days=day))
+        current = {call.args[0] for call in check.call_args_list}
+        assert len(current) == check.call_count == 12
+        if day:
+            assert len(previous | current) == 20
+        previous = current
+
+
+def test_trial_and_saved_board_share_public_capture_without_search_fields():
+    import pandas as pd
+    from types import SimpleNamespace
+    from multi_user_runner import _guarded_board
+    found = {}
+    board = Mock(return_value=pd.DataFrame([LEAD]))
+    with patch.dict("sys.modules", {"jobspy": SimpleNamespace(scrape_jobs=board)}):
+        for provider in (None, board):
+            found.clear()
+            _guarded_board(provider, {}, leads=found, site_name=["indeed"], search_term="private")
+            assert found["sampleco"]["company"] == "Sample Co"
+            assert "private" not in str(found)
+    with patch.object(leads, "capture", side_effect=ValueError):
+        assert _guarded_board(board, {}, leads={}, site_name=["indeed"]) is board.return_value
+
+
 def feed(rows, code=200):
     r = requests.Response()
     r.status_code = code
@@ -29,6 +61,7 @@ def feed(rows, code=200):
 def test_public_names_only_and_repeated_leads_upgrade_to_validated_tenant():
     found = {}
     leads.capture(found, [dict(LEAD, cv_text="secret", user_id="hidden", search="private"),
+                          dict(LEAD, company="A&B" * 30),
                           dict(LEAD, site="linkedin", job_url="https://www.linkedin.com/jobs/view/123",
                                job_url_direct=JOB + "?ref=private"),
                           dict(LEAD, company="Confidential"), dict(LEAD, company="Other", site="telegram"),
