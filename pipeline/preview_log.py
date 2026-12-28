@@ -6,6 +6,9 @@ import sys
 _ENCRYPTED = re.compile(r"JOB_PREVIEW_V1 \d+/\d+ [A-Za-z0-9+/=]{1,2000}")
 _PREFIX = re.compile(r"^\d\d:\d\d:\d\d (?:INFO|WARNING)\s+(?:__main__|pipeline\.provider_health|pipeline\.core_local_sources): ")
 _SUMMARY = re.compile(
+    r"Multi-user runner: \d+ user\(s\) to process\."
+    r"|Preview failure: (?:startup|profiles|search) at line \d{1,6} \((?:configuration|schema|timeout|connection|database|code|other)\)"
+    r"|"
     r"Shortlist: \d+ candidates, \d+ verdicts, \d+ provider failures, \d+ skipped, "
     r"\d+ matches, \d+ review leads before deduplication\."
     r"|Preview only: \d+ confirmed, \d+ review leads\. No results saved or emails sent\."
@@ -20,6 +23,31 @@ _USAGE = re.compile(
     r"\d+ attempts, \d+ failed, \d+ reported tokens \(\d+ reports\)"
 )
 _FAILURE = re.compile(r"'((?:Groq|Cerebras|Gemini)\.(?:rate_limit|billing_or_quota|other))': (\d+)")
+
+
+def failure(stage, exc):
+    """Report only a worker line and fixed category. Provider errors may contain user data."""
+    line = 0
+    frame = exc.__traceback__
+    while frame:
+        if frame.tb_frame.f_code.co_filename.endswith("multi_user_runner.py"):
+            line = frame.tb_lineno
+        frame = frame.tb_next
+    cause = exc.__cause__ or exc
+    name = type(cause).__name__
+    if "Timeout" in name:
+        category = "timeout"
+    elif "Connect" in name or isinstance(cause, ConnectionError):
+        category = "connection"
+    elif name == "SupabaseConfigError":
+        category = "configuration"
+    elif name == "APIError":
+        category = "schema" if getattr(cause, "code", None) in {"42703", "PGRST204", "PGRST205"} else "database"
+    elif isinstance(cause, (TypeError, ValueError, LookupError, AttributeError, ImportError, NameError)):
+        category = "code"
+    else:
+        category = "other"
+    return f"Preview failure: {stage} at line {line} ({category})"
 
 
 def public_lines(lines):

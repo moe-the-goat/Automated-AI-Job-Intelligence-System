@@ -1964,6 +1964,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                     return False
         logger.error("User %s: pipeline crashed: %s\n%s", user_id, e, traceback.format_exc())
         if dry_run:
+            from pipeline.preview_log import failure
+            logger.warning(failure("search", e))
             return False
         _finalize_run(
             client, run_id, status="failed",
@@ -2087,6 +2089,9 @@ def main(argv: Optional[list] = None) -> int:
         users = _load_due_users(client, only_user_id=args.user_id, skip_due_check=args.skip_due_check)
     except Exception as e:
         logger.critical("Could not load users or their search queries: %s", e)
+        if args.dry_run:
+            from pipeline.preview_log import failure
+            logger.warning(failure("profiles", e))
         return 1
     managed = not args.dry_run and review_dispatch.active()
     if managed:
@@ -2176,4 +2181,10 @@ def main(argv: Optional[list] = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        if "--dry-run" in sys.argv:
+            from pipeline.preview_log import failure
+            print(failure("startup", exc), file=sys.stderr)
+        raise

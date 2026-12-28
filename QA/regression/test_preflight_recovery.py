@@ -7,6 +7,14 @@ from pipeline.core_posting import resolve_posting_description
 from pipeline.core_shortlist import refill_missing
 from pipeline.preview_log import public_lines
 
+
+def test_preview_failure_never_exposes_exception_details():
+    from pipeline.preview_log import failure
+    message = failure("profiles", TimeoutError("private user and search"))
+    assert message == "Preview failure: profiles at line 0 (timeout)"
+    assert list(public_lines(["00:00:00 WARNING __main__: " + message, message + " private",
+                              failure("private", ValueError("private"))])) == [message]
+
 URL = "https://www.linkedin.com/jobs/view/4231"
 DIRECT = "https://boards.greenhouse.io/example/jobs/322"
 ROW = dict(title="Data Engineer", company="Example", job_url=URL)
