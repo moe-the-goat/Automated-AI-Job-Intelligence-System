@@ -160,6 +160,11 @@ _GRAD_REQUIRED = re.compile(
 )
 
 
+def employer_slug(name):
+    clean = re.sub(r"[\s,]+(?:inc|ltd|llc|corp|limited|gmbh|incorporated)\.?$", "", name.casefold())
+    return re.sub(r"[\W_]", "", clean.replace("&", "and"))
+
+
 def text(value):
     """Return a useful string from an optional scalar, including pandas nulls."""
     if value is None:
@@ -456,9 +461,20 @@ def _location_policy(row, description, home_country):
     if home == "palestine" and _FOREIGN_US_CITY.search(location):
         location = "United States"
         scopes = _scope_names(scope or location)
+    residence = re.search(r"\b(?:residents?|citizens?) only\b", body, re.I)
+    if residence:
+        prefix = body[:residence.start()].lower().rstrip(" -")
+        labels = {**_ALIASES, "canadian": "canada", "australian": "australia"}
+        places = (_NAMED_SCOPES | {"palestine", home, *labels}) - {"united states and canada", "usa and canada"}
+        country = max((p for p in places if prefix == p or prefix.endswith(" " + p)), key=len, default="")
+        restricted = labels.get(country, country)
+        if (country and restricted != home and restricted not in _REGION_SCOPES
+                and not re.search(r"(?:,|/|\band|\bor)\s*" + re.escape(country) + r"$", prefix)):
+            return "excluded", "This role requires residence or citizenship in another country.", ""
+        if restricted != home or "citizen" in residence[0].lower():
+            return "unknown", "Check the posting's residence or citizenship requirements.", ""
     if home == "palestine" and re.search(
-        r"\b(?:US(?:A)?\.?|United States|UK|United Kingdom|EU|Canada|Canadian|Australian)[ -](?:residents?|citizens?) only\b"
-        r"|\b(?:US(?:A)?\.?|United States) (?:citizenship|work authorization) (?:is )?required\b"
+        r"\b(?:US(?:A)?\.?|United States) (?:citizenship|work authorization) (?:is )?required\b"
         r"|\bmust be (?:a )?(?:US(?:A)?\.?|United States) citizen\b", body, re.I,
     ):
         return "excluded", "This role requires foreign residence, citizenship or work authorization.", ""
@@ -604,6 +620,16 @@ def _location_policy(row, description, home_country):
         return "unknown", "Office attendance is mentioned. The workplace needs confirmation.", ""
     if body_includes_home and not authorization and not _NO_GLOBAL_REMOTE.search(body):
         return "eligible", f"Remote hiring area includes {home_country}.", "remote"
+    secondary = row.get("secondary_locations")
+    if (isinstance(secondary, (list, tuple)) and secondary
+            and (not scope or text(row.get("source")) in {"ats_discovery_public", "followed_board"})
+            and (location.casefold() in {"", "remote", "worldwide", "global", "anywhere"}
+                 or re.search(r"\b(?:worldwide|global)\b", location, re.I))):
+        alternatives = [text(label) for label in secondary if text(label)]
+        if (alternatives and not any(home in _scope_names(label) or local_pattern.search(label)
+                                     or re.fullmatch(r"(?:remote[ -]+)?(?:worldwide|global|anywhere)", label, re.I)
+                                     for label in alternatives)):
+            return "unknown", "Additional workplaces are listed. Verify the role's remote hiring countries.", ""
     conditions = _REGION_RESIDENCE.sub("", body) if region else body
     if listed and home in listed:
         conditions = re.sub(r"\beligible countries\s*:", "", conditions, flags=re.I)
@@ -679,14 +705,6 @@ def _location_policy(row, description, home_country):
     if (text(row.get("source")).startswith("ats_") and row.get("location_is_inferred") is not True
             and re.fullmatch(r"home[- ]based\s*[-–—,:]\s*worldwide", location, re.I)):
         return "eligible", "The employer lists a worldwide home-based role.", "remote"
-    secondary = row.get("secondary_locations")
-    if (not scope and location.casefold() in {"", "remote"} and isinstance(secondary, (list, tuple))
-            and _WORLDWIDE.search(body) and not _WORLDWIDE.search(title)):
-        alternatives = [text(label) for label in secondary if text(label)]
-        if (alternatives and not any(home in _scope_names(label) or local_pattern.search(label)
-                                     or re.fullmatch(r"(?:remote[ -]+)?(?:worldwide|global|anywhere)", label, re.I)
-                                     for label in alternatives)):
-            return "unknown", "Additional workplaces are listed. Verify the role's remote hiring countries.", ""
     if _WORLDWIDE.search(f"{title}\n{location}\n{body}") or (
         remote and global_scope
     ):

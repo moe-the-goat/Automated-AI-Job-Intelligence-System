@@ -13,6 +13,8 @@ from QA.regression.test_board_watch import NOW, URL, BODY
 
 
 def test_only_top_level_public_board_links_and_no_submitted_requests():
+    assert discovery.board_link(URL + "/application", listing=True) == ("ashby", "acme")
+    assert discovery.board_link("https://job-boards.eu.greenhouse.io/team/jobs/9") == ("greenhouse", "team")
     post = dict(id=9, parent_id=42, type="comment",
                 text=f'<a href="{URL}?utm_source=example">All jobs</a>')
     story = dict(id=42, children=[post, post, dict(post, dead=True),
@@ -85,6 +87,49 @@ def test_location_list_beats_global_and_openings_require_unconditional_scope():
     assert allowed(limited, "Canada")
     assert allowed(dict(row, secondary_locations=["Palestinian Territories", "India"]))
     assert discovery._opening(dict(row, secondary_locations=["EMEA"])) is None
+
+
+def test_foreign_limits_beat_worldwide_labels_before_and_after_normalization():
+    row = dict(source="ats_discovery_public", location="Home based - Worldwide",
+               is_remote=True, secondary_locations=["Germany"])
+    for item in [row, discovery._opening(row), dict(row, hiring_scope="Worldwide")]:
+        assert classify_posting_location(item, BODY, "Palestine")[0] != "eligible"
+        assert classify_posting_location(item, BODY, "Germany")[0] == "eligible"
+    remote = dict(location="Remote", hiring_scope="Worldwide")
+    for home in ("Canada", "Germany", "Palestine"):
+        assert classify_posting_location(remote, "US residents only.", home)[0] == "excluded"
+    assert classify_posting_location(remote, "US residents only.", "United States")[0] == "eligible"
+
+
+def test_deferred_board_retains_location_evidence_and_rechecks_company_blocks():
+    from unittest.mock import Mock
+    from pipeline import review_work
+    tracker = Mock()
+    tracker.is_seen.return_value = tracker.is_repost.return_value = False
+    row = dict(title="Junior Backend Engineer", company="Sample-Co LLC", location="Remote",
+               secondary_locations=["Canada"], source="followed_board", job_url=URL,
+               description="Work from anywhere in the world.", cv_text="private")
+    saved = review_work.records(pd.DataFrame([row]))
+    assert "cv_text" not in saved[0]
+    assert saved[0]["secondary_locations"] == ["Canada"]
+    state = dict(primary=saved, reserve=saved)
+    for frame in review_work.restore(state, tracker, set())[:2]:
+        assert classify_posting_location(frame.iloc[0])[0] != "eligible"
+    for frame in review_work.restore(state, tracker, {"sample co"})[:2]:
+        assert frame.empty
+
+
+def test_followed_local_roles_need_one_compatible_search():
+    row = dict(title="Junior Backend Engineer", company="Sample", location="Canada",
+               source="followed_board", job_url=URL, description=BODY, job_type="fulltime",
+               description_completeness="full", is_remote=False)
+    queries = [dict(is_remote=True, job_type="fulltime"), dict(is_remote=False, job_type="internship")]
+    user = dict(home_country="Canada", search_queries=queries)
+    frame = pd.DataFrame([row])
+    assert _prepare_candidates(frame, user, "entry").empty
+    queries[0]["is_remote"] = False
+    assert len(_prepare_candidates(frame, user, "entry")) == 1
+    assert _prepare_candidates(frame, dict(user, needs_visa_sponsorship=True), "entry").empty
 
 
 def test_worldwide_secops_requires_dated_first_party_evidence():

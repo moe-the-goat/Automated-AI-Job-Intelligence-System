@@ -4,12 +4,29 @@ import re
 import pandas as pd
 
 from pipeline.core_filter import _is_english_description
-from pipeline.core_match import classify_posting_location, mandatory_mismatch, text
+from pipeline.core_match import classify_posting_location, employer_slug, mandatory_mismatch, text
 from pipeline.core_posting import posting_context, resolve_posting_description, source_description
 from pipeline.region_weighting import PATH_LABELS, matches_career_path
 
 
 PREFETCH_LIMIT = 8
+
+
+def company_blocked(row, blocked):
+    """Apply the same manual exclusions to fresh and deferred candidates."""
+    if not blocked:
+        return False
+    channel = text(row.get("source"))
+    company = " ".join(text(row.get("company")).casefold().split())
+    if channel == "ats_discovery_clera" or company in blocked:
+        return True
+    if channel not in {"followed_board", "ats_discovery_public"}:
+        return False
+
+    key = employer_slug(company)
+    return any(employer_slug(name) == key for name in blocked)
+
+
 _ROUTES = ("local", "remote", "international")
 _GENERAL_ROLE = re.compile(
     r"^(?:(?:junior|graduate|entry[- ]level|associate) )?"

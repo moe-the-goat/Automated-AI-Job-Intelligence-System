@@ -24,7 +24,8 @@ def identity(user):
             {k: v for k, v in query.items() if k not in ("id", "origin")}
             for query in profile["search_queries"]
         ]
-    return digest(profile)
+    # Older snapshots may lack secondary location restrictions.
+    return digest({"version": 2, "profile": profile})
 
 
 def pending_users(client, users, load_user):
@@ -57,6 +58,8 @@ def records(frame):
     public = ("title company location description job_url job_url_direct verified_posting_url employer_dialog "
               "description_quality description_completeness posting_key origin source site "
               "home_country hiring_scope selected_paths path_fit type_fit still_hiring "
+              "secondary_locations job_type_is_inferred location_is_inferred hiring_route "
+              "path_matches valid_through palestine_board_reference "
               "pre_flagged_low_quality review_priority has_location_evidence _complete_source "
               "_no_known_gap _early _current_window date_posted job_type is_remote _trial_version _trial_expiry "
               "salary_source min_amount max_amount interval currency similarity weighted_score")
@@ -130,6 +133,7 @@ def restore(state, tracker, blocked, *, user=None):
     """Recheck seen and blocked rules and retain the verified source for short deferrals."""
     from pipeline.core_posting import PostingDescription, _posting_cache_key
     from pipeline.core_match import listing_key, text
+    from pipeline.core_shortlist import company_blocked
     from pipeline.search_learning import active
     cache = {}
     blocked = {text(company).casefold() for company in blocked}
@@ -149,7 +153,7 @@ def restore(state, tracker, blocked, *, user=None):
             if (tracker.is_seen(listing_key(row)) or tracker.is_seen(row.get("verified_posting_url"))
                     or tracker.is_seen(row.get("job_url_direct"))
                     or tracker.is_repost(row) is True
-                    or " ".join(text(row.get("company")).casefold().split()) in blocked):
+                    or company_blocked(row, blocked)):
                 continue
             if row.get("description_quality") in ("verified", "source") and row.get("description"):
                 cache[_posting_cache_key(row)] = PostingDescription(

@@ -17,6 +17,7 @@ from pipeline.countries import COUNTRIES
 
 logger = logging.getLogger(__name__)
 _HOSTS = {"jobs.ashbyhq.com": "ashby", "jobs.lever.co": "lever",
+          "job-boards.eu.greenhouse.io": "greenhouse",
           "boards.greenhouse.io": "greenhouse", "job-boards.greenhouse.io": "greenhouse"}
 _DIRECTORY = re.compile(r"https://www\.realworkfromanywhere\.com/jobs/[a-z0-9-]+/?")
 _GLOBAL = re.compile(r"(?:remote[, -]+(?:worldwide|global)|(?:worldwide|global|anywhere)(?: [-–] remote| \(remote\)| remote)?)", re.I)
@@ -38,7 +39,9 @@ def board_link(url, *, listing=False):
     if (parts.scheme != "https" or not vendor or ".." in token
             or not watch._TENANT.fullmatch(f"{vendor}:{token}")):
         return None
-    path = parts.path.removesuffix("/apply") if vendor == "lever" else parts.path
+    path = parts.path
+    if vendor in {"lever", "ashby"} and path.count("/") >= 3:
+        path = re.sub(r"/(?:apply|application)/?$", "", path)
     clean = parts._replace(path=path, query="", fragment="").geturl()
     if not listing and path in {"/" + token, "/" + token + "/"}:
         return vendor, token
@@ -134,7 +137,8 @@ def _opening(row):
     if item.get("is_remote") is True and not text(row.get("hiring_scope")):
         if not other and _GLOBAL.fullmatch(location):
             item["hiring_scope"] = "Worldwide"
-        elif other and (location.casefold() == "remote" or _GLOBAL.fullmatch(location)):
+        elif other and (location.casefold() == "remote" or _GLOBAL.fullmatch(location)
+                        or re.fullmatch(r"home[- ]based\s*[-–—,:]\s*worldwide", location, re.I)):
             # A narrower list beats the primary label. Leave mixed city/region
             # lists unresolved instead of guessing their country coverage.
             names = [_COUNTRY.get(text(s).casefold().removesuffix(" (remote)")) for s in other]

@@ -488,7 +488,7 @@ def _run_ai_loop(df, cv_text, *,
     return out
 
 
-def _guarded_board(board, retry, *, budget=None, **options):
+def _guarded_board(board, retry, *, budget=None, leads=None, **options):
     """Share board cooldowns between saved searches and optional trials."""
     from pipeline import source_access
     site, = options["site_name"]
@@ -511,6 +511,13 @@ def _guarded_board(board, retry, *, budget=None, **options):
         results = board(**options)
         if ticket < 0 and not results.empty:
             budget.recovered(url, ticket)
+        if leads is not None and not results.empty and site in {"linkedin", "indeed"}:
+            try:
+                from pipeline.employer_leads import capture
+                capture(leads, results.to_dict("records"))
+            except Exception as exc:
+                # Optional employer discovery must never discard search results.
+                logger.warning("Employer lead capture unavailable (%s)", type(exc).__name__)
         return results
     except Exception as exc:
         response = getattr(exc, "response", None)
@@ -560,6 +567,7 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
                 continue
             try:
                 jobs = _guarded_board(scrape_jobs, api_cache.discovery_retry, budget=api_cache.probe_budget,
+                                     leads=api_cache.employer_leads if api_cache.client is not None else None,
                                      **{**options, "site_name": [site],
                                      "country_indeed": options["country_indeed"] if site == "indeed" else "USA"})
                 if not jobs.empty and "site" in jobs.columns:
@@ -567,9 +575,6 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
                     jobs.loc[jobs["site"].eq("indeed"), "description_completeness"] = "full"
                 logger.info("JobSpy %s: %d jobs.", site, len(jobs))
                 all_dfs.append(jobs)
-                if not jobs.empty and site in {"linkedin", "indeed"} and api_cache.client is not None:
-                    from pipeline.employer_leads import capture
-                    capture(api_cache.employer_leads, jobs.to_dict("records"))
                 # JobSpy can suppress transport errors and report zero results.
                 # Keep these queries unavailable for learning, like trial queries.
                 if not jobs.empty and user_row.get("_learning_sources") is not None:
@@ -662,6 +667,7 @@ def _mobility_answers(user):
 
 def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
     """Give deterministic rejects no embedding or LLM budget."""
+    from pipeline.core_shortlist import company_blocked
     from pipeline.specialist_tasks import unrelated_task
 
     records = []
@@ -681,27 +687,13 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
             continue
         row["company"] = posting_text(row.get("company"))
         channel = posting_text(row.get("source"))
-        if blocked_companies and channel in {"ats_discovery_clera", "followed_board", "ats_discovery_public"}:
-            # An agency can conceal its client. A tenant ID is not a verified
-            # legal company name either. Never bypass a user's manual block.
-            if channel == "ats_discovery_clera":
-                continue
-            def slug(name):
-                return re.sub(r"[\W_]", "", name.casefold())
-            if any(slug(name) == slug(row["company"]) for name in blocked_companies):
-                continue
-        if " ".join(row["company"].casefold().split()) in blocked_companies:
+        if company_blocked(row, blocked_companies):
             continue
         job_type = "internship" if is_internship(row) else posting_text(row.get("job_type"))
         if job_type == "fulltime" and row.get("job_type_is_inferred") is True:
             job_type = ""
         if requested_types and job_type and job_type not in requested_types:
             continue
-        if channel == "arbeitnow_local":
-            # Work mode and employment type must agree on the same search.
-            if not any(q.get("is_remote") is False and (not q.get("job_type") or q["job_type"] == job_type)
-                       for q in user.get("search_queries", [])):
-                continue
         row["type_fit"] = not requested_types or job_type in requested_types
         row["description"] = clean_description(row.get("description"))
         row["location"] = posting_text(row.get("location"))
@@ -717,19 +709,24 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
             row.update(shortlist_metadata(row, paths, body))
             if channel == "ats_discovery_public":
                 from pipeline.core_match import classify_posting_location
-                state, _, route = classify_posting_location(row, body, row["home_country"])
-                if (not row["_complete_source"] or state not in {"eligible", "international"}
-                        or (route != "remote" and not any(
-                            q.get("is_remote") is False and (not q.get("job_type") or q["job_type"] == job_type)
-                            for q in user.get("search_queries", [])))):
+                state, _, _ = classify_posting_location(row, body, row["home_country"])
+                if not row["_complete_source"] or state not in {"eligible", "international"}:
                     continue
             if channel in {"arbeitnow_local", "himalayas_entry"}:
                 route = "local" if channel == "arbeitnow_local" else "remote"
-                if (not row["_complete_source"] or row["hiring_route"] != route
-                        or (route == "local" and row.get("needs_visa_sponsorship") is True)):
+                if not row["_complete_source"] or row["hiring_route"] != route:
                     continue
             if channel.startswith("ats_discovery_") or channel in {"followed_board", "arbeitnow_local", "himalayas_entry"}:
                 from pipeline.core_match import experience_gap
+                route = row["hiring_route"]
+                if route == "local" and row.get("needs_visa_sponsorship") is True:
+                    continue
+                # One search must allow both the work mode and employment type.
+                queries = user.get("search_queries", [])
+                if (queries or (route != "remote" and channel in {"arbeitnow_local", "ats_discovery_public"})):
+                    if not any((route == "remote" or q.get("is_remote") is False)
+                               and (not q.get("job_type") or q["job_type"] == job_type) for q in queries):
+                        continue
                 if (not row["path_fit"] or not row["type_fit"] or not row["has_location_evidence"]
                         or experience_gap(body, experience_level, user.get("cv_text") or "")):
                     continue
@@ -1622,6 +1619,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 global_jobs, trial = search_learning.expand(
                     client, user, run_id, global_jobs, local_jobs, tracker, _prepare_candidates,
                     board=lambda **opts: _guarded_board(None, api_cache.discovery_retry,
+                                                      leads=api_cache.employer_leads,
                                                       budget=api_cache.probe_budget, **opts))
             stats["scraped"] = int(len(global_jobs) + len(local_jobs))
             if global_jobs.empty and local_jobs.empty:
