@@ -155,6 +155,22 @@ _ROLE = re.compile(r"\b(?:engineers?|developers?|scientists?|programmers?|resear
                    r"architects?|designers?|analysts?|SRE|DevOps|technical staff)\b", re.I)
 
 
+def _hiring_text(markup):
+    """HN abbreviates long link labels even in otherwise complete comments."""
+    body = clean_description(markup)
+    if not body.endswith(("...", "…")):
+        return body
+    page = BeautifulSoup(markup, "html.parser")
+    for link in page.select("a[href]"):
+        label = link.get_text(strip=True)
+        prefix = re.sub(r"(?:\.{3}|…)$", "", label)
+        if (prefix != label and re.match(r"https://[a-z0-9.-]+/", prefix, re.I)
+                and link["href"].startswith(prefix) and not link["href"].endswith(("...", "…"))):
+            # Do not copy tracking parameters or fetch advertiser links.
+            link.replace_with(link["href"].split("?")[0].split("#")[0])
+    return clean_description(str(page))
+
+
 def fetch_hn_jobs():
     stories = _get(_HN + "/search_by_date", tags="story,author_whoishiring", hitsPerPage=6).json()
     thread = next((s for s in stories["hits"] if s.get("author") == "whoishiring"
@@ -174,7 +190,7 @@ def fetch_hn_jobs():
         if (post.get("type") != "comment" or post.get("deleted") or post.get("dead")
                 or not str(post.get("id")).isdigit() or not post.get("text")):
             continue
-        body = clean_description(post["text"])
+        body = _hiring_text(post["text"])
         parts = [p.strip() for p in body.partition("\n")[0].split("|")]
         if len(parts) < 3 or not 1 <= len(parts[0]) <= 90:
             continue
@@ -182,8 +198,13 @@ def fetch_hn_jobs():
         if len(titles) != 1 or len(titles[0]) > 120 or re.search(
                 r"\b(?:multiple|various|engineers|developers|and|hiring closed)\b|[;&]", titles[0], re.I):
             continue
-        types = {advertised_job_type(p) for p in parts[1:]} - {None}
-        place = [p for p in parts[1:] if p != titles[0] and not advertised_job_type(p)
+        def kind(part):
+            if re.match(r"^contract,\s*hourly(?:,|$)", part, re.I):
+                return "contract"
+            return advertised_job_type(part)
+
+        types = {kind(p) for p in parts[1:]} - {None}
+        place = [p for p in parts[1:] if p != titles[0] and not kind(p)
                  and not re.search(r"https?://|@|[$€£]", p)]
         if not place or re.search(r"\b(?:position filled|no longer hiring|applications closed)\b", body, re.I):
             continue

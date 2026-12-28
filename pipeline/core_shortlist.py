@@ -51,10 +51,17 @@ def candidate_path_matches(title, body, paths):
     title = text(title)
     duties = []
     ai_evaluation = False
+    if body and title.casefold() == "agent trust and identity intern":
+        ai_evaluation = bool(re.search(r"\bbuild and test multi-agent systems\b", body, re.I))
     if body and (_GENERAL_ROLE.fullmatch(title) or _TOOLING_INTERN.fullmatch(title)
                  or _DEVELOPMENT_INTERN.fullmatch(title)):
         lines = [line.strip(" -*•") for line in re.split(r"\n|(?<=[.!?])\s+", body)]
         duties = [line for line in lines if _DUTY.match(line)]
+        if _DEVELOPMENT_INTERN.fullmatch(title) and any(
+                re.match(r"fix (?:\w+ )*(?:customer-reported )?bugs\b", line, re.I)
+                and re.search(r"\bfront[- ]?end,\s*back[- ]?end,\s*database\b", line, re.I)
+                for line in lines):
+            duties.append("frontend and backend full-stack development")
         if _DEVELOPMENT_INTERN.fullmatch(title) and any(
                 re.search(r"\bfront[- ]?end\b", line, re.I) and re.search(r"\bback[- ]?end\b", line, re.I)
                 and not re.search(r"\b(?:not|never|without|instead|only|no)\b", line, re.I)

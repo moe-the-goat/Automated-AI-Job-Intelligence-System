@@ -84,7 +84,8 @@ def _links(token, index, main):
         for link in main.select('a[href^="/careers/int-"]'):
             title = _text(link)
             if (re.fullmatch(r"/careers/int-\d+", link["href"])
-                    and re.fullmatch(r"(?:(?:Machine Learning Research|Software Engineering|Cloud Services)"
+                    and re.fullmatch(r"(?:(?:Machine Learning Research|Software Engineering|Cloud Services|"
+                                     r"Embedded and Edge AI|Agent Trust and Identity|Computer Vision and Perception at the Edge)"
                                      r" Intern|(?:Desktop|Mobile) App Developer Intern(?:, [\w ,]+)?)", title)):
                 yield urljoin(index, link["href"]), title, False
         return
@@ -400,11 +401,24 @@ def fetch_careers_jobs(token, company, *, reader=None):
     if not links:
         raise ValueError("No recognized job links")
     # Prioritize early-career details and stop the entire board on HTTP errors.
-    targets = [(url, title) for url, title, worldwide in links
-               if (EARLY_CAREER.search(title) if token in _STRUCTURED else worldwide or token in {"solentradigital", "neofelis"})]
+    junior = set()
+    if token == "sendnow":
+        # Some SendNow titles omit the level shown alongside the title.
+        junior = {urljoin(index, anchor["href"]) for anchor in page.main.select("li a[href]")
+                  if re.search(r"\bJunior\s*·", _text(anchor))}
+    if token in _STRUCTURED:
+        targets = [(url, title) for url, title, _ in links if EARLY_CAREER.search(title) or url in junior]
+    else:
+        targets = [(url, title) for url, title, worldwide in links
+                   if worldwide or token in {"solentradigital", "neofelis"}]
     targets.sort(key=lambda pair: not EARLY_CAREER.search(pair[1]))
     rows = []
-    for url, title in targets[:5]:
+    limit = 8 if token in {"sendnow", "neofelis"} else 5
+    if token in {"sendnow", "neofelis"} and len(targets) > limit:
+        # Rotate overflow rather than revisiting the same prefix forever.
+        offset = (datetime.now(timezone.utc).toordinal() * limit) % len(targets)
+        targets = targets[offset:] + targets[:offset]
+    for url, title in targets[:limit]:
         page = _page(url)
         if token == "pandalogic":
             if _text(page.title) == title + " · Pandalogic" and len(page.select("article")) == 1:

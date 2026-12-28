@@ -33,6 +33,21 @@ def test_hiring_thread_uses_original_comment_dates_and_not_replies():
     assert set(jobs.job_type) == {"fulltime"}
 
 
+def test_truncated_tracking_label_does_not_hide_complete_contract():
+    thread = dict(author="whoishiring", title="Ask HN: Who is hiring? (December 2026)", objectID="22")
+    start = f"Example | Agentic QA Engineer | Remote (worldwide) | Contract, hourly, 10-20 h/week<p>{BODY}"
+    endings = ['<a href="https://example.org/jobs/?utm_source=hn">https://example.org/jobs/?ut...</a>',
+               " The applicant must...", '<a href="https://other.org/">https://example.org/jobs/...</a>']
+    story = dict(thread, children=[dict(id=i, type="comment", created_at=NOW.isoformat(),
+                                        text=start + "<p>" + end) for i, end in enumerate(endings)])
+    with patch.object(feeds, "_get", side_effect=[
+        Mock(**{"json.return_value": {"hits": [thread]}}), Mock(**{"json.return_value": story}),
+    ]):
+        job, = feeds.fetch_hn_jobs().to_dict("records")
+    assert job["job_type"] == "contract" and job["location"] == "Remote (worldwide)"
+    assert job["description"].endswith("https://example.org/jobs/")
+
+
 def test_rss_preserves_scope_and_rejects_foreign_or_undated_links():
     url = "https://www.realworkfromanywhere.com/jobs/systems-engineer-test-1"
     entry = dict(title="Systems Engineer at Test", author="Test", link=url,

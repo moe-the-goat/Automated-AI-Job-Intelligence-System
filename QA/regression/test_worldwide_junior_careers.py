@@ -72,3 +72,37 @@ def test_worldwide_metadata_cannot_override_a_country_list_or_expired_posting():
         except ValueError:
             continue
         raise AssertionError("Unverified employer application accepted")
+
+
+def test_late_internship_and_explicit_junior_cards_survive_one_board_pass():
+    from pipeline.core_shortlist import candidate_path_matches
+    company, base = careers.CAREERS["sendnow"]
+    titles = [f"Junior Backend Engineer {i}" for i in range(5)] + ["AI Engineering Intern",
+             "Browser Extension Engineer", "Technical Support Engineer", "Senior AI Engineer"]
+    cards = "".join(f'<li><a href="/careers/r{i}"><div><div>{name}</div></div>'
+                    f'{"Junior" if i in (6, 7) else "Other"} · Remote, worldwide</a></li>'
+                    for i, name in enumerate(titles))
+    with patch("requests.get", side_effect=[page(base, cards)] + [page(base + f"/r{i}", "")
+                                                                for i in range(8)]), \
+            patch.object(careers, "_structured_role", return_value={"datePosted":"2026-12-22"}), \
+            patch.object(careers, "_detail", side_effect=lambda token, url, title, *args: title):
+        assert careers.fetch_careers_jobs("sendnow", company) == titles[:8]
+    assert candidate_path_matches(titles[5], "", ["ai_ml"]) == ("ai_ml",)
+    assert candidate_path_matches(titles[6], "", ["frontend"]) == ("frontend",)
+    assert not candidate_path_matches("AI sales intern", "", ["ai_ml"])
+
+
+def test_internships_require_role_specific_evidence_for_generic_titles():
+    from pipeline.core_shortlist import candidate_path_matches as paths
+    from pipeline.core_filter import technical_roles
+    import pandas as pd
+    agent = "Agent Trust and Identity Intern"
+    cloud = "Cloud Services Intern"
+    assert len(technical_roles(pd.DataFrame({"title": [agent, cloud]}))) == 2
+    assert paths(agent, "Build and test multi-agent systems using MCP.", ["ai_ml"]) == ("ai_ml",)
+    assert not paths(agent, "Join our AI team.", ["ai_ml"])
+    assert paths(cloud, "", ["devops"]) == ("devops",)
+    title = "Software Engineering Intern"
+    line = "Fix several real customer-reported bugs to learn how the frontend, backend, database and deploys fit together."
+    assert paths(title, line, ["fullstack"]) == ("fullstack",)
+    assert not paths(title, "Optional skills include frontend, backend, database.", ["fullstack"])
