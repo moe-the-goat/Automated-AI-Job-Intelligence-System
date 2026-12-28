@@ -1,5 +1,6 @@
 """Deterministic local hiring routes. Never infer a role from a company name or CV form."""
 from datetime import datetime
+import json
 import re
 from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
@@ -44,6 +45,29 @@ def _krioza_links(page, base):
             yield f"{base}/{match[1]}", _text(anchor.h3)
 
 
+def _krioza_posted(page, slug):
+    for script in page.select('script[type="application/ld+json"]'):
+        try:
+            data = json.loads(script.string or "")
+        except ValueError:
+            continue
+        graph = data.get("@graph") if isinstance(data, dict) else None
+        if not isinstance(graph, list):
+            continue
+        for item in graph:
+            if (not isinstance(item, dict) or item.get("@type") != "JobPosting"
+                    or not re.fullmatch(r"https://(?:www\.)?krioza\.com/jobs/" + re.escape(slug)
+                                        + r"/?#jobposting", str(item.get("@id")))):
+                continue
+            try:
+                posted = datetime.fromisoformat(str(item.get("datePosted")).replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if posted.tzinfo:
+                return posted.isoformat()
+    return ""
+
+
 def _krioza_detail(page, title, url, company):
     slug = url.rsplit("/", 1)[1]
     main = page.select_one("main #wrap.js_hr_recruitment")
@@ -53,6 +77,7 @@ def _krioza_detail(page, title, url, company):
         # inside a single alternative must not split it into two requirements.
         from pipeline.core_posting import clean_description
         row = _job(company, "krioza", url, title, main, _text(main.address))
+        row["date_posted"] = _krioza_posted(page, slug)
         row["description"] = clean_description(str(main))
         return row
 
@@ -156,7 +181,83 @@ def _supercode_detail(page, title, url, company):
 
 
 # Registration uses the normalized URL. Requests preserve the canonical trailing slash.
+def _deloitte_links(page, base):
+    from pipeline.region_weighting import matches_career_path
+    for card in page.select('a[href]'):
+        title = _text(card)
+        if (re.fullmatch(r"https://middleeastjobs\.deloitte\.com/careersME/PipelineDetail/"
+                         r"[\w-]+/[0-9]+", card["href"])
+                and (matches_career_path(title) or re.search(r"\bIT Audit\b", title, re.I))):
+            yield card["href"], title
+
+
+def _deloitte_detail(page, title, url, company):
+    from pipeline.core_posting import job_postings, clean_description, posting_expired
+    detail = page.select_one("main article.article--details")
+    apply = "https://middleeastjobs.deloitte.com/careersME/Login?pipelineId=" + url.rsplit("/", 1)[1]
+    if (not detail or _text(page.select_one("main h2")) != title
+            or "Ramallah, Palestine" not in detail.stripped_strings
+            or not any(_text(a) == "Apply" for a in page.select("main a[href]") if a["href"] == apply)):
+        return
+    items = [item for item in job_postings(page) if item.get("title") == title]
+    if len(items) != 1 or posting_expired(items[0].get("validThrough"), datetime.now(ZoneInfo("Asia/Jerusalem"))):
+        return
+    try:
+        posted = datetime.strptime(items[0].get("datePosted") or "", "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return
+    if posted > _today():
+        return
+    row = _job(company, "deloitte", url, title, detail, "Ramallah, Palestine",
+               "internship" if re.search(r"\bintern(?:ship)?\b", title, re.I) else "")
+    row.update(description=clean_description(str(detail)), date_posted=posted.isoformat())
+    return row
+
+
+def _next_links(page, base):
+    from pipeline.region_weighting import matches_career_path
+    for card in page.select("main a[href]"):
+        title = _text(card.h3)
+        if (matches_career_path(title) and "View role & apply" in _text(card)
+                and re.fullmatch(r"/careers/[a-z0-9-]+", card["href"])):
+            yield urljoin(base, card["href"]), title
+
+
+def _next_detail(page, title, url, company):
+    from pipeline.core_posting import job_postings, clean_description, posting_expired
+    if (_text(page.select_one("main h1")) != title or not page.select_one("main #apply form")
+            or not page.select_one('main a[href="#apply"]')):
+        return
+    records = [item for item in job_postings(page) if item.get("url") == url
+               and item.get("title") == title and item.get("directApply") is True
+               and isinstance(item.get("hiringOrganization"), dict)
+               and item["hiringOrganization"].get("name") == "Next Dynamics Inc."]
+    if len(records) != 1:
+        return
+    item = records[0]
+    headings = [h for h in page.select("main h2") if _text(h) == "Required qualifications"]
+    if len(headings) != 1 or posting_expired(item.get("validThrough"), datetime.now(ZoneInfo("Asia/Jerusalem"))):
+        return
+    content = headings[0].find_parent("section")
+    if not content or "Key responsibilities" not in _text(content.parent):
+        return
+    try:
+        posted = datetime.fromisoformat(str(item.get("datePosted")).replace("Z", "+00:00"))
+    except ValueError:
+        return
+    if not posted.tzinfo or posted.date() > _today():
+        return
+    # The employer accepts applications but does not publish a hiring area.
+    row = _job(company, "nextdynamics", url, title, None,
+               kind="fulltime" if item.get("employmentType") == "FULL_TIME" else "")
+    row.update(description=clean_description(str(content.parent)), date_posted=posted.isoformat())
+    return row
+
+
 DIRECT = {
+    "https://middleeastjobs.deloitte.com/careersME/SearchJobs?search=Ramallah":
+        ("deloitte", _deloitte_links, _deloitte_detail),
+    "https://nextdynamicsinc.com/careers": ("nextdynamics", _next_links, _next_detail),
     "https://www.supercode.ps/en/jobs": ("supercode", _supercode_links, _supercode_detail),
     "https://homyt.com/en/join_show/11": ("homyt", _homyt_links, _homyt_detail),
     "https://www.krioza.com/jobs": ("krioza", _krioza_links, _krioza_detail),
@@ -421,7 +522,7 @@ def _indexed_role(markup, url, company):
         return
     if row["date_posted"]:
         try:
-            posted = datetime.fromisoformat(row["date_posted"]).date()
+            posted = datetime.fromisoformat(row["date_posted"].replace("Z", "+00:00")).date()
         except ValueError:
             return
         if posted > _today():

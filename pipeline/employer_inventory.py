@@ -20,7 +20,7 @@ from pipeline.run_mode import preview
 
 logger = logging.getLogger(__name__)
 # Bump on parser, registry policy or evidence changes.
-VERSION = "4"
+VERSION = "10"
 PUBLIC_FIELDS = (
     "source", "title", "company", "location", "secondary_locations", "job_url",
     "description", "description_completeness", "job_type", "job_type_is_inferred",
@@ -49,6 +49,34 @@ def _same_opening(lead, role):
     return len(body) >= 240 and body in _identity(clean_description(role.get("description")))
 
 
+def _pointer_title(row):
+    """Ignore a display suffix only for an independently verified remote location."""
+    title = _identity(row.get("title"))
+    location = _identity(row.get("location"))
+    if (re.search(r"\b(?:remote|home based)\b", location)
+            and not re.search(r"\b(?:hybrid|on.?site|not remote)\b", location)):
+        return re.sub(r"\s+(?:\(remote\)|[-–—] remote)$", "", title)
+    return title
+
+
+def _same_remote_copy(lead, role):
+    """Some directories remove hyperlinks and publish the copy as new."""
+    if (text(lead.get("source")) != "remote_first_jobs" or text(lead.get("hiring_scope"))
+            or _identity(lead.get("location")) != "remote"
+            or _identity(role.get("location")) not in {"remote", "remote, global", "remote, worldwide"}
+            or text(role.get("secondary_locations")) not in {"", "[]"}
+            or text(role.get("is_remote")).lower() != "true"
+            or not _same_company(role.get("company"), lead.get("company"))):
+        return False
+
+    def words(row):
+        body = re.sub(r"https?://[^\s)]+", "", source_description(row).body)
+        return re.findall(r"[\w+#]+", body.casefold())
+
+    body = words(lead)
+    return len(body) >= 100 and body == words(role)
+
+
 def prefer_requisitions(frame, other=None):
     """Keep the independently listed role, including its original date and scope.
 
@@ -57,7 +85,7 @@ def prefer_requisitions(frame, other=None):
     if frame.empty:
         return frame
     rows = frame.to_dict("records")
-    boards, links = {}, {}
+    boards, links, pointers = {}, {}, {}
     for row in rows + (other.to_dict("records") if other is not None else []):
         key = posting_key(row.get("job_url"))
         title = _identity(row.get("title"))
@@ -65,6 +93,7 @@ def prefer_requisitions(frame, other=None):
             continue
         if text(row.get("source")).startswith("ats_") and source_description(row).quality == "source":
             boards.setdefault(title, {})[key] = row
+            pointers.setdefault(key, []).append(row)
         if key.startswith("https://www.linkedin.com/jobs/view/"):
             direct = text(row.get("job_url_direct"))
             if supported_posting(direct, alternate=True):
@@ -92,6 +121,14 @@ def prefer_requisitions(frame, other=None):
                     frame["job_url_direct"] = frame["job_url_direct"].astype(object)
                 frame.iat[index, frame.columns.get_loc("job_url_direct")] = direct
         candidates = boards.get(title, {})
+        if len(candidates) == 1 and _same_remote_copy(lead, next(iter(candidates.values()))):
+            continue
+        if linkedin and direct and len(pointers.get(direct, [])) == 1:
+            target = pointers[direct][0]
+            if (_identity(lead.get("location")) == _identity(target.get("location"))
+                    and _pointer_title(lead) == _pointer_title(target)
+                    and _same_company(target.get("company"), lead.get("company"))):
+                continue
         role = candidates.get(direct)
         if role and direct != key and _same_company(role.get("company"), lead.get("company")):
             continue
@@ -197,8 +234,11 @@ def collect(client, batch):
         except Exception as exc:
             logger.warning("Employer %s snapshot unavailable (%s)", token, type(exc).__name__)
 
+    from pipeline.employer_leads import monitor
     with ThreadPoolExecutor(max_workers=4) as pool:
+        discovery = pool.submit(monitor, client, batch, prior)
         list(pool.map(process, employer_boards()))
+        discovery.result()
 
 
 def record_local(client, batch, jobs):
@@ -209,6 +249,10 @@ def record_local(client, batch, jobs):
     """
     if preview.get() or not batch:
         return
+    from pipeline.employer_leads import capture, enqueue
+    leads = {}
+    capture(leads, jobs)
+    enqueue(client, leads)
     groups = {}
     for job in jobs:
         if job.get("source") in {
@@ -245,6 +289,9 @@ def shared_jobs(client, batch):
         rows = [{k: row[k] for k in PUBLIC_FIELDS if k in row}
                 for _, key, _ in boards if current.get(key, {}).get("status") == "ok"
                 for row in current[key]["listings"]]
+        rows.extend({k: row[k] for k in PUBLIC_FIELDS if k in row}
+                    for key, record in current.items() if key.startswith("auto:") and record["status"] == "ok"
+                    for row in record["listings"] if row.get("source") == "ats_discovery_public")
     except Exception as exc:
         logger.warning("Shared inventory unavailable (%s)", type(exc).__name__)
         return fetch_international_employer_jobs()

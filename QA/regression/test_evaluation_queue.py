@@ -151,6 +151,7 @@ def prepare(items):
     return _prepare_candidates(pd.DataFrame(items), {"paths": ["backend"]}, "entry")
 
 
+@patch("pipeline.source_access.permitted", new=lambda site: True)  # Mock adapter only
 def test_source_cooldown_respects_rate_limit_and_complete_feed_survives():
     audit = Funnel()
     frame = prepare([job(i) for i in range(3)] + [
@@ -197,6 +198,7 @@ def test_employer_detail_must_match_title_and_canonical_url():
     assert parse_posting_page(page, url, dict(title="Frontend Engineer")) is None
 
 
+@patch("pipeline.source_access.permitted", new=lambda site: True)  # Mock adapter only
 def test_normal_source_reset_is_revisited_before_the_deadline():
     now = [0.0]
 

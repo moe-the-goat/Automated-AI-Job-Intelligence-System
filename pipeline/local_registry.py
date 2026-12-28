@@ -66,6 +66,8 @@ PROFILE_NAMES = {
 }
 
 ADDITIONS = {
+    "Deloitte Middle East": "https://middleeastjobs.deloitte.com/careersME/SearchJobs?search=Ramallah",
+    "Next Dynamics": "https://nextdynamicsinc.com/careers",
     "Mediflex Cloud": "https://mediflex.cloud/en/career",
     "Unicoders": "https://unicoders.io/careers",
     "Super Code": "https://www.supercode.ps/en/jobs",
@@ -91,6 +93,11 @@ WATCH = {
 # Strict host allowlist for bilingual discovery. Never feed a homepage,
 # generic recruiting page, or speculative application to the scorer.
 DISCOVERY = {
+    "Inab Technologies": "inabtech.com",
+    "MONGID | Software House": "mongid.com",
+    "New Intertrade": "intertrade.ps",
+    "SmartWeb.me": "smartweb.me",
+    "Tiresias FZCO": "tiresias.co.com",
     "AIPilot Software, Inc.": "www.vita.ps",
     "Kryptonic": "kryptonic.io",
     "شركة المشرف للبرمجيات وتكنولوجيا المعلومات": "mushrief.com",

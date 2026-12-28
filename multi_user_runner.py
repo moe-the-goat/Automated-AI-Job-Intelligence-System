@@ -37,6 +37,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -83,6 +84,7 @@ from pipeline.core_shortlist import shortlist_metadata, split_shortlist
 from pipeline.evaluation_queue import SECONDARY_SLOT_LIMIT, evaluate_queue
 from pipeline import review_dispatch, review_work, search_learning
 from pipeline.funnel import Funnel, before_ranking, digest_leads
+from pipeline.countries import residence
 # Transport: Gmail SMTP (sends to any recipient, no domain needed). Replaced
 # Resend, which required a verified custom domain to reach arbitrary addresses.
 from pipeline.core_email_smtp import send_email as send_email_transport
@@ -176,8 +178,11 @@ INCLUDE_LOCAL_SOURCES = True
 class _ApiCache:
     def __init__(self, client=None):
         from pipeline.core_posting import ProbeBudget
-        self.probe_budget = ProbeBudget()
+        self.probe_budget = ProbeBudget(client if not preview.get() else None)
         self.discovery_retry = {}
+        self.watch = {}
+        self.employer_leads = {}
+        self.feed_segments = ()
         self.client = client
         self._cache: dict = {}
 
@@ -483,21 +488,46 @@ def _run_ai_loop(df, cv_text, *,
     return out
 
 
-def _guarded_board(board, retry, **options):
+def _guarded_board(board, retry, *, budget=None, leads=None, **options):
     """Share board cooldowns between saved searches and optional trials."""
+    from pipeline import source_access
     site, = options["site_name"]
+    if not source_access.permitted(site):
+        return pd.DataFrame()
     if retry.get(site, 0) > time.monotonic():
+        return pd.DataFrame()
+    # Use the same provider key as posting lookups. Never send user search
+    # terms to the shared cooldown ledger.
+    url = "https://indeed.com" if site == "indeed" else None
+    if budget and url and budget.delay(url):
+        return pd.DataFrame()
+    ticket = budget.permit(url) if budget and url else 0
+    if ticket > 0:
+        retry[site] = time.monotonic() + ticket
         return pd.DataFrame()
     if board is None:
         from jobspy import scrape_jobs as board
     try:
-        return board(**options)
+        results = board(**options)
+        if ticket < 0 and not results.empty:
+            budget.recovered(url, ticket)
+        if leads is not None and not results.empty and site in {"linkedin", "indeed"}:
+            try:
+                from pipeline.employer_leads import capture
+                capture(leads, results.to_dict("records"))
+            except Exception as exc:
+                # Optional employer discovery must never discard search results.
+                logger.warning("Employer lead capture unavailable (%s)", type(exc).__name__)
+        return results
     except Exception as exc:
         response = getattr(exc, "response", None)
-        if getattr(response, "status_code", None) in (403, 429, 503):
+        if getattr(response, "status_code", None) in (401, 403, 429, 503):
             from pipeline.core_posting import _retry_seconds
             delay = _retry_seconds(response.headers.get("Retry-After") or 300)
-            retry[site] = time.monotonic() + delay
+            denied = response.status_code in (401, 403)
+            if budget and url:
+                budget.pause(url, int(delay) + 1, denied=denied)
+            retry[site] = float("inf") if denied else time.monotonic() + delay
         raise
 
 
@@ -532,21 +562,34 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
         # site's results. Keep the requested per-site cap and never retry
         # an already successful site after an unrelated failure.
         for site in dict.fromkeys(sites):
+            from pipeline import source_access
+            if not source_access.permitted(site):
+                continue
             try:
-                jobs = _guarded_board(scrape_jobs, api_cache.discovery_retry, **{**options, "site_name": [site],
+                jobs = _guarded_board(scrape_jobs, api_cache.discovery_retry, budget=api_cache.probe_budget,
+                                     leads=api_cache.employer_leads if api_cache.client is not None else None,
+                                     **{**options, "site_name": [site],
                                      "country_indeed": options["country_indeed"] if site == "indeed" else "USA"})
                 if not jobs.empty and "site" in jobs.columns:
                     jobs = jobs.copy()
                     jobs.loc[jobs["site"].eq("indeed"), "description_completeness"] = "full"
                 logger.info("JobSpy %s: %d jobs.", site, len(jobs))
                 all_dfs.append(jobs)
-                if user_row.get("_learning_sources") is not None:
+                # JobSpy can suppress transport errors and report zero results.
+                # Keep these queries unavailable for learning, like trial queries.
+                if not jobs.empty and user_row.get("_learning_sources") is not None:
                     search_learning.capture(user_row, search, site, jobs)
             except Exception as exc:
                 logger.warning("JobSpy %s unavailable (%s).", site, type(exc).__name__)
 
     # 2) Shared public APIs (cached across users this tick)
     api_hours_old = int(user_row.get("api_hours_old", 72))
+    from pipeline.employer_discovery import discover
+
+    def public_boards():
+        return discover(api_cache.get("HN Hiring", fetch_hn_jobs),
+                        api_cache.get("Real Work From Anywhere", fetch_anywhere_jobs), api_cache)
+
     for name, fetch_fn in [
         ("Remotive", fetch_remotive_jobs),
         ("Arbeitnow", fetch_arbeitnow_jobs),
@@ -560,14 +603,27 @@ def _scrape_for_user(user_row: dict, api_cache: _ApiCache) -> pd.DataFrame:
         ("Python.org", fetch_python_jobs),
         ("Remote First Jobs", fetch_remote_first_jobs),
         ("Employer ATS", fetch_international_employer_jobs),
+        ("Discovered employers", public_boards),
     ]:
-        raw = api_cache.get(name, fetch_fn)
+        if name == "Himalayas" and getattr(api_cache, "feed_segments", ()):
+            raw = api_cache.get(name, lambda: fetch_himalayas_jobs(segments=api_cache.feed_segments))
+        else:
+            raw = api_cache.get(name, fetch_fn)
         if raw.empty:
             continue
-        filtered = (employer_windows(raw, api_hours_old, filter_api_jobs) if name == "Employer ATS"
+        filtered = (employer_windows(raw, api_hours_old, filter_api_jobs)
+                    if name in {"Employer ATS", "Discovered employers"}
                     else filter_api_jobs(raw, hours_old=api_hours_old))
         if not filtered.empty:
             all_dfs.append(filtered)
+
+    if user_row.get("followed_boards"):
+        from pipeline.board_watch import watched_jobs
+        from pipeline.core_search import employer_boards
+        monitored = {(fetch, name.casefold()) for fetch, name, _ in employer_boards()}
+        watched = watched_jobs(user_row, api_cache, monitored)
+        if not watched.empty:
+            all_dfs.append(watched)
 
     # 3) YC Work at a Startup — only if Gemini key is set
     yc_key = os.environ.get("GEMINI_API_KEY", "")
@@ -611,6 +667,7 @@ def _mobility_answers(user):
 
 def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
     """Give deterministic rejects no embedding or LLM budget."""
+    from pipeline.core_shortlist import company_blocked
     from pipeline.specialist_tasks import unrelated_task
 
     records = []
@@ -629,7 +686,8 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
         if unrelated_task(row["title"], user.get("cv_text") or "", paths):
             continue
         row["company"] = posting_text(row.get("company"))
-        if " ".join(row["company"].casefold().split()) in blocked_companies:
+        channel = posting_text(row.get("source"))
+        if company_blocked(row, blocked_companies):
             continue
         job_type = "internship" if is_internship(row) else posting_text(row.get("job_type"))
         if job_type == "fulltime" and row.get("job_type_is_inferred") is True:
@@ -649,6 +707,29 @@ def _prepare_candidates(combined, user, experience_level, blocked_companies=()):
         viable, _ = quick_viability_check(row, experience_level=experience_level, legacy_geo=False)
         if viable and not mandatory_mismatch(row, body, user.get("cv_text") or ""):
             row.update(shortlist_metadata(row, paths, body))
+            if channel == "ats_discovery_public":
+                from pipeline.core_match import classify_posting_location
+                state, _, _ = classify_posting_location(row, body, row["home_country"])
+                if not row["_complete_source"] or state not in {"eligible", "international"}:
+                    continue
+            if channel in {"arbeitnow_local", "himalayas_entry"}:
+                route = "local" if channel == "arbeitnow_local" else "remote"
+                if not row["_complete_source"] or row["hiring_route"] != route:
+                    continue
+            if channel.startswith("ats_discovery_") or channel in {"followed_board", "arbeitnow_local", "himalayas_entry"}:
+                from pipeline.core_match import experience_gap
+                route = row["hiring_route"]
+                if route == "local" and row.get("needs_visa_sponsorship") is True:
+                    continue
+                # One search must allow both the work mode and employment type.
+                queries = user.get("search_queries", [])
+                if (queries or (route != "remote" and channel in {"arbeitnow_local", "ats_discovery_public"})):
+                    if not any((route == "remote" or q.get("is_remote") is False)
+                               and (not q.get("job_type") or q["job_type"] == job_type) for q in queries):
+                        continue
+                if (not row["path_fit"] or not row["type_fit"] or not row["has_location_evidence"]
+                        or experience_gap(body, experience_level, user.get("cv_text") or "")):
+                    continue
             records.append(row)
     if not records:
         return combined.iloc[0:0].copy()
@@ -773,7 +854,18 @@ def _load_due_users(client, *, only_user_id: Optional[str] = None, skip_due_chec
     try:
         try:
             try:
-                resp = _run_pref_query(", ".join((_ext_cols, *_MOBILITY, *search_learning.FIELDS)))
+                columns = ", ".join((_ext_cols, *_MOBILITY, *search_learning.FIELDS))
+                try:
+                    try:
+                        resp = _run_pref_query(columns + ", home_country, followed_boards")
+                    except Exception as exc:
+                        if not _missing_column(exc, "followed_boards"):
+                            raise
+                        resp = _run_pref_query(columns + ", home_country")
+                except Exception as exc:
+                    if not _missing_column(exc, "home_country"):
+                        raise
+                    resp = _run_pref_query(columns)
             except Exception as exc:
                 if not any(_missing_column(exc, key) for key in search_learning.FIELDS):
                     raise
@@ -862,6 +954,8 @@ def _load_due_users(client, *, only_user_id: Optional[str] = None, skip_due_chec
             # in ranking + surfaced in the verdict prompt. Empty → legacy behavior.
             "paths": (row.get("paths") if isinstance(row.get("paths"), list) else []),
             **{key: row.get(key) for key in _MOBILITY},
+            **residence(row),
+            "followed_boards": row.get("followed_boards") or [],
             **{key: row.get(key) for key in search_learning.FIELDS},
             "search_queries": searches,
             # The scheduled time that made this user due — used as the ANCHOR for
@@ -950,7 +1044,7 @@ def _finalize_run(client, run_id: int, *,
                   ai_evaluated: int = 0, approved: int = 0,
                   lower_ranked: int = 0, error: Optional[str] = None,
                   email_status: Optional[str] = None,
-                  email_error: Optional[str] = None):
+                  email_error: Optional[str] = None, search_counts=None):
     payload = {
         "status": status,
         "ended_at": datetime.now(timezone.utc).isoformat(),
@@ -967,8 +1061,16 @@ def _finalize_run(client, run_id: int, *,
     if email_status is not None:
         payload["email_status"] = email_status
         payload["email_error"] = (email_error or "")[:1000] if email_error else None
+    if search_counts is not None:
+        payload["search_counts"] = search_counts
     try:
-        client.table("runs").update(payload).eq("id", run_id).execute()
+        try:
+            client.table("runs").update(payload).eq("id", run_id).execute()
+        except Exception as exc:
+            if "search_counts" not in payload or not _missing_column(exc, "search_counts"):
+                raise
+            payload.pop("search_counts")
+            client.table("runs").update(payload).eq("id", run_id).execute()
     except Exception as e:
         if email_status is not None and ("email_status" in str(e) or "email_error" in str(e)):
             logger.warning(
@@ -1516,14 +1618,17 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             if not dry_run and not resume and search_learning.active(user):
                 global_jobs, trial = search_learning.expand(
                     client, user, run_id, global_jobs, local_jobs, tracker, _prepare_candidates,
-                    board=lambda **opts: _guarded_board(None, api_cache.discovery_retry, **opts))
+                    board=lambda **opts: _guarded_board(None, api_cache.discovery_retry,
+                                                      leads=api_cache.employer_leads,
+                                                      budget=api_cache.probe_budget, **opts))
             stats["scraped"] = int(len(global_jobs) + len(local_jobs))
             if global_jobs.empty and local_jobs.empty:
                 logger.info("User %s: no jobs scraped this tick.", user_id)
                 if resume:
                     work.begin_delivery()
                 if not dry_run:
-                    _finalize_run(client, run_id, status="success", **stats)
+                    _finalize_run(client, run_id, status="success", **stats,
+                                  search_counts=None if resume else audit.summary())
                     search_learning.diagnostics(client, user, run_id, prior=trial)
                     tracker.save()
                 return
@@ -1554,7 +1659,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 if resume:
                     work.begin_delivery()
                 if not dry_run:
-                    _finalize_run(client, run_id, status="success", **stats)
+                    _finalize_run(client, run_id, status="success", **stats,
+                                  search_counts=None if resume else audit.summary())
                     search_learning.diagnostics(client, user, run_id, prior=trial)
                     tracker.save()
                 return
@@ -1576,6 +1682,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                                       description_cache, audit, limit=probe_limit, tracker=tracker,
                                       budget=getattr(api_cache, 'probe_budget', None))
             combined = search_learning.limit_new(combined, trial)
+            from pipeline.board_watch import protect_direct_roles
+            combined = protect_direct_roles(combined, top_n + WILDCARD_COUNT)
             logger.info("Source quality before ranking: %s", dict(audit.counts))
             stats["filtered"] = int(len(combined))
             if combined.empty:
@@ -1585,7 +1693,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 else:
                     if resume:
                         work.begin_delivery()
-                    _finalize_run(client, run_id, status="success", **stats)
+                    _finalize_run(client, run_id, status="success", **stats,
+                                  search_counts=None if resume else audit.summary())
                     search_learning.diagnostics(client, user, run_id, prior=trial)
                     save_turn(client, user_id, run_id, admitted)
                 return
@@ -1661,7 +1770,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
                 if resume:
                     work.begin_delivery()
                 if not dry_run:
-                    _finalize_run(client, run_id, status="success", **stats)
+                    _finalize_run(client, run_id, status="success", **stats,
+                                  search_counts=None if resume else audit.summary())
                     search_learning.diagnostics(client, user, run_id, prior=trial)
                     save_turn(client, user_id, run_id, admitted)
                     tracker.save()
@@ -1739,6 +1849,7 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
         audit.stage(lower_ranked, "review")
         digest = pd.concat([email_top, email_lower])
         audit.stage(digest, "email")
+        audit.outcomes(scored, unique, digest)
         logger.info("Source quality after review: %s", dict(audit.counts))
         if dry_run:
             from pipeline.preview_report import show_report
@@ -1825,7 +1936,8 @@ def _search_steps(user: dict, client, api_cache: _ApiCache, *, dry_run: bool,
             save_job_embedding_history(user_id, survivors, client=client)
 
         _finalize_run(client, run_id, status="success", **stats,
-                      email_status=email_status, email_error=email_error)
+                      email_status=email_status, email_error=email_error,
+                      search_counts=None if resume else audit.summary())
         if admitted:
             save_turn(client, user_id, run_id, admitted, scored.loc[scored["verdict_received"], "posting_key"])
         if (learning and stats["ai_evaluated"] and not scored["evaluation_failed"].any()
@@ -2001,7 +2113,9 @@ def main(argv: Optional[list] = None) -> int:
     if not users:
         return 0
 
-    api_cache = _ApiCache(client)
+    api_cache = _ApiCache(None if args.dry_run else client)
+    from pipeline.core_search import search_segments
+    api_cache.feed_segments = search_segments(users)
     # Shared local-market jobs: loaded from the collect-local artifact when sharded
     # (so shards don't each re-scrape), otherwise scraped once on first use.
     local_cache = (
@@ -2050,6 +2164,9 @@ def main(argv: Optional[list] = None) -> int:
     # reuses them instead of re-embedding the same slowly-churning feed jobs.
     if not args.dry_run:
         save_job_embedding_cache(job_embed_cache)
+        if api_cache.employer_leads:
+            from pipeline.employer_leads import enqueue
+            enqueue(client, api_cache.employer_leads)
 
     logger.info(
         "Multi-user runner: %d user(s), %d failed, %.1fs elapsed.",

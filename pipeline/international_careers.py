@@ -12,6 +12,8 @@ from pipeline.core_posting import job_postings, posting_expired, posting_records
 
 
 CAREERS = {
+    "scalable": ("Scalable Capital", "https://api.smartrecruiters.com/v1/companies/ScalableGmbH/postings?limit=100"),
+    "macrocoderz": ("MacroCoderz", "https://macrocoderz.com/careers"),
     "yc-mixrank": ("MixRank", "https://www.ycombinator.com/companies/mixrank/jobs"),
     "yc-terrakotta": ("Terrakotta", "https://www.ycombinator.com/companies/terrakotta/jobs"),
     "yc-rudus": ("Rudus", "https://www.ycombinator.com/companies/rudus/jobs"),
@@ -83,7 +85,8 @@ def _links(token, index, main):
         for link in main.select('a[href^="/careers/int-"]'):
             title = _text(link)
             if (re.fullmatch(r"/careers/int-\d+", link["href"])
-                    and re.fullmatch(r"(?:(?:Machine Learning Research|Software Engineering|Cloud Services)"
+                    and re.fullmatch(r"(?:(?:Machine Learning Research|Software Engineering|Cloud Services|"
+                                     r"Embedded and Edge AI|Agent Trust and Identity|Computer Vision and Perception at the Edge)"
                                      r" Intern|(?:Desktop|Mobile) App Developer Intern(?:, [\w ,]+)?)", title)):
                 yield urljoin(index, link["href"]), title, False
         return
@@ -324,6 +327,55 @@ def _softwire(index):
     return rows
 
 
+def _remote_entry(index, read, now):
+    """Keep the published country list even when the visible label says worldwide."""
+    from pipeline.core_posting import clean_description
+    board = read(index)
+    links = {}
+    for anchor in board.select("main a[href^='/careers/']"):
+        if not re.fullmatch(r"/careers/[a-z0-9-]+", anchor["href"]):
+            continue
+        title = _text(anchor.h3)
+        tags = {_text(x) for x in anchor.select("li")}
+        if title and "Remote" in tags and tags & {"Entry level", "Internship"}:
+            links[urljoin(index, anchor["href"])] = title
+    rows = []
+    for url, title in list(links.items())[:5]:
+        detail = read(url)
+        ads = list(job_postings(detail))
+        if len(ads) != 1 or not detail.main or _text(detail.main.h1) != title:
+            continue
+        ad = ads[0]
+        form = detail.main.select_one("form:has(button[type=submit]):has(input[name=cv])")
+        if (ad.get("url") != url or ad.get("title") != title
+                or not isinstance(ad.get("hiringOrganization"), dict)
+                or ad["hiringOrganization"].get("name") != "MacroCoderz"
+                or ad.get("jobLocationType") != "TELECOMMUTE"
+                or ad.get("directApply") is not True or not form
+                or not form.find("input", attrs={"name":"role", "value":title})):
+            continue
+        try:
+            published = datetime.fromisoformat(ad["datePosted"].replace("Z", "+00:00")).date()
+            expires = datetime.fromisoformat(ad["validThrough"].replace("Z", "+00:00"))
+            if published > now.date() or expires.tzinfo is None or expires <= now:
+                continue
+        except (KeyError, ValueError, TypeError, AttributeError):
+            continue
+        countries = ad.get("applicantLocationRequirements")
+        if not isinstance(countries, list) or not countries or not all(
+                isinstance(x, dict) and x.get("@type") == "Country" and isinstance(x.get("name"), str)
+                and x["name"].strip() for x in countries):
+            continue
+        kind = advertised_job_type(ad.get("employmentType"))
+        row = dict(company="MacroCoderz", title=title, job_url=url, location="Remote",
+                   hiring_scope=", ".join(x["name"] for x in countries), is_remote=True,
+                   description=clean_description(ad.get("description")), description_completeness="full",
+                   date_posted=published.isoformat(), job_type=kind or "", job_type_is_inferred=not kind)
+        if source_description(row).quality == "source":
+            rows.append(row)
+    return rows
+
+
 def fetch_careers_jobs(token, company, *, reader=None):
     """A changed detail must be noticed even if the index is unchanged."""
     if reader is not None:
@@ -331,6 +383,11 @@ def fetch_careers_jobs(token, company, *, reader=None):
     expected, index = CAREERS[token]
     if company != expected:
         raise ValueError("Unexpected employer")
+    if token == "scalable":
+        from pipeline.scalable_careers import openings
+        return openings(index, company)
+    if token == "macrocoderz":
+        return _remote_entry(index, _page, datetime.now(timezone.utc))
     if token.startswith("yc-"):
         from pipeline.yc_graduates import graduate_jobs
         if token == "yc-mixrank":
@@ -348,11 +405,24 @@ def fetch_careers_jobs(token, company, *, reader=None):
     if not links:
         raise ValueError("No recognized job links")
     # Prioritize early-career details and stop the entire board on HTTP errors.
-    targets = [(url, title) for url, title, worldwide in links
-               if (EARLY_CAREER.search(title) if token in _STRUCTURED else worldwide or token in {"solentradigital", "neofelis"})]
+    junior = set()
+    if token == "sendnow":
+        # Some SendNow titles omit the level shown alongside the title.
+        junior = {urljoin(index, anchor["href"]) for anchor in page.main.select("li a[href]")
+                  if re.search(r"\bJunior\s*·", _text(anchor))}
+    if token in _STRUCTURED:
+        targets = [(url, title) for url, title, _ in links if EARLY_CAREER.search(title) or url in junior]
+    else:
+        targets = [(url, title) for url, title, worldwide in links
+                   if worldwide or token in {"solentradigital", "neofelis"}]
     targets.sort(key=lambda pair: not EARLY_CAREER.search(pair[1]))
     rows = []
-    for url, title in targets[:5]:
+    limit = 8 if token in {"sendnow", "neofelis"} else 5
+    if token in {"sendnow", "neofelis"} and len(targets) > limit:
+        # Rotate overflow rather than revisiting the same prefix forever.
+        offset = (datetime.now(timezone.utc).toordinal() * limit) % len(targets)
+        targets = targets[offset:] + targets[:offset]
+    for url, title in targets[:limit]:
         page = _page(url)
         if token == "pandalogic":
             if _text(page.title) == title + " · Pandalogic" and len(page.select("article")) == 1:

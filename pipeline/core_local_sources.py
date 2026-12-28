@@ -22,6 +22,7 @@ GATHERS the raw local jobs.
 
 import os
 import re
+from pipeline import source_access
 import time
 from datetime import datetime, timezone, timedelta
 from urllib.parse import urlparse
@@ -169,7 +170,7 @@ def ddg_search_for_jobs(company_name, domain, linkedin_handle=None):
         else:
             q1 = f'site:linkedin.com/posts {short_name} (hiring OR vacancy OR "looking for" OR job)'
             logger.info("Searching LinkedIn Posts for: %s (using '%s')...", company_name, short_name)
-        res1 = web_search(q1, max_results=3, timelimit="w")  # past week (DDG fallback only)
+        res1 = web_search(q1, max_results=3, timelimit="w") if source_access.permitted("linkedin") else []
         cutoff = datetime.now(timezone.utc) - timedelta(days=LOCAL_LOOKBACK_DAYS)
         for r in res1:
             title = r.get("title", "")
@@ -373,6 +374,14 @@ def _nvidia_posting(info, path):
     if (not isinstance(country, dict) or country.get("descriptor") != "Palestine"
             or not location.startswith("Palestine, ")):
         return None
+    # Workday has one application per requisition, even when a syndicated
+    # board lists Rawabi, Nablus and Hebron as separate jobs.
+    alternatives = info.get("additionalLocations")
+    if isinstance(alternatives, list):
+        location = " / ".join(dict.fromkeys([location] + [
+            place for place in alternatives if isinstance(place, str)
+            and re.fullmatch(r"Palestine, [\w .'-]{2,60}", place)
+        ]))
     date = _parse_job_date(info.get("startDate"))
     now = datetime.now(timezone.utc)
     if not date or not now - timedelta(days=ATS_MAX_AGE_DAYS) <= date <= now:
@@ -392,7 +401,7 @@ def _nvidia_palestine_jobs():
     try:
         response = requests.post(
             _NVIDIA_API + "/jobs", timeout=(3, 5), allow_redirects=False,
-            json={"appliedFacets": {}, "offset": 0, "limit": 10, "searchText": "Palestine"},
+            json={"appliedFacets": {}, "offset": 0, "limit": 20, "searchText": "Palestine"},
         )
         if response.status_code != 200:
             logger.warning("NVIDIA listings: HTTP %d", response.status_code)
@@ -404,7 +413,15 @@ def _nvidia_palestine_jobs():
     if not isinstance(data, dict) or not isinstance(data.get("jobPostings"), list):
         return []
     jobs, seen = [], set()
-    for listing in data["jobPostings"][:10]:
+    from pipeline.core_match import EARLY_CAREER
+    listings = [item for item in data["jobPostings"][:20] if isinstance(item, dict)]
+    # Reserve up to three checks for early career openings hidden behind the cap.
+    priority = [item for item in listings if EARLY_CAREER.search(text(item.get("title")))
+                and re.search(r"\b(?:software|data|developer|engineer|firmware|security|automation|qa|ai|ml)\b",
+                              text(item.get("title")), re.I)][:3]
+    for listing in priority + listings:
+        if len(seen) >= 10:
+            break
         if time.monotonic() >= deadline:
             break
         path = text(listing.get("externalPath")) if isinstance(listing, dict) else ""
@@ -480,7 +497,7 @@ def _rotate(rows, day):
 def _live_search_hit(job):
     """Keep only a positive response for the exact link, not a login redirect."""
     url = text(job.get("job_url"))
-    if not url.startswith("https://") or not posting_key(url):
+    if not url.startswith("https://") or not posting_key(url) or not source_access.can_read(url):
         return False
     try:
         return 200 <= requests.head(url, timeout=4, allow_redirects=False).status_code < 300
@@ -504,10 +521,11 @@ def _collect_companies(frame, gemini_key, lookback_days, deadline, raw_jobs, sta
         domain = extract_domain(website).casefold()
         # Shared boards are handled at source level. Don't send a blocked
         # jobs.ps page back through alternate per-company fetch paths.
-        if domain == "jobs.ps" or domain.endswith(".jobs.ps"):
+        hosted = domain == "jobs.ps" or domain.endswith(".jobs.ps")
+        if hosted:
             domain = ""
         companies.append((name, domain, text(item.get("linkedin profile"))))
-        if name in DISCOVERY and (not website or website == BOARDS.get(name)):
+        if name in DISCOVERY and (hosted or not website or website == BOARDS.get(name)):
             domains.append((name, DISCOVERY[name]))
         elif not website and name in WATCH:
             pending.append((name, WATCH[name]))
@@ -578,6 +596,8 @@ def _collect_companies(frame, gemini_key, lookback_days, deadline, raw_jobs, sta
     empty = 0
     ordered = _rotate(companies, day)
     for name, _, _ in ordered:
+        if not source_access.permitted("linkedin"):
+            break
         if time.monotonic() >= stage_end or empty >= 8:
             stops += 1
             break
@@ -728,7 +748,7 @@ def collect_local_raw_jobs(*, gemini_key=None, lookback_days=LOCAL_LOOKBACK_DAYS
         regional = _regional_linkedin_jobs(
             scrape_jobs, lookback_days, nvidia_fallback=not direct,
             deadline=min(deadline, time.monotonic() + 120),
-        )
+        ) if source_access.permitted("linkedin") else []
         logger.info("Regional LinkedIn contributed %d distinct listing(s).", len(regional))
         if regional:
             stats["jobspy_jobs"] += len(regional)
@@ -756,7 +776,7 @@ def drop_dead_ddg_urls(raw_jobs):
     def _is_ddg(j):
         return str(j.get("source", "")).startswith("ddg_")
 
-    ddg_urls = [j.get("job_url") for j in raw_jobs if _is_ddg(j) and j.get("job_url")]
+    ddg_urls = [j.get("job_url") for j in raw_jobs if _is_ddg(j) and source_access.can_read(j.get("job_url"))]
     if not ddg_urls:
         return raw_jobs
 

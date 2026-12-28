@@ -10,6 +10,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 
 import requests
+from pipeline import source_access
 from bs4 import BeautifulSoup
 
 from pipeline.core_match import posting_key, text
@@ -298,14 +299,40 @@ def _retry_seconds(header):
 
 class ProbeBudget:
     """One search's cooldowns, shared by aliases of the same public host."""
-    def __init__(self):
+    def __init__(self, client=None):
         self.until = {}
+        self.client = client
+
+    def permit(self, url):
+        """Zero means normal access, a negative ticket owns the recovery probe."""
+        if self.client is None:
+            return 0
+        try:
+            return int(self.client.rpc("source_permit", {"p_host": _bucket(url)}).execute().data)
+        except Exception:
+            _record("ledger_unavailable")
+            return 300
+
+    def recovered(self, url, ticket):
+        if ticket < 0:
+            try:
+                self.client.rpc("source_recovered", {"p_host": _bucket(url), "p_ticket": ticket}).execute()
+            except Exception:
+                _record("ledger_unavailable")
 
     def delay(self, url):
         return max(0, self.until.get(_bucket(url), 0) - monotonic())
 
-    def pause(self, url, header):
-        self.until[_bucket(url)] = monotonic() + _retry_seconds(header)
+    def pause(self, url, header, *, denied=False):
+        host = _bucket(url)
+        from math import ceil
+        delay = float("inf") if denied else ceil(_retry_seconds(header))
+        self.until[host] = max(self.until.get(host, 0), monotonic() + delay)
+        if self.client is not None:
+            try:
+                self.client.rpc("source_permit", {"p_host": host, "p_wait": -1 if denied else delay}).execute()
+            except Exception:
+                _record("ledger_unavailable")
 
 
 _FETCH_COUNTS = ContextVar("posting_fetch_counts", default=None)
@@ -329,6 +356,9 @@ def _record(outcome):
 
 
 def _read_public(url):
+    if not source_access.can_read(url):
+        _record("restricted")
+        return "", url
     # Redirects may be useful for canonical job links. Keep them on approved
     # posting hosts and preserve the exact identity across the hop.
     state = _PROBE_STATE.get()
@@ -337,7 +367,13 @@ def _read_public(url):
         return "", url
     target = posting_key(url)
     deadline = monotonic() + 8
+    ticket = state.permit(url) if state else 0
+    if ticket > 0:
+        state.until[_bucket(url)] = monotonic() + ticket
+        _record("cooldown_skipped")
+        return "", url
     for _ in range(2):
+        _record("transport_attempt")
         with requests.get(
             url, timeout=(3, 5), allow_redirects=False, stream=True,
             headers={"User-Agent": "Mozilla/5.0 (compatible; JobAlerts/1.0)"},
@@ -349,8 +385,9 @@ def _read_public(url):
                 url = next_url
                 continue
             if response.status_code != 200:
-                if state and response.status_code == 429:
-                    state.pause(url, response.headers.get("Retry-After"))
+                if state and response.status_code in (429, 503, 401, 403):
+                    state.pause(url, response.headers.get("Retry-After"),
+                                denied=response.status_code in (401, 403))
                 _record(f"http_{response.status_code}")
                 return "", url
             content = bytearray()
@@ -359,6 +396,8 @@ def _read_public(url):
                 if len(content) > 1_500_000 or monotonic() > deadline:
                     return "", url
             encoding = response.encoding if "charset" in response.headers.get("Content-Type", "").lower() else "utf-8"
+            if state:
+                state.recovered(url, ticket)
             return content.decode(encoding or "utf-8", errors="replace"), url
     return "", url
 

@@ -6,6 +6,7 @@ from time import monotonic, sleep
 from zlib import crc32
 
 import pandas as pd
+from pipeline import source_access
 
 from pipeline.core_ai import _prepare_posting
 from pipeline.core_match import EARLY_CAREER, experience_gap, posting_key, text
@@ -31,6 +32,47 @@ class Funnel:
     def stage(self, frame, name):
         for row in frame.to_dict("records"):
             self.counts[source(row)][name] += 1
+
+    def summary(self):
+        totals = Counter()
+        for counts in self.counts.values():
+            totals.update(counts)
+        return dict(deferred=totals["deferred"], dashboard_only=totals["dashboard_only"],
+                    unscored=max(0, totals["ranked"] - totals["scored"]),
+                    gap_evidence=totals["gap_evidence"])
+
+    def outcomes(self, scored, unique, digest):
+        """One terminal disposition per selected observation. No quotes or identifiers."""
+        remaining = Counter(unique["posting_key"])
+        mailed = set(digest["posting_key"])
+        for row in scored.to_dict("records"):
+            counts = self.counts[source(row)]
+            key = row["posting_key"]
+            if not remaining[key]:
+                counts["out_duplicate"] += 1
+                continue
+            remaining[key] -= 1
+            if row.get("evaluation_failed"):
+                outcome = "failed"
+            elif not row.get("verdict_received"):
+                outcome = "skipped"
+            elif row.get("is_valid"):
+                outcome = "match"
+            elif row.get("review_lead"):
+                outcome = "review"
+            else:
+                outcome = "reject"
+            counts["out_" + outcome] += 1
+            if outcome in ("match", "review") and key not in mailed:
+                counts["dashboard_only"] += 1
+            if outcome in ("review", "reject"):
+                for field, flag in (("path_fit", "path"), ("type_fit", "type"),
+                                    ("has_cv_evidence", "evidence"), ("logistics_fit", "location")):
+                    if field in row and not row[field]:
+                        counts["gap_" + flag] += 1
+                for field in ("experience_fit", "tech_fit"):
+                    if field in row and row[field] < 55:
+                        counts["gap_" + field] += 1
 
 
 def _probe_order(rows, cv, level):
@@ -80,6 +122,9 @@ def before_ranking(frame, paths, cv, level, cache, audit, *, limit=60, seconds=1
         elif not alternate and (not supported_posting(original) or source(row) == "careers_page"):
             quality = source_description(row).quality
             audit.counts[source(row)]["unsupported_" + quality] += 1
+        elif not alternate and not source_access.can_read(original):
+            # Old partial rows cannot consume a probe or delay permitted hosts.
+            audit.counts[source(row)]["restricted"] += 1
         else:
             pending.append(row)
     ordered = _probe_order(pending, cv, level)
@@ -99,7 +144,7 @@ def before_ranking(frame, paths, cv, level, cache, audit, *, limit=60, seconds=1
             original = text(row.get("job_url"))
             direct = text(row.get("job_url_direct"))
             urls = [url for url, alternate in ((direct, True), (original, False))
-                    if supported_posting(url, alternate=alternate)]
+                    if supported_posting(url, alternate=alternate) and source_access.can_read(url)]
             # Honor host cooldowns. A direct employer link is independent
             # of a blocked aggregator. Only pace reads of LinkedIn itself.
             reason = ""

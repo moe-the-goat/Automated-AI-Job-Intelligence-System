@@ -161,7 +161,8 @@ def parse_jobposting_ld(detail_html: str, url: str, lookback_days: int,
             counts[reason] += 1
         return None
 
-    records = list(job_postings(BeautifulSoup(detail_html or "", "html.parser")))
+    page = BeautifulSoup(detail_html or "", "html.parser")
+    records = list(job_postings(page))
     matches = posting_records_for_url(records, url)
     if len(matches) != 1:
         return skip("unsupported")
@@ -223,6 +224,16 @@ def parse_jobposting_ld(detail_html: str, url: str, lookback_days: int,
         "source": source,
         "date_posted": post_dt.isoformat() if post_dt else str(date_posted),
     }
+    if source == "jobs_ps":
+        from pipeline.employer_discovery import board_link
+        targets = {a["href"] for a in page.select("a[href]")
+                   if a.get_text(" ", strip=True).casefold() in {"apply now", "تقدم الآن", "قدم الآن"}}
+        for value in (posting.get("applicationUrl"), next(iter(targets)) if len(targets) == 1 else None,
+                      org.get("sameAs") if isinstance(org, dict) else None):
+            seed = board_link(value)
+            if seed:
+                job["employer_board_hint"] = ":".join(seed)
+                break
     if expected_id is not None:
         job["valid_through"] = str(posting.get("validThrough") or "")[:10]
     return job

@@ -51,7 +51,7 @@ def _delivery_topics(value, *, candidate):
 
 def employer_windows(raw, hours, filter_fn):
     """Mark listings outside the user's window without changing shared cache rows."""
-    from pipeline.core_search import SPECIALIST_BOARDS
+    from pipeline.core_search import REMOTE_BOARDS, SPECIALIST_BOARDS
     # Include even long-running evergreen openings if still listed this tick.
     pool = filter_fn(raw, hours_old=24 * 365 * 10).copy()
     if pool.empty:
@@ -64,7 +64,8 @@ def employer_windows(raw, hours, filter_fn):
     if "source" in pool:
         # New specialty boards must have a genuine in-window publication date.
         # Apply after sharing so different users can have different windows.
-        specialty = pool["source"].isin({"ats_" + token for token in SPECIALIST_BOARDS})
+        specialty = pool["source"].isin({"ats_" + token.lower() for token in (*SPECIALIST_BOARDS, *REMOTE_BOARDS)})
+        specialty |= pool["source"].fillna("").str.startswith("ats_discovery_")
         keep &= ~specialty | fresh
     pool["still_hiring"] = ~fresh
     pool["listed_date"] = dates.dt.strftime("%Y-%m-%d").fillna("date unknown")
@@ -88,6 +89,8 @@ def select_open_roles(frame, cv, level, *, history=None, paths=(), primary_slots
     limit = MAX_OPEN_ROLES
     if primary_slots is not None:
         priority = frame["_complete_source"].eq(True)
+        if "source" in frame:
+            priority &= ~frame["source"].eq("ats_discovery_clera").fillna(False)
         if "origin" in frame:
             priority |= frame["origin"].eq("local")
         priority &= frame["path_fit"].eq(True) & frame["type_fit"].eq(True) & frame["has_location_evidence"].eq(True)

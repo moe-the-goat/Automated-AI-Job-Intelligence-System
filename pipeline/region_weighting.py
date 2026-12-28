@@ -196,6 +196,7 @@ NEUTRAL_TRUST_MULTIPLIER = 1.00
 #  - Other (1.00x): Everything else. DevOps, SRE, platform, analyst, etc. —
 #    not negative, just unboosted. Those roles still ride the region weight.
 _AI_ROLE_PATTERNS = (
+    r"\b(?:ai|ml|llm)\s+engineering\s+intern(?:ship)?\b",
     r"الذكاء الاصطناعي|تعلم الآلة|التعلم الآلي",
     r"\bai\s+(?:engineer|developer|scientist|intern|researcher|architect|lead)\b",
     r"\b(?:ai|ml)\s+(?:platform|infrastructure)\s+engineer\b",
@@ -287,7 +288,7 @@ PATH_ROLE_PATTERNS = {
                 r"\bsoftware\s+engineers?\b"),
     "frontend": (r"مطور (?:واجهات أمامية|الواجهات الأمامية)", r"\bfront[\s\-]?end\b", r"\breact\b", r"\bvue\b", r"\bangular\b",
                  r"\bnext\.?js\b", r"\bui\s+(?:developer|engineer)\b",
-                 r"\bweb\s+(?:developer|engineer)\b"),
+                 r"\bweb\s+(?:developer|engineer)\b", r"\bbrowser extension (?:engineer|developer)\b"),
     "fullstack": (r"\bfull[\s\-]?stack\b", r"\bsoftware\s+engineers?\b",
                   r"\bweb\s+(?:developer|engineer)\b"),
     "mobile": (r"\bmobile\b", r"\bios\b", r"\bandroid\b", r"\bflutter\b",
@@ -301,11 +302,11 @@ PATH_ROLE_PATTERNS = {
                          r"\b(?:data\s+)?warehouse\b", r"\bspark\b", r"\banalytics\s+engineer\b"),
     "devops": (r"\bobservability\b", r"\bdevops\b", r"\bsre\b", r"\bsite\s+reliability\b",
                r"\bplatform\s+engineer\b", r"\bcloud\s+engineer\b",
-               r"\binfrastructure\s+engineer\b", r"\bkubernetes\b"),
+               r"\binfrastructure\s+engineer\b", r"\bkubernetes\b", r"\bcloud services intern(?:ship)?\b"),
     "qa": (r"\bqa\b", r"\bquality\s+assurance\b", r"\btest\s+(?:engineer|automation)\b",
            r"\bsdet\b", r"\bautomation\s+engineer\b"),
     "security": (r"أمن (?:المعلومات|سيبراني)|الأمن السيبراني", r"\bsecurity\s+(?:engineer|analyst)\b", r"\bappsec\b", r"\binfosec\b",
-                 r"\bpenetration\s+tester\b", r"\bcyber\s*security\b"),
+                 r"\bpenetration\s+tester\b", r"\bcyber\s*security\b", r"\bsecops\s+(?:engineer|analyst)\b"),
     "embedded": (r"\bembedded\b", r"\bfirmware\b", r"\brtos\b", r"\biot\b", r"\blinux kernel engineer\b",
                  r"\bhardware\s+engineer\b"),
     "game": (r"\bgame\s+(?:developer|engineer|programmer)\b", r"\bunity\b",

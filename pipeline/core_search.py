@@ -59,8 +59,39 @@ def fetch_remotive_jobs():
         logger.warning("Failed to fetch Remotive jobs: %s", e)
         return pd.DataFrame()
 
+def _arbeitnow_local(job):
+    """Require matching country edition, publisher footer and workplace."""
+    from pipeline.core_match import EARLY_CAREER
+    title = job.get("title")
+    if job.get("remote") is not False or not isinstance(title, str) or not EARLY_CAREER.search(title):
+        return None
+    match = re.fullmatch(r"https://www\.arbeitnow\.(co\.uk|fr|com|nl|ch)/jobs/companies/[\w-]+/[\w-]+",
+                         str(job.get("url")))
+    if not match or not re.fullmatch(r"[0-9]{10}", str(job.get("created_at"))):
+        return None
+    if int(job["created_at"]) > time.time():
+        return None
+    country, cities = {
+        "co.uk": ("United Kingdom", {"London", "Manchester", "Edinburgh", "Bristol"}),
+        "fr": ("France", {"Paris", "Lyon", "Toulouse", "Lille"}),
+        "com": ("Germany", {"Berlin", "Hamburg", "Munich", "Frankfurt"}),
+        "nl": ("Netherlands", {"Amsterdam", "Utrecht", "Rotterdam", "Eindhoven"}),
+        "ch": ("Switzerland", {"Zürich", "Zurich", "Bern", "Geneva", "Basel"}),
+    }[match[1]]
+    location = str(job.get("location") or "").strip()
+    footer = (rf'<a href="https://www\.arbeitnow\.{re.escape(match[1])}(?:/english-speaking-jobs)?">'
+              rf'(?:English Speaking )?Jobs in {country}</a> on Arbeitnow(?:</a>)?\s*$')
+    if not re.search(footer, str(job.get("description"))) or re.search(r"\bremote\b", location + " " + title, re.I):
+        return None
+    if location in cities:
+        return f"{location}, {country}"
+    if location.endswith(", " + country):
+        return location
+    return None
+
+
 def fetch_arbeitnow_jobs():
-    """Fetches jobs from Arbeitnow, strictly filtering for those marked as remote."""
+    """Collect remote listings and verified domestic early-career workplaces."""
     try:
         url = "https://www.arbeitnow.com/api/job-board-api"
         response = requests.get(url, timeout=10)
@@ -69,14 +100,17 @@ def fetch_arbeitnow_jobs():
         
         parsed_jobs = []
         for j in jobs:
-            if j.get("remote"):
+            if not isinstance(j, dict):
+                continue
+            workplace = _arbeitnow_local(j)
+            if j.get("remote") is True or workplace:
                 parsed_jobs.append({
                     "title": j.get("title", ""),
                     "company": j.get("company_name", ""),
-                    "source": "arbeitnow",
+                    "source": "arbeitnow_local" if workplace else "arbeitnow",
                     "job_type": advertised_job_type(j.get("job_types")),
-                    "location": j.get("location", "") or "Remote",
-                    "is_remote": True,
+                    "location": workplace or j.get("location", "") or "Remote",
+                    "is_remote": not workplace,
                     "description": j.get("description", ""),
                     "description_completeness": "full",
                     "job_url": j.get("url", ""),
@@ -88,22 +122,23 @@ def fetch_arbeitnow_jobs():
         return pd.DataFrame()
 
 def fetch_jobicy_jobs():
-    """Fetches remote jobs from the Jobicy API and filters down to tech industries.
-
-    Jobicy's v2 API does NOT accept a `tag` query parameter (returns 0 results),
-    so we pull the unfiltered feed and filter by `jobIndustry` client-side.
-    """
+    """Keep technical titles even when Jobicy assigns a non-software industry."""
+    from pipeline.region_weighting import matches_career_path
     try:
         url = "https://jobicy.com/api/v2/remote-jobs?count=100"
         response = requests.get(url, timeout=10)
         response.raise_for_status()
         jobs = response.json().get("jobs", [])
 
-        tech_industry_keywords = ("tech", "engineer", "software", "data", "ai", "develop", "it ", "information")
+        tech_industry = re.compile(r"tech|engineer|software|data|\b(?:ai|it)\b|develop|information")
         parsed_jobs = []
         for j in jobs:
-            industries = " ".join(j.get("jobIndustry", []) if isinstance(j.get("jobIndustry"), list) else []).lower()
-            if industries and not any(k in industries for k in tech_industry_keywords):
+            if not isinstance(j, dict):
+                continue
+            tags = j.get("jobIndustry")
+            industries = " ".join(map(str, tags)).lower() if isinstance(tags, list) else ""
+            if (industries and not tech_industry.search(industries)
+                    and not matches_career_path(j.get("jobTitle") or "")):
                 continue
             parsed_jobs.append({
                 "title": j.get("jobTitle", ""),
@@ -185,7 +220,131 @@ def _palestine_hiring_signals(rows):
     return pd.DataFrame(rows)
 
 
-def fetch_himalayas_jobs(limit=100):
+_FEED_TERMS = {
+    "backend": "backend", "frontend": "frontend", "fullstack": "full stack",
+    "ai_ml": "machine learning", "data_science": "data scientist",
+    "data_analysis": "data analyst", "data_engineering": "data engineer",
+    "embedded": "firmware", "game": "game developer", "mobile": "mobile",
+    "qa": "quality assurance", "security": "security", "devops": "devops",
+}
+
+
+def search_segments(users, day=None):
+    """Eight shared, rotating search slots plus one general page per shard."""
+    from pipeline.countries import COUNTRIES
+    day = int(time.time() // 86400) if day is None else day
+    groups = set()
+    for user in users:
+        country = user.get("country_code")
+        level = {"entry": "Entry-level", "mid": "Mid-level", "senior": "Senior"}.get(
+            user.get("experience_level"), "")
+        terms = sorted({_FEED_TERMS[p] for p in user.get("paths") or () if p in _FEED_TERMS})
+        groups.add((country if country in COUNTRIES else "", level, tuple(terms or ["engineer"])))
+    ordered = sorted(groups)
+    if not ordered:
+        return ()
+    offset = day % len(ordered)
+    ordered = ordered[offset:] + ordered[:offset]
+    queries = []
+    for turn in range(max(len(terms) for _, _, terms in ordered) + 2):
+        for country, level, terms in ordered:
+            if turn < len(terms):
+                term = terms[(day + turn) % len(terms)]
+                query = (country, level, term)
+            elif turn == len(terms):
+                query = (country, level, "")
+            else:
+                query = (country, "", terms[day % len(terms)])
+            if query not in queries:
+                queries.append(query)
+            if len(queries) == 8:
+                return tuple(queries)
+    # Some publishers omit seniority tags. Use only unallocated public feed
+    # slots for early-career wording, rotating across countries and days.
+    extra = ("graduate", "intern", "junior", "trainee", "engineer", "developer")
+    for step in range(len(extra)):
+        for country, level, _ in ordered:
+            if level != "Entry-level":
+                continue
+            query = (country, "", extra[(day + step) % len(extra)])
+            if query not in queries:
+                queries.append(query)
+            if len(queries) == 8:
+                return tuple(queries)
+    return tuple(queries)
+
+
+def _recent_feed_row(row, now):
+    try:
+        return 0 <= now - int(row["date_posted"]) <= 72 * 3600
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _fresh_entry_rows(pages, countries, now):
+    """Extra public searches never imply eligibility for the requesting users."""
+    from pipeline.core_match import EARLY_CAREER, classify_posting_location
+    from pipeline.core_posting import source_description
+    for page in pages:
+        for row in page:
+            title = row.get("title") or ""
+            if (not isinstance(title, str) or not EARLY_CAREER.search(title)
+                    or not row.get("job_url") or not row.get("company")
+                    or not re.search(r"\b(?:engineer(?:ing)?|developer|software|data|cybersecurity|qa|devops)\b",
+                                     title, re.I)):
+                continue
+            if not _recent_feed_row(row, now):
+                continue
+            posting = source_description(row)
+            if posting.quality == "source" and any(
+                    classify_posting_location(row, posting.body, country)[0] == "eligible"
+                    for country in countries):
+                yield dict(row, source="himalayas_entry")
+
+
+def _balanced_pages(base, segments, limit):
+    from itertools import zip_longest
+    from urllib.parse import urlencode
+    from pipeline.core_posting import source_description
+    from pipeline.countries import COUNTRIES
+    urls = [base + "?limit=20"]
+    for code, level, term in segments[:8]:
+        params = {"sort": "recent", "country": code, "seniority": level, "q": term}
+        urls.append(base + "/search?" + urlencode({k:v for k,v in params.items() if v}))
+    regular = len(urls)
+    countries = sorted({COUNTRIES.get(code, "Unspecified") for code, level, _ in segments[:8]
+                        if level == "Entry-level"})
+    if countries:
+        for term in ("junior", "intern", "engineer"):
+            url = base + "/search?sort=recent&q=" + term
+            if url not in urls:
+                urls.append(url)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pages = [frame.to_dict("records") for frame in pool.map(_himalayas_page, urls)]
+    # Preserve a fair prefix for each query instead of truncating later pages.
+    merged = {}
+    for batch in zip_longest(*pages[:regular]):
+        for row in batch:
+            if not row or not row.get("job_url"):
+                continue
+            first = merged.setdefault(row["job_url"], row)
+            if (first is not row and all(first.get(k) == row.get(k)
+                    for k in ("company", "title", "date_posted", "hiring_scope"))
+                    and source_description(first).quality != "source"
+                    and source_description(row).quality == "source"):
+                first.update(description=row["description"], description_completeness="full")
+    now = time.time()
+    for row in _fresh_entry_rows(pages[regular:], countries, now):
+        merged.setdefault(row["job_url"], row)
+    rows = list(merged.values())
+    if countries and len(rows) > limit:
+        # A stale row should never crowd out a fresh one. Stable ordering
+        # preserves the round-robin order within each age group.
+        rows.sort(key=lambda row: not _recent_feed_row(row, now))
+    return _palestine_hiring_signals(rows[:limit])
+
+
+def fetch_himalayas_jobs(limit=100, *, segments=()):
     """Keep the general feed and add a Palestine + worldwide engineering search.
 
     Each page caps at 20. A dedicated junior page avoids a senior-heavy first
@@ -193,6 +352,8 @@ def fetch_himalayas_jobs(limit=100):
     Every user still needs independent evidence of workplace eligibility.
     """
     base = "https://himalayas.app/jobs/api"
+    if segments:
+        return _balanced_pages(base, segments, limit)
     with ThreadPoolExecutor(max_workers=3) as pool:
         pages = list(pool.map(_himalayas_page, [
             f"{base}/search?country=PS&sort=recent&q=engineer&seniority=Entry-level",
@@ -297,6 +458,7 @@ def parse_himalayas_payload(payload):
 # Public ATS boards with cross-border hiring on individual roles.
 # One board request per shared collection, no detail scraping or extra model calls.
 _INTERNATIONAL_BOARDS = {
+    "exa": "Exa",
     "Resonance": "Resonance",
     "stratos": "STRATOS Technologies",
     "refractal": "Refractal",
@@ -351,6 +513,7 @@ _INTERNATIONAL_BOARDS = {
 }
 
 _GREENHOUSE_BOARDS = {
+    "optiverus": "Optiver",
     "verkada": "Verkada",
     "nuancelabs": "Nuance Labs",
     "thealleninstitute": "Allen Institute for AI",
@@ -405,6 +568,8 @@ def _specialist_openings(token, rows):
 
 def _international_url(token):
     board = re.escape(quote(token, safe=""))
+    if token == "optiverus":
+        return re.compile(r"https://www\.optiver\.com/join-us/jobs/(\d+)/\?gh_jid=\1")
     if token == "wheely":
         # The live API still returns legacy links that redirect to job-boards.
         # A second requisition ID must identify the same application.
@@ -423,7 +588,7 @@ def _international_openings(token, rows):
     eligibility still go through the normal per-candidate checks downstream.
     """
     from pipeline.core_match import (
-        EARLY_CAREER, _NO_GLOBAL_REMOTE, _NO_SPONSOR, _WORLDWIDE, _sponsor_evidence, posting_key,
+        EARLY_CAREER, _NO_GLOBAL_REMOTE, _NO_SPONSOR, _WORLDWIDE, _sponsor_evidence, graduate_sponsorship, posting_key,
     )
     from pipeline.core_posting import source_description
 
@@ -432,6 +597,8 @@ def _international_openings(token, rows):
     openings = {}
     for row in rows:
         url = posting_key(row.get("job_url"))
+        if token == "optiverus" and not EARLY_CAREER.search(row.get("title") or ""):
+            continue
         research_intern = (token == "thealleninstitute"
                            and re.match(r"Research Internship, (?:Open Ecosystem|Robotics)\b", row.get("title") or "", re.I))
         if re.search(r"\b(?:mechanical|electrical|packaging|process|industrial) engineer(?:ing)? intern",
@@ -465,7 +632,7 @@ def _international_openings(token, rows):
             explicit.add(url)
         elif _NO_SPONSOR.search(posting.body):
             continue
-        elif _sponsor_evidence(posting.body):
+        elif _sponsor_evidence(posting.body) or graduate_sponsorship(row, posting.body):
             explicit.add(url)
         elif not re.search(r"\b(?:visas? (?:sponsorships?|and relocation support)|sponsor (?:work )?visas?)\b",
                            posting.body, re.I):
@@ -492,6 +659,43 @@ def _international_openings(token, rows):
     return sorted(ordered, key=lambda r: (posting_key(r["job_url"]) not in explicit, priority(r)))[:12]
 
 
+REMOTE_BOARDS = {
+    "harvey": "Harvey", "langchain": "LangChain", "baseten": "Baseten",
+    "PostHog": "PostHog", "polygon-labs": "Polygon Labs",
+}
+
+# These boards also publish region-specific roles without visa sponsorship.
+# Keep their original restrictions for the per-user eligibility check.
+ADDITIONAL_BOARDS = {
+    # Verified employer feeds for companies seen in historical search results.
+    # Only the employer's current listings participate, never archived ads.
+    "openai": "OpenAI", "cerebras": "Cerebras", "Toku": "Toku",
+    "Clera": "Clera (recruiting agency)", "legora": "Legora", "weave": "Weave",
+    "openrouter": "OpenRouter", "runpod": "Runpod", "weaviate": "Weaviate",
+}
+ADDITIONAL_GREENHOUSE = {
+    "point72": "Point72", "deliveroo": "Deliveroo", "okta": "Okta",
+    "quberesearchandtechnologies": "Qube Research & Technologies",
+    "careem": "Careem", "sonyinteractiveentertainmentglobal": "PlayStation Global",
+    "towerresearchcapital": "Tower Research Capital", "doordashusa": "DoorDash USA",
+    "practicebetter": "Practice Better",
+}
+
+
+def _remote_openings(token, rows):
+    from pipeline.core_posting import source_description
+    from pipeline.core_shortlist import candidate_path_matches
+    from pipeline.region_weighting import PATH_LABELS
+    link = re.compile(rf"https://jobs\.ashbyhq\.com/{re.escape(token)}/[a-f0-9-]{{36}}/?")
+    for row in rows:
+        if (row.get("is_remote") is not True or not row.get("date_posted")
+                or not link.fullmatch(row.get("job_url") or "")):
+            continue
+        posting = source_description(row)
+        if posting.quality == "source" and candidate_path_matches(row.get("title"), posting.body, PATH_LABELS):
+            yield row
+
+
 def employer_boards():
     """Direct employer boards add coverage independently of scraped aggregators."""
     from pipeline.core_ats import fetch_ashby_jobs, fetch_greenhouse_jobs, fetch_lever_jobs
@@ -508,6 +712,9 @@ def employer_boards():
         (fetch_ashby_jobs, "ElevenLabs", "ElevenLabs"),
         (fetch_ashby_jobs, "cohere", "Cohere"),
         *((fetch_ashby_jobs, token, name) for token, name in _INTERNATIONAL_BOARDS.items()),
+        *((fetch_ashby_jobs, token, name) for token, name in REMOTE_BOARDS.items()),
+        *((fetch_ashby_jobs, token, name) for token, name in ADDITIONAL_BOARDS.items()),
+        *((fetch_greenhouse_jobs, token, name) for token, name in ADDITIONAL_GREENHOUSE.items()),
         *((fetch_greenhouse_jobs, token, name) for token, name in _GREENHOUSE_BOARDS.items()),
         *((fetch_greenhouse_jobs, token, name) for token, name in SPECIALIST_BOARDS.items()),
         *((fetch_lever_jobs, token, name) for token, name in _LEVER_BOARDS.items()),
@@ -545,9 +752,17 @@ def _board_counts(rows, now):
 def board_openings(token, rows):
     """Apply only public, profile-independent rules before sharing a board."""
     from datetime import datetime, timezone
+    from pipeline.board_watch import technical_listings
+    if token in ADDITIONAL_BOARDS or token in ADDITIONAL_GREENHOUSE:
+        vendor = "ashby" if token in ADDITIONAL_BOARDS else "greenhouse"
+        return [dict(row, source="ats_discovery_" + token.lower())
+                for row in technical_listings(vendor, token, rows)]
+    raw = rows
     scoped = token in _INTERNATIONAL_BOARDS or token in _GREENHOUSE_BOARDS or token in _LEVER_BOARDS
     if scoped:
         rows = _international_openings(token, rows)
+    elif token in REMOTE_BOARDS:
+        rows = list(_remote_openings(token, rows))
     elif token in SPECIALIST_BOARDS:
         rows = _specialist_openings(token, rows)
     elif token in {"ElevenLabs", "cohere"}:
@@ -575,12 +790,21 @@ def board_openings(token, rows):
         row["source"] = "ats_" + token.lower().replace(" ", "-")
         # Only exact requisition labels count. EMEA or company-wide
         # distributed work policies never imply worldwide eligibility.
-        if scoped:
+        if scoped or token in REMOTE_BOARDS:
             continue
         if global_remote_only or re.fullmatch(
             r"Home based - Worldwide|Remote, Global", row.get("location") or "", re.I,
         ):
             row.update(is_remote=True, hiring_scope="Worldwide")
+    # The international pass can discard domestic openings before the worker
+    # knows who is looking. Reuse the same response for fresh domestic roles.
+    if (scoped or token in REMOTE_BOARDS or token in {"ElevenLabs", "cohere"}) and token != "optiverus":
+        from pipeline.core_match import posting_key
+        vendor = "greenhouse" if token in _GREENHOUSE_BOARDS else "lever" if token in _LEVER_BOARDS else "ashby"
+        kept = {posting_key(r["job_url"]) for r in rows}
+        rows = rows + [dict(r, source="ats_discovery_" + token.lower().replace(" ", "-"))
+                       for r in technical_listings(vendor, token, raw, limit=12)
+                       if r["job_url"] not in kept]
     logger.info("Employer snapshot %s: %s", token, _board_counts(rows, datetime.now(timezone.utc)))
     return rows
 

@@ -23,7 +23,7 @@ Output schema (see DEFAULT_AI_RESULT) includes:
 - verdict:          str  — 1-2 sentences citing the SPECIFIC CV asset driving the match
 - tech_fit:         int  — 0-100, overlap with candidate's STRONGEST stack
 - experience_fit:   int  — 0-100, how the years-required gap compares to candidate's 0 prof years
-- logistics_fit:    int  — 0-100, geographic + timezone overlap with UTC+2 Palestine
+- logistics_fit:    int  — 0-100, geography based on stated residence, never infer work authorization
 - match_percentage: int  — 0-100, weighted composite (cap 60 if suspicious)
 - compensation:     str  — extracted pay info, "Not stated" if nothing
 - effort:           str  — "low" | "medium" | "high" application effort

@@ -206,7 +206,7 @@ def technical_roles(df):
     # Very loose filter here, just making sure it's in the realm of tech.
     role_keywords = ['software', 'developer', 'engineer', 'ai', 'data', 'machine learning', 'backend',
                      'frontend', 'fullstack', 'python', 'java', 'member of technical staff',
-                     'research internship, (?:robotics|open ecosystem)']
+                     'research internship, (?:robotics|open ecosystem)', '^agent trust and identity intern$']
     
     title_lower = df["title"].fillna("").astype(str).str.lower()
     has_role = title_lower.str.contains('|'.join(role_keywords), na=False) | title_lower.fillna("").map(matches_career_path)

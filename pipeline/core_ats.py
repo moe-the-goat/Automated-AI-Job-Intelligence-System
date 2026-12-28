@@ -260,6 +260,15 @@ def parse_greenhouse_payload(payload, company_name):
         loc = ""
         if isinstance(j.get("location"), dict):
             loc = j["location"].get("name", "") or ""
+        # A city by itself cannot establish domestic eligibility. Accept a
+        # single corroborating office only, never a remote or regional label.
+        offices = j.get("offices")
+        if (isinstance(loc, str) and isinstance(offices, list) and len(offices) == 1
+                and isinstance(offices[0], dict) and loc == offices[0].get("name")
+                and re.fullmatch(r"[^\W\d_][\w .'-]+", loc) and not re.search(r"\bremote\b", loc, re.I)):
+            address = offices[0].get("location")
+            if isinstance(address, str) and address.startswith(loc + ", "):
+                loc = address
         employment = next((field.get("value") for field in j.get("metadata") or []
                            if isinstance(field, dict) and field.get("name") in
                            {"Employment Length", "Employment Type", "Job Type"}), None)
@@ -425,6 +434,13 @@ def parse_ashby_payload(payload, company_name):
         loc = j.get("location", "")
         if isinstance(loc, dict):
             loc = loc.get("name", "") or ""
+        address = j.get("address")
+        postal = address.get("postalAddress") if isinstance(address, dict) else None
+        if (isinstance(postal, dict) and j.get("isRemote") is False
+                and not j.get("secondaryLocations") and isinstance(loc, str)
+                and loc and loc == postal.get("addressLocality") and loc.lower() != "remote"
+                and isinstance(postal.get("addressCountry"), str) and postal["addressCountry"]):
+            loc = f"{loc}, {postal['addressCountry']}"
         out.append(_normalize_job(
             title=j.get("title", ""),
             company=company_name,
@@ -444,6 +460,8 @@ def parse_ashby_payload(payload, company_name):
             out[-1]["secondary_locations"] = places
         if j.get("isRemote") is True and j.get("workplaceType") in ("Remote", None):
             out[-1]["is_remote"] = True
+        elif j.get("isRemote") is False or j.get("workplaceType") in ("OnSite", "Hybrid"):
+            out[-1]["is_remote"] = False
     return out
 
 
@@ -1213,6 +1231,11 @@ def _employer_board(html, careers_url, company):
         if len(name) < 5 or len(name) > 140:
             continue
         job = _normalize_job(name, company, "", url, "", "")
+        if vatrin:
+            metadata = [p.get_text(" ", strip=True) for p in link.select("p")]
+            if (len(metadata) == 2 and metadata[0] == name
+                    and re.fullmatch(r"Full Time, Partially Remote, Ramallah Office", metadata[1], re.I)):
+                job.update(location="Ramallah", job_type="fulltime", job_type_is_inferred=False)
         job.update(source="careers_summary")
         jobs[url] = job
     if jobs:

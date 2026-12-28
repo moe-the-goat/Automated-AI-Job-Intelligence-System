@@ -4,12 +4,29 @@ import re
 import pandas as pd
 
 from pipeline.core_filter import _is_english_description
-from pipeline.core_match import classify_posting_location, mandatory_mismatch, text
+from pipeline.core_match import classify_posting_location, employer_slug, mandatory_mismatch, text
 from pipeline.core_posting import posting_context, resolve_posting_description, source_description
 from pipeline.region_weighting import PATH_LABELS, matches_career_path
 
 
 PREFETCH_LIMIT = 8
+
+
+def company_blocked(row, blocked):
+    """Apply the same manual exclusions to fresh and deferred candidates."""
+    if not blocked:
+        return False
+    channel = text(row.get("source"))
+    company = " ".join(text(row.get("company")).casefold().split())
+    if channel == "ats_discovery_clera" or company in blocked:
+        return True
+    if channel not in {"followed_board", "ats_discovery_public"}:
+        return False
+
+    key = employer_slug(company)
+    return any(employer_slug(name) == key for name in blocked)
+
+
 _ROUTES = ("local", "remote", "international")
 _GENERAL_ROLE = re.compile(
     r"^(?:(?:junior|graduate|entry[- ]level|associate) )?"
@@ -23,6 +40,10 @@ _DUTY = re.compile(
 _TOOLING_INTERN = re.compile(
     r"^(?:(?:junior|graduate) )?software (?:engineering|engineer|developer) intern(?:ship)?"
     r"(?:\s*[-–—,:]\s*developer (?:tools|tooling))?$", re.I,
+)
+_DEVELOPMENT_INTERN = re.compile(
+    r"^software (?:development|engineering|engineer|developer) intern(?:ship)?"
+    r"(?:\s*[-–—,:]?\s*(?:summer|winter|spring|fall|autumn)\s+20\d{2})?$", re.I,
 )
 _TOOLING_WORK = re.compile(
     r"^(?:you(?:['’]ll| will) )?(?:build|develop|ship|maintain|implement) "
@@ -46,10 +67,33 @@ def candidate_path_matches(title, body, paths):
     """Use named duties to disambiguate generic titles when the body is verified."""
     title = text(title)
     duties = []
+    # IT controls assurance is relevant to security governance. Generic
+    # financial audit and quality assurance titles do not establish this.
+    if (body and re.search(r"\bIT audit\b", title, re.I)
+            and re.search(r"\btesting and evaluating records, systems, and controls\b", body, re.I)
+            and re.search(r"\brisk assessment\b", body, re.I)):
+        duties.append("information security analyst")
+    if (body and re.search(r"\brobotics\b", title, re.I)
+            and re.search(r"\brobotics software and hardware\b", body, re.I)
+            and re.search(r"\b(?:Arduino|Raspberry Pi|microcontrollers?)\b", body, re.I)):
+        duties.append("embedded")
     ai_evaluation = False
-    if body and (_GENERAL_ROLE.fullmatch(title) or _TOOLING_INTERN.fullmatch(title)):
+    if body and title.casefold() == "agent trust and identity intern":
+        ai_evaluation = bool(re.search(r"\bbuild and test multi-agent systems\b", body, re.I))
+    if body and (_GENERAL_ROLE.fullmatch(title) or _TOOLING_INTERN.fullmatch(title)
+                 or _DEVELOPMENT_INTERN.fullmatch(title)):
         lines = [line.strip(" -*•") for line in re.split(r"\n|(?<=[.!?])\s+", body)]
         duties = [line for line in lines if _DUTY.match(line)]
+        if _DEVELOPMENT_INTERN.fullmatch(title) and any(
+                re.match(r"fix (?:\w+ )*(?:customer-reported )?bugs\b", line, re.I)
+                and re.search(r"\bfront[- ]?end,\s*back[- ]?end,\s*database\b", line, re.I)
+                for line in lines):
+            duties.append("frontend and backend full-stack development")
+        if _DEVELOPMENT_INTERN.fullmatch(title) and any(
+                re.search(r"\bfront[- ]?end\b", line, re.I) and re.search(r"\bback[- ]?end\b", line, re.I)
+                and not re.search(r"\b(?:not|never|without|instead|only|no)\b", line, re.I)
+                for line in duties):
+            duties.append("full-stack development")
         # An intern can be building SDKs without a backend title. Require
         # implementation work, not a reference to tools the team uses.
         if (_TOOLING_INTERN.fullmatch(title) and any(_TOOLING_WORK.match(line) for line in lines)
@@ -292,7 +336,7 @@ def split_shortlist(frame, top_n, wildcard_count, paths):
     if "_no_known_gap" in frame:
         order.append("_no_known_gap")
     order.extend(["has_location_evidence", "_regional"])
-    order.extend(key for key in ("type_fit", "_complete_source", "_early", "_current_window") if key in frame)
+    order.extend(key for key in ("type_fit", "_complete_source", "_current_window", "_early") if key in frame)
     frame = frame.sort_values(order, ascending=False, kind="stable").drop(columns="_regional").reset_index(drop=True)
     if len(frame) <= top_n:
         return frame, frame.iloc[0:0]
@@ -329,8 +373,16 @@ def split_shortlist(frame, top_n, wildcard_count, paths):
     primary = reserved + [index for index in frame.index if index not in reserved_set][:top_n - len(reserved)]
     primary.sort()
     rest = frame.drop(primary)
+    # Preserve the original sample's number of location-backed opportunities.
+    # Prefer on-path alternatives within each stratum (or a stronger route).
     wildcards = rest.sample(frac=1, random_state=42)
     if repeated:
         wildcards = wildcards.loc[sorted(wildcards.index, key=repeated.__contains__)]
-    wildcards = wildcards.head(wildcard_count)
+    protected = int(wildcards.head(wildcard_count)["has_location_evidence"].eq(True).sum())
+    tiers = [k for k in ("path_fit", "type_fit", "_complete_source", "_no_known_gap") if k in rest]
+    wildcards = (wildcards.assign(_new_employer=~wildcards.index.isin(repeated))
+                 .sort_values([*tiers, "_new_employer"], ascending=False, kind="stable")
+                 .drop(columns="_new_employer"))
+    located = wildcards[wildcards["has_location_evidence"].eq(True)].head(protected)
+    wildcards = pd.concat([located, wildcards.drop(located.index).head(wildcard_count - len(located))])
     return pd.concat([frame.loc[primary], wildcards], ignore_index=True), rest.drop(wildcards.index)

@@ -40,6 +40,7 @@ def _with_temp_cache(fn):
     """Swap the ATS_CACHE_FILE so tests don't trample on each other or real state."""
     path = "_qa_integration_ats_cache.json"
     original = core_ats.ATS_CACHE_FILE
+    previous_requests = sys.modules.get("requests")
     core_ats.ATS_CACHE_FILE = path
     try:
         if os.path.exists(path):
@@ -49,7 +50,10 @@ def _with_temp_cache(fn):
         core_ats.ATS_CACHE_FILE = original
         if os.path.exists(path):
             os.remove(path)
-        sys.modules.pop("requests", None)
+        if previous_requests is None:
+            sys.modules.pop("requests", None)
+        else:
+            sys.modules["requests"] = previous_requests
 
 
 # ---------------------------------------------------------------------------

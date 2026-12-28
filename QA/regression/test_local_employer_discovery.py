@@ -63,6 +63,7 @@ def test_employer_preserves_results_and_stops_on_rate_limit():
         assert detail.call_count == 2
 
 
+@patch("pipeline.source_access.permitted", new=lambda site: True)  # Mock adapter only
 def test_public_search_targets_individual_posts_and_verifies_employer():
     activity = int(datetime.now(timezone.utc).timestamp() * 1000) << 22
     hit = f"https://www.linkedin.com/posts/actual-company_hiring-activity-{activity}"
