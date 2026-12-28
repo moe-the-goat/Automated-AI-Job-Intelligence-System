@@ -60,7 +60,7 @@ def _krioza_posted(page, slug):
                                         + r"/?#jobposting", str(item.get("@id")))):
                 continue
             try:
-                posted = datetime.fromisoformat(str(item.get("datePosted")))
+                posted = datetime.fromisoformat(str(item.get("datePosted")).replace("Z", "+00:00"))
             except ValueError:
                 continue
             if posted.tzinfo:
@@ -242,7 +242,7 @@ def _next_detail(page, title, url, company):
     if not content or "Key responsibilities" not in _text(content.parent):
         return
     try:
-        posted = datetime.fromisoformat(str(item.get("datePosted")))
+        posted = datetime.fromisoformat(str(item.get("datePosted")).replace("Z", "+00:00"))
     except ValueError:
         return
     if not posted.tzinfo or posted.date() > _today():
@@ -522,7 +522,7 @@ def _indexed_role(markup, url, company):
         return
     if row["date_posted"]:
         try:
-            posted = datetime.fromisoformat(row["date_posted"]).date()
+            posted = datetime.fromisoformat(row["date_posted"].replace("Z", "+00:00")).date()
         except ValueError:
             return
         if posted > _today():

@@ -119,5 +119,7 @@ def test_next_dynamics_requires_a_named_role_and_live_application():
         return palestine_employers._next_detail(BeautifulSoup(html, "html.parser"), "Data Engineer", url, "Next Dynamics")
     row = parse(markup)
     assert row["date_posted"].startswith("2025-11") and not row["location"]
+    assert row["date_posted"] == parse(markup.replace("00Z", "00+00:00"))["date_posted"]
+    assert not parse(markup.replace("00Z", "00"))
     assert not parse(markup.replace(url, url+"2"))
     assert not parse(markup.replace("<form></form>", ""))

@@ -355,7 +355,7 @@ def _remote_entry(index, read, now):
                 or not form.find("input", attrs={"name":"role", "value":title})):
             continue
         try:
-            published = datetime.fromisoformat(ad["datePosted"]).date()
+            published = datetime.fromisoformat(ad["datePosted"].replace("Z", "+00:00")).date()
             expires = datetime.fromisoformat(ad["validThrough"].replace("Z", "+00:00"))
             if published > now.date() or expires.tzinfo is None or expires <= now:
                 continue
